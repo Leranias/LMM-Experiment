@@ -125,6 +125,7 @@ class BaselineMetricsLogger:
         total_tokens_seen: int,
         peak_vram_mb: float,
         quantization_stats: dict[str, Any] | None = None,
+        generated_samples: dict[str, Any] | None = None,
     ) -> Path:
         """Write final benchmark summary JSON for cross-run comparison."""
         losses = [r.loss for r in self._records]
@@ -152,6 +153,7 @@ class BaselineMetricsLogger:
             "total_tokens_seen": total_tokens_seen,
             "param_counts": param_counts,
             "quantization_stats": quantization_stats,
+            "generated_samples": generated_samples,
             "config": config_dict,
         }
         self.summary_path.write_text(

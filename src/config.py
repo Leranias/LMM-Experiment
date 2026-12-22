@@ -185,6 +185,16 @@ class LoggingConfig:
 
 
 @dataclass(frozen=True)
+class GenerationConfig:
+    """Optional end-of-run qualitative text sample generation config."""
+
+    prompt: str
+    max_new_tokens: int
+    temperature: float
+    top_k: int
+
+
+@dataclass(frozen=True)
 class TrainExperimentConfig:
     """Milestone 2+ streaming training root configuration."""
 
@@ -195,6 +205,7 @@ class TrainExperimentConfig:
     training: TrainLoopConfig
     checkpoint: CheckpointConfig
     logging: LoggingConfig
+    generation: GenerationConfig | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -526,6 +537,29 @@ def parse_train_config(raw: dict[str, Any]) -> TrainExperimentConfig:
         write_jsonl=bool(_require(l_raw, "write_jsonl", "logging")),
     )
 
+    # Optional end-of-run text generation block (strictly validated when present)
+    generation_cfg: GenerationConfig | None = None
+    if "generation" in raw and raw["generation"] is not None:
+        g_raw = raw["generation"]
+        prompt = str(_require(g_raw, "prompt", "generation"))
+        max_new_tokens = int(_require(g_raw, "max_new_tokens", "generation"))
+        temperature = float(_require(g_raw, "temperature", "generation"))
+        top_k = int(_require(g_raw, "top_k", "generation"))
+        if not prompt:
+            raise ConfigValidationError("generation.prompt must be non-empty.")
+        if max_new_tokens < 1:
+            raise ConfigValidationError("generation.max_new_tokens must be >= 1.")
+        if temperature < 0.0:
+            raise ConfigValidationError("generation.temperature must be >= 0.0.")
+        if top_k < 0:
+            raise ConfigValidationError("generation.top_k must be >= 0.")
+        generation_cfg = GenerationConfig(
+            prompt=prompt,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_k=top_k,
+        )
+
     return TrainExperimentConfig(
         seed=seed,
         precision=precision,
@@ -534,6 +568,7 @@ def parse_train_config(raw: dict[str, Any]) -> TrainExperimentConfig:
         training=training,
         checkpoint=checkpoint,
         logging=logging_cfg,
+        generation=generation_cfg,
     )
 
 

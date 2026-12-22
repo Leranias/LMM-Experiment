@@ -1,0 +1,88 @@
+# Milestone 2C: 3,000-Step Stress Test (~4.6M Tokens) - LowRankBitLinear 0.25 Bit WITH Engram (RTX 3060 12 GB)
+
+seed: 42
+
+precision:
+  master_dtype: fp32
+  autocast_dtype: bf16
+  use_autocast: true
+
+model:
+  vocab_size: 151936
+  hidden_size: 256
+  num_layers: 4
+  num_heads: 4
+  num_kv_heads: 2
+  intermediate_size: 768
+  max_seq_len: 512
+  rms_norm_eps: 1.0e-6
+  rope_theta: 10000.0
+  tie_word_embeddings: true
+
+  bitlinear:
+    enabled: true
+    mode: "lowrank_bitlinear"
+    target_bits: 0.25
+    eps: 1.0e-5
+
+  engram:
+    enabled: true
+    layer_indices: [1, 3]
+    table_size: 8192
+    ngram_orders: [2, 3]
+    num_heads: 4
+    head_dim: 32
+    conv_kernel_size: 4
+
+  mamba_adapter:
+    enabled: true
+    backend: "pytorch_ssm"
+    num_layers: 2
+    d_state: 16
+    d_conv: 4
+    expand: 2
+    num_memory_tokens: 16
+
+data:
+  dataset_name: "roneneldan/TinyStories"
+  dataset_config: null
+  split: "train"
+  text_column: "text"
+  tokenizer_name: "Qwen/Qwen2.5-0.5B"
+  streaming: true
+  shuffle_buffer_size: 256
+  context_len: 64
+  target_len: 128
+
+training:
+  device: "cuda"
+  optimizer: "adamw"
+  learning_rate: 2.0e-3
+  min_learning_rate: 2.0e-4
+  weight_decay: 0.01
+  betas: [0.9, 0.95]
+  grad_clip_norm: 1.0
+  max_steps: 3000
+  batch_size: 4
+  grad_accum_steps: 2
+  warmup_steps: 100
+  lr_schedule: "cosine"
+
+checkpoint:
+  dir: "checkpoints/m2c_lowrank_025bit_3k"
+  save_every_steps: 1000
+  save_total_limit: 2
+  resume_from_checkpoint: false
+
+logging:
+  output_dir: "runs"
+  run_name: "m2c_lowrank_025bit_3k"
+  log_every_steps: 10
+  write_csv: true
+  write_jsonl: true
+
+generation:
+  prompt: "Once upon a time, there was a little"
+  max_new_tokens: 60
+  temperature: 0.8
+  top_k: 40

@@ -331,7 +331,7 @@ def train_streaming(
         step_losses.append(accum_loss)
         step_tps.append(tps)
 
-        if step % cfg.logging.log_every_steps == 0 or step == cfg.training.max_steps:
+        if step == 1 or step % cfg.logging.log_every_steps == 0 or step == cfg.training.max_steps:
             q_stats = model.quantization_stats()
             metrics = StepMetrics(
                 step=step,
@@ -367,7 +367,8 @@ def train_streaming(
             )
             logger.log_step(metrics)
 
-            if verbose and (step == 1 or step % 10 == 0 or step == cfg.training.max_steps):
+            print_every = max(10, cfg.training.max_steps // 30)
+            if verbose and (step == 1 or step % print_every == 0 or step == cfg.training.max_steps):
                 cb_str = ""
                 if q_stats["codebook_active_mean"] is not None:
                     cb_str = (
@@ -400,6 +401,51 @@ def train_streaming(
                     f"({on_disk}/{cfg.checkpoint.save_total_limit} on disk)"
                 )
 
+    generated_samples: dict[str, Any] | None = None
+    if cfg.generation is not None:
+        g_cfg = cfg.generation
+        prompt_token_ids = tokenizer.encode(g_cfg.prompt, add_special_tokens=False)
+        prompt_tensor = torch.tensor([prompt_token_ids], dtype=torch.long, device=device)
+        decode_fn = getattr(tokenizer, "decode", None)
+        amp_dtype = autocast_dtype if use_amp else None
+
+        greedy_ids = model.generate(
+            prompt_ids=prompt_tensor,
+            max_new_tokens=g_cfg.max_new_tokens,
+            temperature=0.0,
+            top_k=0,
+            eos_token_id=tokenizer.eos_token_id,
+            autocast_dtype=amp_dtype,
+        )[0].tolist()
+        sampled_ids = model.generate(
+            prompt_ids=prompt_tensor,
+            max_new_tokens=g_cfg.max_new_tokens,
+            temperature=g_cfg.temperature,
+            top_k=g_cfg.top_k,
+            eos_token_id=tokenizer.eos_token_id,
+            autocast_dtype=amp_dtype,
+            seed=cfg.seed,
+        )[0].tolist()
+
+        if callable(decode_fn):
+            greedy_text = str(decode_fn(greedy_ids, skip_special_tokens=True))
+            sampled_text = str(decode_fn(sampled_ids, skip_special_tokens=True))
+        else:
+            greedy_text = " ".join(str(t) for t in greedy_ids)
+            sampled_text = " ".join(str(t) for t in sampled_ids)
+
+        generated_samples = {
+            "prompt": g_cfg.prompt,
+            "max_new_tokens": g_cfg.max_new_tokens,
+            "temperature": g_cfg.temperature,
+            "top_k": g_cfg.top_k,
+            "greedy": greedy_text,
+            "sampled": sampled_text,
+        }
+        if verbose:
+            print(f"[Sample | Greedy]    {greedy_text}")
+            print(f"[Sample | T={g_cfg.temperature}]    {sampled_text}")
+
     summary_path = logger.write_summary(
         run_name=cfg.logging.run_name,
         device_name=device_name,
@@ -408,6 +454,7 @@ def train_streaming(
         total_tokens_seen=total_tokens_seen,
         peak_vram_mb=round(peak_vram_mb, 2),
         quantization_stats=model.quantization_stats(),
+        generated_samples=generated_samples,
     )
 
     steady_tps = step_tps[1:] if len(step_tps) >= 3 else step_tps

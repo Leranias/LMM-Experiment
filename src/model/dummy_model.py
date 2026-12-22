@@ -8,6 +8,7 @@ Integrates all three core components:
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import math
 
 import torch
@@ -394,3 +395,67 @@ class DummyQwenHybridModel(nn.Module):
             )
             out["loss"] = loss
         return out
+
+    @torch.no_grad()
+    def generate(
+        self,
+        prompt_ids: torch.Tensor,
+        max_new_tokens: int,
+        temperature: float = 0.0,
+        top_k: int = 0,
+        eos_token_id: int | None = None,
+        autocast_dtype: torch.dtype | None = None,
+        seed: int | None = None,
+    ) -> torch.Tensor:
+        """Autoregressively generate up to max_new_tokens from prompt_ids of shape (1, P)."""
+        if prompt_ids.ndim != 2 or prompt_ids.shape[0] != 1:
+            raise ValueError(f"Expected prompt_ids of shape (1, P), got {tuple(prompt_ids.shape)}")
+        if max_new_tokens < 1:
+            return prompt_ids.clone()
+
+        was_training = self.training
+        self.eval()
+        device = prompt_ids.device
+        mem_len = self.cfg.mamba_adapter.num_memory_tokens if self.mamba_adapter is not None else 0
+        max_tok_window = self.cfg.max_seq_len - mem_len
+
+        gen: torch.Generator | None = None
+        if temperature > 0.0 and seed is not None:
+            gen = torch.Generator(device=device).manual_seed(seed)
+
+        generated = prompt_ids.clone()
+        ctx_ids = prompt_ids if self.mamba_adapter is not None else None
+
+        try:
+            for _ in range(max_new_tokens):
+                cur_input = (
+                    generated[:, -max_tok_window:]
+                    if generated.shape[1] > max_tok_window
+                    else generated
+                )
+                amp_ctx = (
+                    torch.amp.autocast(device_type=device.type, dtype=autocast_dtype)
+                    if autocast_dtype is not None
+                    else nullcontext()
+                )
+                with amp_ctx:
+                    out = self.forward(input_ids=cur_input, context_ids=ctx_ids)
+
+                next_logits = out["logits"][:, -1, :].float()
+                if temperature <= 0.0:
+                    next_token = next_logits.argmax(dim=-1, keepdim=True)
+                else:
+                    scaled = next_logits / temperature
+                    if top_k > 0 and top_k < scaled.shape[-1]:
+                        top_vals, _ = torch.topk(scaled, top_k, dim=-1)
+                        scaled = scaled.masked_fill(scaled < top_vals[:, -1:], float("-inf"))
+                    probs = F.softmax(scaled, dim=-1)
+                    next_token = torch.multinomial(probs, num_samples=1, generator=gen)
+
+                generated = torch.cat([generated, next_token], dim=1)
+                if eos_token_id is not None and int(next_token.item()) == eos_token_id:
+                    break
+        finally:
+            self.train(was_training)
+
+        return generated

@@ -31,6 +31,7 @@ class RunRow:
     codebook_util_str: str
     tokens_per_sec: float
     peak_vram_mb: float
+    generated_samples: dict[str, Any] | None = None
 
 
 def _extract_bits(summary: dict[str, Any]) -> tuple[str, float, float]:
@@ -72,24 +73,41 @@ def _format_codebook_util(summary: dict[str, Any]) -> str:
 def load_run_rows(
     runs_dir: str | Path,
     baseline_name: str = "m2_local_158bit_baseline",
+    prefix: str | None = None,
 ) -> list[RunRow]:
-    """Load all summary.json files in runs_dir and compute delta vs. baseline."""
+    """Load all summary.json files in runs_dir (optionally filtered by prefix) and compute delta vs. baseline."""
     root = Path(runs_dir)
     if not root.exists():
         raise FileNotFoundError(f"Runs directory not found: {root}")
 
     summaries: list[dict[str, Any]] = []
     for path in sorted(root.glob("*/summary.json")):
-        summaries.append(json.loads(path.read_text(encoding="utf-8")))
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if prefix and not str(data.get("run_name", "")).startswith(prefix):
+            continue
+        summaries.append(data)
 
     if not summaries:
-        raise FileNotFoundError(f"No */summary.json files found under {root}")
+        raise FileNotFoundError(
+            f"No matching */summary.json files found under {root} (prefix={prefix!r})"
+        )
 
     baseline_loss: float | None = None
     for s in summaries:
         if s.get("run_name") == baseline_name and s.get("mean_loss_last_10") is not None:
             baseline_loss = float(s["mean_loss_last_10"])
             break
+
+    # If filtering by prefix excluded the default baseline, pick the first 1.58bit Engram-ON run in scope
+    if baseline_loss is None:
+        for s in summaries:
+            mode, _, _ = _extract_bits(s)
+            engram_on = bool(
+                s.get("config", {}).get("model", {}).get("engram", {}).get("enabled", False)
+            )
+            if mode == "1.58bit" and engram_on and s.get("mean_loss_last_10") is not None:
+                baseline_loss = float(s["mean_loss_last_10"])
+                break
 
     rows: list[RunRow] = []
     for s in summaries:
@@ -111,6 +129,7 @@ def load_run_rows(
                 codebook_util_str=_format_codebook_util(s),
                 tokens_per_sec=float(s["mean_tokens_per_sec"]),
                 peak_vram_mb=float(s["peak_vram_mb"]),
+                generated_samples=s.get("generated_samples"),
             )
         )
 
@@ -119,7 +138,7 @@ def load_run_rows(
     return rows
 
 
-def format_table(rows: list[RunRow], markdown: bool = False) -> str:
+def format_table(rows: list[RunRow], markdown: bool = False, show_samples: bool = False) -> str:
     """Format RunRows as an aligned ASCII or GitHub Markdown table plus Engram ablation summary."""
     headers = [
         "Run-Name",
@@ -192,6 +211,20 @@ def format_table(rows: list[RunRow], markdown: bool = False) -> str:
         lines.append("Engram-Ablation (positiver Wert = Verlust, den die Engram-Tabelle abfängt):")
         lines.extend(ablation_lines)
 
+    if show_samples:
+        sample_rows = [r for r in rows if r.generated_samples]
+        if sample_rows:
+            lines.append("")
+            lines.append("Generierte Text-Samples:")
+            for r in sample_rows:
+                gs = r.generated_samples or {}
+                lines.append(
+                    f"\n[{r.run_name}] ({r.mode}, {r.effective_bits:.2f} Bit, "
+                    f"Engram={'AN' if r.engram_enabled else 'AUS'})"
+                )
+                lines.append(f"  Greedy:          {gs.get('greedy', '')}")
+                lines.append(f"  Sample (T={gs.get('temperature')}): {gs.get('sampled', '')}")
+
     return "\n".join(lines)
 
 
@@ -204,11 +237,22 @@ def main() -> int:
         default="m2_local_158bit_baseline",
         help="Run name used as 1.58-bit reference baseline.",
     )
+    parser.add_argument(
+        "--prefix",
+        type=str,
+        default=None,
+        help="Optional run_name prefix filter (e.g. 'm2c_').",
+    )
     parser.add_argument("--markdown", action="store_true", help="Emit GitHub-flavored Markdown table.")
+    parser.add_argument(
+        "--show-samples",
+        action="store_true",
+        help="Also print generated text samples stored in summary.json.",
+    )
     args = parser.parse_args()
 
-    rows = load_run_rows(args.runs_dir, baseline_name=args.baseline)
-    print(format_table(rows, markdown=args.markdown))
+    rows = load_run_rows(args.runs_dir, baseline_name=args.baseline, prefix=args.prefix)
+    print(format_table(rows, markdown=args.markdown, show_samples=args.show_samples))
     return 0
 
 
