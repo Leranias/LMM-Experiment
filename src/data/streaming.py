@@ -6,12 +6,14 @@ Hard rules enforced here:
   model.vocab_size >= len(tokenizer).
 - Continuously packs tokenized documents with EOS separators into fixed (context_len, target_len)
   windows so zero tokens are wasted on padding.
+- Tracks docs_consumed and uses native ds.skip(docs_consumed) for fast Colab/RunPod resumes.
 """
 
 from __future__ import annotations
 
 from collections import deque
 from collections.abc import Iterable, Iterator
+import itertools
 from typing import Any, Protocol
 
 import torch
@@ -47,8 +49,12 @@ def load_qwen_tokenizer(tokenizer_name: str, expected_min_vocab: int | None = No
     return tokenizer
 
 
-def open_streaming_text_source(data_cfg: DataConfig, seed: int) -> Iterable[dict[str, Any]]:
-    """Open a HuggingFace dataset strictly in streaming=True mode (anti-data-bloat)."""
+def open_streaming_text_source(
+    data_cfg: DataConfig,
+    seed: int,
+    skip_docs: int = 0,
+) -> Iterable[dict[str, Any]]:
+    """Open a HuggingFace dataset strictly in streaming=True mode with optional fast native skip."""
     if data_cfg.streaming is not True:
         raise ValueError(
             "HARD RULE VIOLATION: Refusing to load HuggingFace dataset with streaming != True."
@@ -67,6 +73,8 @@ def open_streaming_text_source(data_cfg: DataConfig, seed: int) -> Iterable[dict
 
     if data_cfg.shuffle_buffer_size > 0:
         ds = ds.shuffle(seed=seed, buffer_size=data_cfg.shuffle_buffer_size)
+    if skip_docs > 0:
+        ds = ds.skip(skip_docs)
     return ds
 
 
@@ -82,6 +90,8 @@ class PackedWindowStream:
         target_len: int,
         batch_size: int,
         skip_windows: int = 0,
+        skip_docs: int = 0,
+        already_skipped_docs: int = 0,
     ) -> None:
         if context_len < 1 or target_len < 2:
             raise ValueError("context_len >= 1 and target_len >= 2 required.")
@@ -99,21 +109,33 @@ class PackedWindowStream:
         self.batch_size = batch_size
         self.eos_id = int(tokenizer.eos_token_id)
 
+        self._initial_skip_docs = max(0, skip_docs)
+        self.docs_consumed: int = max(0, already_skipped_docs)
         self.windows_consumed: int = 0
         self._window_iter = self._iter_windows()
 
-        # Fast-forward stream on checkpoint resume so Colab restarts do not repeat seen windows
+        # Optional fine-grained window fast-forward (used when resuming legacy checkpoints or tests)
         if skip_windows > 0:
             for _ in range(skip_windows):
                 next(self._window_iter)
 
     def _iter_windows(self) -> Iterator[tuple[list[int], list[int]]]:
         token_buffer: deque[int] = deque()
-        emitted_any_in_epoch = False
+        first_epoch = True
 
         while True:
             emitted_any_in_epoch = False
-            for record in self.records:
+            source_iter: Iterable[dict[str, Any]] = self.records
+            if first_epoch and self._initial_skip_docs > 0:
+                if hasattr(source_iter, "skip") and callable(getattr(source_iter, "skip")):
+                    source_iter = source_iter.skip(self._initial_skip_docs)  # type: ignore[attr-defined]
+                else:
+                    source_iter = itertools.islice(source_iter, self._initial_skip_docs, None)
+                self.docs_consumed += self._initial_skip_docs
+            first_epoch = False
+
+            for record in source_iter:
+                self.docs_consumed += 1
                 if self.text_column not in record:
                     raise KeyError(
                         f"Configured data.text_column='{self.text_column}' not found in record keys: "

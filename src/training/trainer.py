@@ -151,6 +151,7 @@ def train_streaming(
     *,
     tokenizer_override: TokenizerLike | None = None,
     records_override: Iterable[dict[str, Any]] | None = None,
+    stop_at_step: int | None = None,
     verbose: bool = True,
 ) -> TrainRunResult:
     """Run streaming training with checkpoint rotation and structured baseline logging."""
@@ -162,6 +163,7 @@ def train_streaming(
 
     expected_master = cfg.precision.torch_master_dtype()
     model = DummyQwenHybridModel(cfg.model).to(device=device, dtype=expected_master)
+    model.set_gradient_checkpointing(cfg.training.gradient_checkpointing)
     for name, param in model.named_parameters():
         if param.dtype != expected_master:
             raise AssertionError(
@@ -178,6 +180,7 @@ def train_streaming(
     start_step = 0
     total_tokens_seen = 0
     windows_consumed = 0
+    docs_consumed = 0
 
     if cfg.checkpoint.resume_from_checkpoint:
         latest = ckpt_mgr.latest_checkpoint()
@@ -193,10 +196,11 @@ def train_streaming(
             extra = payload.get("extra_state", {})
             total_tokens_seen = int(extra.get("total_tokens_seen", 0))
             windows_consumed = int(extra.get("windows_consumed", 0))
+            docs_consumed = int(extra.get("docs_consumed", 0))
             if verbose:
                 print(
                     f"[Resume] Loaded checkpoint {latest} (step={start_step}, "
-                    f"tokens_seen={total_tokens_seen:,}, windows_consumed={windows_consumed:,})"
+                    f"tokens_seen={total_tokens_seen:,}, docs_consumed={docs_consumed:,})"
                 )
         elif verbose:
             print(f"[Resume] No checkpoint found in {cfg.checkpoint.dir}; starting fresh at step 0.")
@@ -207,19 +211,34 @@ def train_streaming(
         if tokenizer_override is not None
         else load_qwen_tokenizer(cfg.data.tokenizer_name, expected_min_vocab=cfg.model.vocab_size)
     )
-    records = (
-        records_override
-        if records_override is not None
-        else open_streaming_text_source(cfg.data, seed=cfg.seed)
-    )
-    stream = PackedWindowStream(
-        records=records,
-        tokenizer=tokenizer,
-        text_column=cfg.data.text_column,
-        context_len=cfg.data.context_len,
-        target_len=cfg.data.target_len,
-        batch_size=cfg.training.batch_size,
-        skip_windows=windows_consumed,
+    if records_override is not None:
+        records = records_override
+        stream = PackedWindowStream(
+            records=records,
+            tokenizer=tokenizer,
+            text_column=cfg.data.text_column,
+            context_len=cfg.data.context_len,
+            target_len=cfg.data.target_len,
+            batch_size=cfg.training.batch_size,
+            skip_docs=docs_consumed,
+            skip_windows=windows_consumed if docs_consumed == 0 else 0,
+        )
+    else:
+        records = open_streaming_text_source(cfg.data, seed=cfg.seed, skip_docs=docs_consumed)
+        stream = PackedWindowStream(
+            records=records,
+            tokenizer=tokenizer,
+            text_column=cfg.data.text_column,
+            context_len=cfg.data.context_len,
+            target_len=cfg.data.target_len,
+            batch_size=cfg.training.batch_size,
+            already_skipped_docs=docs_consumed,
+        )
+
+    effective_end_step = (
+        min(cfg.training.max_steps, stop_at_step)
+        if stop_at_step is not None
+        else cfg.training.max_steps
     )
 
     logger = BaselineMetricsLogger(
@@ -241,6 +260,8 @@ def train_streaming(
         print(
             f"[Quant] Mode={init_q_stats['mode']} | EffBits={init_q_stats['effective_bits_per_param']:.4f} "
             f"| AmortBits={init_q_stats['amortized_bits_per_param']:.4f} "
+            f"| VirtualTotal={init_q_stats['virtual_total_params']:,} "
+            f"| GradCkpt={cfg.training.gradient_checkpointing} "
             f"| Engram={'ON' if cfg.model.engram.enabled else 'OFF'}"
         )
         print(
@@ -261,7 +282,7 @@ def train_streaming(
     peak_vram_mb = 0.0
 
     model.train()
-    for step in range(start_step + 1, cfg.training.max_steps + 1):
+    for step in range(start_step + 1, effective_end_step + 1):
         t0 = time.perf_counter()
         optimizer.zero_grad(set_to_none=True)
         accum_loss = 0.0
@@ -331,7 +352,7 @@ def train_streaming(
         step_losses.append(accum_loss)
         step_tps.append(tps)
 
-        if step == 1 or step % cfg.logging.log_every_steps == 0 or step == cfg.training.max_steps:
+        if step == 1 or step % cfg.logging.log_every_steps == 0 or step == effective_end_step:
             q_stats = model.quantization_stats()
             metrics = StepMetrics(
                 step=step,
@@ -367,8 +388,8 @@ def train_streaming(
             )
             logger.log_step(metrics)
 
-            print_every = max(10, cfg.training.max_steps // 30)
-            if verbose and (step == 1 or step % print_every == 0 or step == cfg.training.max_steps):
+            print_every = max(5, min(100, cfg.training.max_steps // 10 if cfg.training.max_steps <= 100 else cfg.training.max_steps // 30))
+            if verbose and (step == 1 or step % print_every == 0 or step == effective_end_step):
                 cb_str = ""
                 if q_stats["codebook_active_mean"] is not None:
                     cb_str = (
@@ -381,7 +402,9 @@ def train_streaming(
                     f"tok/s={tps:,.0f} | vram={vram_alloc_mb:.0f}/{peak_vram_mb:.0f} MiB{cb_str}"
                 )
 
-        if cfg.checkpoint.save_every_steps > 0 and step % cfg.checkpoint.save_every_steps == 0:
+        if cfg.checkpoint.save_every_steps > 0 and (
+            step % cfg.checkpoint.save_every_steps == 0 or step == effective_end_step
+        ):
             saved_dir = ckpt_mgr.save(
                 step=step,
                 model=model,
@@ -391,6 +414,7 @@ def train_streaming(
                     "loss": accum_loss,
                     "total_tokens_seen": total_tokens_seen,
                     "windows_consumed": stream.windows_consumed,
+                    "docs_consumed": stream.docs_consumed,
                 },
             )
             on_disk = len(ckpt_mgr.list_checkpoints())
@@ -463,7 +487,7 @@ def train_streaming(
     return TrainRunResult(
         device_name=device_name,
         start_step=start_step,
-        end_step=max(start_step, cfg.training.max_steps),
+        end_step=max(start_step, effective_end_step),
         initial_loss=step_losses[0] if step_losses else None,
         final_loss=step_losses[-1] if step_losses else None,
         mean_tokens_per_sec=mean_tps,

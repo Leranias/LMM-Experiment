@@ -1,0 +1,92 @@
+# Milestone 3: Local 50-Step Smoke Test for ~100M Standalone Architecture (RTX 3060 12 GB)
+# Tests VRAM, speed, FineWeb-Edu streaming, gradient checkpointing, and 25+25 --resume.
+# RULE: Never modify hyperparameters, precision, architecture, or backend silently.
+
+seed: 42
+
+precision:
+  master_dtype: fp32        # Master weights stay in FP32 to preserve small STE updates
+  autocast_dtype: bf16      # Forward/Backward autocast precision (native on RTX 3060 Ampere)
+  use_autocast: true
+
+model:
+  vocab_size: 151936        # Qwen2.5 vocabulary (factorized tied embeddings)
+  embed_dim: 256            # Factorized tied embeddings (256 <-> 768) keep embedding share ~39%
+  hidden_size: 768
+  num_layers: 16
+  num_heads: 12
+  num_kv_heads: 4
+  intermediate_size: 2560
+  max_seq_len: 512
+  rms_norm_eps: 1.0e-6
+  rope_theta: 10000.0
+  tie_word_embeddings: true
+
+  bitlinear:
+    enabled: true
+    mode: "lowrank_bitlinear"
+    target_bits: 0.25       # 18.8M stored params = 119.5M effective virtual Transformer capacity
+    eps: 1.0e-5
+
+  engram:
+    enabled: true
+    layer_indices: [3, 7, 11, 15]
+    table_size: 16384
+    ngram_orders: [2, 3]    # Deterministic multi-head N-gram hashing (DeepSeek-Engram style)
+    num_heads: 4
+    head_dim: 48
+    conv_kernel_size: 4
+
+  mamba_adapter:
+    enabled: true
+    backend: "pytorch_ssm"  # Explicit local Windows backend (NO silent fallback)
+    num_layers: 3
+    d_state: 16
+    d_conv: 4
+    expand: 2
+    num_memory_tokens: 32
+
+data:
+  dataset_name: "HuggingFaceFW/fineweb-edu"
+  dataset_config: "sample-10BT"
+  split: "train"
+  text_column: "text"
+  tokenizer_name: "Qwen/Qwen2.5-0.5B"
+  streaming: true           # HARD RULE: Must always remain true
+  shuffle_buffer_size: 256
+  context_len: 128
+  target_len: 256
+
+training:
+  device: "cuda"
+  optimizer: "adamw"        # Explicit local optimizer (NO silent fallback)
+  gradient_checkpointing: true
+  learning_rate: 1.0e-3
+  min_learning_rate: 1.0e-4
+  weight_decay: 0.01
+  betas: [0.9, 0.95]
+  grad_clip_norm: 1.0
+  max_steps: 50
+  batch_size: 2
+  grad_accum_steps: 4
+  warmup_steps: 10
+  lr_schedule: "cosine"
+
+checkpoint:
+  dir: "checkpoints/m3_100m_local_smoke"
+  save_every_steps: 25
+  save_total_limit: 2       # HARD RULE: Must never exceed 2
+  resume_from_checkpoint: false
+
+logging:
+  output_dir: "runs"
+  run_name: "m3_100m_local_smoke"
+  log_every_steps: 5
+  write_csv: true
+  write_jsonl: true
+
+generation:
+  prompt: "The history of science shows that"
+  max_new_tokens: 40
+  temperature: 0.8
+  top_k: 40

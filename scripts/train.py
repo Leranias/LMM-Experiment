@@ -1,8 +1,9 @@
-"""CLI entry point for Milestone 2+ streaming training (Local & Colab)."""
+"""CLI entry point for Milestone 2+ & Milestone 3 streaming training (Local, Colab, RunPod)."""
 
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import gc
 import sys
 from pathlib import Path
@@ -19,7 +20,7 @@ from src.training.trainer import train_streaming
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Run streaming training (Qwen 1-Bit + Mamba + Engram)."
+        description="Run streaming training (LowRankBitLinear/BitLinear + Mamba + Engram)."
     )
     parser.add_argument(
         "--config",
@@ -28,6 +29,29 @@ def main() -> int:
         required=True,
         help="One or more paths to versioned YAML training configs.",
     )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume from the latest checkpoint in checkpoint.dir (Model, Optimizer, Scheduler, Stream, RNG).",
+    )
+    parser.add_argument(
+        "--checkpoint-dir",
+        type=str,
+        default=None,
+        help="Optional override for checkpoint directory (e.g. Google Drive or RunPod volume).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=str,
+        default=None,
+        help="Optional override for baseline metrics output directory.",
+    )
+    parser.add_argument(
+        "--stop-at-step",
+        type=int,
+        default=None,
+        help="Optional step to stop early while preserving the full config LR schedule (for resume testing).",
+    )
     args = parser.parse_args()
 
     for idx, config_path in enumerate(args.config, start=1):
@@ -35,6 +59,29 @@ def main() -> int:
             print(f"\n================ [{idx}/{len(args.config)}] {config_path} ================")
 
         cfg = load_train_config(config_path)
+
+        # Apply explicit user-supplied operational CLI flags (never silent hyperparameter changes)
+        if args.resume or args.checkpoint_dir is not None:
+            cfg = replace(
+                cfg,
+                checkpoint=replace(
+                    cfg.checkpoint,
+                    resume_from_checkpoint=(
+                        True if args.resume else cfg.checkpoint.resume_from_checkpoint
+                    ),
+                    dir=(
+                        args.checkpoint_dir
+                        if args.checkpoint_dir is not None
+                        else cfg.checkpoint.dir
+                    ),
+                ),
+            )
+        if args.output_dir is not None:
+            cfg = replace(
+                cfg,
+                logging=replace(cfg.logging, output_dir=args.output_dir),
+            )
+
         print(f"[Config] Loaded {config_path}")
         print(
             f"[Config] Precision: master={cfg.precision.master_dtype}, "
@@ -43,14 +90,15 @@ def main() -> int:
         print(
             f"[Config] Backend={cfg.model.mamba_adapter.backend} | "
             f"Optimizer={cfg.training.optimizer} | BitLinear={cfg.model.bitlinear.mode} | "
-            f"Engram={cfg.model.engram.enabled} | save_total_limit={cfg.checkpoint.save_total_limit}"
+            f"Engram={cfg.model.engram.enabled} | GradCkpt={cfg.training.gradient_checkpointing} | "
+            f"Resume={cfg.checkpoint.resume_from_checkpoint} | save_total_limit={cfg.checkpoint.save_total_limit}"
         )
 
-        result = train_streaming(cfg, verbose=True)
+        result = train_streaming(cfg, stop_at_step=args.stop_at_step, verbose=True)
 
         print("\n=== Training Run Complete ===")
         print(f"Device:                  {result.device_name}")
-        print(f"Steps:                   {result.start_step} -> {result.end_step}")
+        print(f"Steps:                   {result.start_step} -> {result.end_step} (target max_steps={cfg.training.max_steps})")
         if result.initial_loss is not None and result.final_loss is not None:
             print(
                 f"Loss:                    {result.initial_loss:.4f} -> {result.final_loss:.4f} "

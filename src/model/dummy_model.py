@@ -14,6 +14,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.utils.checkpoint as ckpt_utils
 
 from src.config import ModelConfig
 
@@ -207,14 +208,30 @@ class HybridTransformerBlock(nn.Module):
 
 
 class DummyQwenHybridModel(nn.Module):
-    """~10M parameter Mini-Qwen hybrid model integrating BitLinear + Engram + Mamba."""
+    """Standalone Hybrid Transformer integrating LowRankBitLinear/BitLinear + Engram + Mamba."""
 
     def __init__(self, cfg: ModelConfig) -> None:
         super().__init__()
         self.cfg = cfg
+        self.gradient_checkpointing = False
+        self.embed_dim = cfg.embed_dim if cfg.embed_dim is not None else cfg.hidden_size
+        self.uses_factorized_embeddings = self.embed_dim != cfg.hidden_size
 
-        self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
+        self.embed_tokens = nn.Embedding(cfg.vocab_size, self.embed_dim)
         nn.init.normal_(self.embed_tokens.weight, mean=0.0, std=0.02)
+
+        if self.uses_factorized_embeddings:
+            self.embed_in_proj: nn.Linear | None = nn.Linear(
+                self.embed_dim, cfg.hidden_size, bias=False
+            )
+            self.embed_out_proj: nn.Linear | None = nn.Linear(
+                cfg.hidden_size, self.embed_dim, bias=False
+            )
+            nn.init.normal_(self.embed_in_proj.weight, mean=0.0, std=0.02)
+            nn.init.normal_(self.embed_out_proj.weight, mean=0.0, std=0.02)
+        else:
+            self.embed_in_proj = None
+            self.embed_out_proj = None
 
         self.rotary = RotaryEmbedding(
             head_dim=cfg.hidden_size // cfg.num_heads,
@@ -240,11 +257,20 @@ class DummyQwenHybridModel(nn.Module):
             [HybridTransformerBlock(cfg, layer_idx=i) for i in range(cfg.num_layers)]
         )
         self.norm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
-        self.lm_head = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False)
+        self.lm_head = nn.Linear(self.embed_dim, cfg.vocab_size, bias=False)
         if cfg.tie_word_embeddings:
             self.lm_head.weight = self.embed_tokens.weight
         else:
             nn.init.normal_(self.lm_head.weight, mean=0.0, std=0.02)
+
+    def set_gradient_checkpointing(self, enabled: bool) -> None:
+        self.gradient_checkpointing = bool(enabled)
+
+    def _embed_ids(self, token_ids: torch.Tensor) -> torch.Tensor:
+        emb = self.embed_tokens(token_ids)
+        if self.embed_in_proj is not None:
+            return self.embed_in_proj(emb)
+        return emb
 
     def parameter_breakdown(self) -> dict[str, int]:
         """Return parameter counts by component for inspection & logging."""
@@ -269,7 +295,7 @@ class DummyQwenHybridModel(nn.Module):
                 counts["mamba_adapter"] += n
             elif any(k in name for k in ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")):
                 counts["bitlinear"] += n
-            elif name.startswith("embed_tokens") or name.startswith("lm_head"):
+            elif name.startswith(("embed_tokens", "lm_head", "embed_in_proj", "embed_out_proj")):
                 counts["embeddings_and_head"] += n
             else:
                 counts["other"] += n
@@ -308,6 +334,11 @@ class DummyQwenHybridModel(nn.Module):
         stats: dict[str, float | int | str | None] = {
             "mode": self.cfg.bitlinear.mode if self.cfg.bitlinear.enabled else "fp_linear",
             "virtual_linear_params": total_virtual,
+            "virtual_total_params": (
+                self.parameter_breakdown()["total"]
+                - self.parameter_breakdown()["bitlinear"]
+                + total_virtual
+            ),
             "effective_bits_per_param": round(eff_bits, 4),
             "amortized_bits_per_param": round(amort_bits, 4),
             "codebook_layers": len(cb_layers),
@@ -352,14 +383,14 @@ class DummyQwenHybridModel(nn.Module):
         labels: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Forward pass returning logits, optional next-token CE loss, and optional aux loss."""
-        tok_embeds = self.embed_tokens(input_ids)
+        tok_embeds = self._embed_ids(input_ids)
 
         if self.mamba_adapter is not None:
             if context_ids is None:
                 raise ValueError(
                     "mamba_adapter is enabled in config, so context_ids must be provided."
                 )
-            ctx_embeds = self.embed_tokens(context_ids)
+            ctx_embeds = self._embed_ids(context_ids)
             mem_prefix = self.mamba_adapter(ctx_embeds)
             mem_len = mem_prefix.shape[1]
             hidden = torch.cat([mem_prefix, tok_embeds], dim=1)
@@ -375,10 +406,23 @@ class DummyQwenHybridModel(nn.Module):
 
         cos, sin = self.rotary(total_len, dtype=hidden.dtype)
         for layer in self.layers:
-            hidden = layer(hidden, cos, sin, input_ids=input_ids, mem_len=mem_len)
+            if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
+                hidden = ckpt_utils.checkpoint(
+                    layer,
+                    hidden,
+                    cos,
+                    sin,
+                    input_ids,
+                    mem_len,
+                    use_reentrant=False,
+                )
+            else:
+                hidden = layer(hidden, cos, sin, input_ids=input_ids, mem_len=mem_len)
 
         hidden = self.norm(hidden)
         target_hidden = hidden[:, mem_len:, :] if mem_len > 0 else hidden
+        if self.embed_out_proj is not None:
+            target_hidden = self.embed_out_proj(target_hidden)
         logits = self.lm_head(target_hidden)
 
         out: dict[str, torch.Tensor] = {"logits": logits}
@@ -459,3 +503,6 @@ class DummyQwenHybridModel(nn.Module):
             self.train(was_training)
 
         return generated
+
+
+HybridBitMambaEngramModel = DummyQwenHybridModel

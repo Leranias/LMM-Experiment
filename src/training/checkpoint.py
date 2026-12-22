@@ -83,6 +83,12 @@ class CheckpointManager:
             "model_state_dict": model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
             "extra_state": extra_state or {},
+            "rng_state": {
+                "torch_cpu": torch.get_rng_state(),
+                "torch_cuda": (
+                    torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+                ),
+            },
         }
         if scheduler is not None:
             payload["scheduler_state_dict"] = scheduler.state_dict()
@@ -120,6 +126,20 @@ class CheckpointManager:
             optimizer.load_state_dict(payload["optimizer_state_dict"])
         if scheduler is not None and "scheduler_state_dict" in payload:
             scheduler.load_state_dict(payload["scheduler_state_dict"])
+        rng_state = payload.get("rng_state")
+        if isinstance(rng_state, dict):
+            cpu_rng = rng_state.get("torch_cpu")
+            if isinstance(cpu_rng, torch.Tensor):
+                torch.set_rng_state(cpu_rng.detach().to(device="cpu", dtype=torch.uint8))
+            cuda_rng = rng_state.get("torch_cuda")
+            if (
+                torch.cuda.is_available()
+                and isinstance(cuda_rng, list)
+                and len(cuda_rng) == torch.cuda.device_count()
+            ):
+                torch.cuda.set_rng_state_all(
+                    [t.detach().to(device="cpu", dtype=torch.uint8) for t in cuda_rng]
+                )
         return payload
 
     def cleanup_all(self) -> None:

@@ -100,6 +100,7 @@ class ModelConfig:
     bitlinear: BitLinearConfig
     engram: EngramConfig
     mamba_adapter: MambaAdapterConfig
+    embed_dim: int | None = None
 
 
 @dataclass(frozen=True)
@@ -171,6 +172,7 @@ class TrainLoopConfig:
     grad_accum_steps: int
     warmup_steps: int
     lr_schedule: str
+    gradient_checkpointing: bool = False
 
 
 @dataclass(frozen=True)
@@ -243,6 +245,10 @@ def _parse_model(raw: dict[str, Any]) -> ModelConfig:
     rms_norm_eps = float(_require(m_raw, "rms_norm_eps", "model"))
     rope_theta = float(_require(m_raw, "rope_theta", "model"))
     tie_word_embeddings = bool(_require(m_raw, "tie_word_embeddings", "model"))
+    embed_dim_raw = m_raw.get("embed_dim", None)
+    embed_dim = None if embed_dim_raw is None else int(embed_dim_raw)
+    if embed_dim is not None and embed_dim < 1:
+        raise ConfigValidationError(f"model.embed_dim ({embed_dim}) must be >= 1.")
 
     if hidden_size % num_heads != 0:
         raise ConfigValidationError(
@@ -364,6 +370,7 @@ def _parse_model(raw: dict[str, Any]) -> ModelConfig:
         bitlinear=bitlinear,
         engram=engram,
         mamba_adapter=mamba_adapter,
+        embed_dim=embed_dim,
     )
 
 
@@ -520,6 +527,7 @@ def parse_train_config(raw: dict[str, Any]) -> TrainExperimentConfig:
         grad_accum_steps=grad_accum_steps,
         warmup_steps=warmup_steps,
         lr_schedule=lr_schedule,
+        gradient_checkpointing=bool(t_raw.get("gradient_checkpointing", False)),
     )
 
     checkpoint = _parse_checkpoint(raw, require_cleanup_flag=False)
