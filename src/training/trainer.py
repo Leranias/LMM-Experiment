@@ -231,11 +231,17 @@ def train_streaming(
     )
 
     param_counts = model.parameter_breakdown()
+    init_q_stats = model.quantization_stats()
     if verbose:
         print(
             f"[Model] Device={device_name} | Total Params={param_counts['total']:,} "
-            f"(BitLinear={param_counts['bitlinear']:,}, Engram={param_counts['engram']:,}, "
+            f"(Linear={param_counts['bitlinear']:,}, Engram={param_counts['engram']:,}, "
             f"Mamba={param_counts['mamba_adapter']:,}, Emb/Head={param_counts['embeddings_and_head']:,})"
+        )
+        print(
+            f"[Quant] Mode={init_q_stats['mode']} | EffBits={init_q_stats['effective_bits_per_param']:.4f} "
+            f"| AmortBits={init_q_stats['amortized_bits_per_param']:.4f} "
+            f"| Engram={'ON' if cfg.model.engram.enabled else 'OFF'}"
         )
         print(
             f"[Data] Dataset={cfg.data.dataset_name} (streaming={cfg.data.streaming}) | "
@@ -259,6 +265,7 @@ def train_streaming(
         t0 = time.perf_counter()
         optimizer.zero_grad(set_to_none=True)
         accum_loss = 0.0
+        accum_aux_loss: float | None = None
 
         for _ in range(cfg.training.grad_accum_steps):
             context_ids, target_ids = stream.next_batch(device)
@@ -274,16 +281,26 @@ def train_streaming(
                     labels=target_ids,
                 )
                 raw_loss = out["loss"]
+                aux_loss = out.get("aux_loss")
 
             if not torch.isfinite(raw_loss):
                 raise RuntimeError(
                     f"Non-finite loss ({raw_loss.item()}) at step {step}. "
                     "Aborting without modifying config per AGENTS.md."
                 )
+            if aux_loss is not None and not torch.isfinite(aux_loss):
+                raise RuntimeError(
+                    f"Non-finite auxiliary loss ({aux_loss.item()}) at step {step}. "
+                    "Aborting without modifying config per AGENTS.md."
+                )
 
-            scaled_loss = raw_loss / float(cfg.training.grad_accum_steps)
+            total_loss = raw_loss + aux_loss if aux_loss is not None else raw_loss
+            scaled_loss = total_loss / float(cfg.training.grad_accum_steps)
             scaled_loss.backward()
             accum_loss += float(raw_loss.detach().item()) / float(cfg.training.grad_accum_steps)
+            if aux_loss is not None:
+                val = float(aux_loss.detach().item()) / float(cfg.training.grad_accum_steps)
+                accum_aux_loss = val if accum_aux_loss is None else accum_aux_loss + val
 
         grad_norms = _diagnose_and_measure_grads(model)
         torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.training.grad_clip_norm)
@@ -315,6 +332,7 @@ def train_streaming(
         step_tps.append(tps)
 
         if step % cfg.logging.log_every_steps == 0 or step == cfg.training.max_steps:
+            q_stats = model.quantization_stats()
             metrics = StepMetrics(
                 step=step,
                 loss=round(accum_loss, 6),
@@ -330,14 +348,36 @@ def train_streaming(
                 total_tokens_seen=total_tokens_seen,
                 vram_allocated_mb=round(vram_alloc_mb, 2),
                 vram_peak_mb=round(peak_vram_mb, 2),
+                aux_loss=round(accum_aux_loss, 6) if accum_aux_loss is not None else None,
+                codebook_active_mean=(
+                    float(q_stats["codebook_active_mean"])
+                    if q_stats["codebook_active_mean"] is not None
+                    else None
+                ),
+                codebook_utilization_pct=(
+                    float(q_stats["codebook_utilization_pct"])
+                    if q_stats["codebook_utilization_pct"] is not None
+                    else None
+                ),
+                codebook_dead_resets=(
+                    int(q_stats["codebook_step_dead_resets"])
+                    if q_stats["codebook_step_dead_resets"] is not None
+                    else None
+                ),
             )
             logger.log_step(metrics)
 
             if verbose and (step == 1 or step % 10 == 0 or step == cfg.training.max_steps):
+                cb_str = ""
+                if q_stats["codebook_active_mean"] is not None:
+                    cb_str = (
+                        f" | cb={q_stats['codebook_active_mean']:.1f}/"
+                        f"{q_stats['codebook_size']} ({q_stats['codebook_utilization_pct']:.1f}%)"
+                    )
                 print(
                     f"[Step {step:4d}/{cfg.training.max_steps}] "
                     f"loss={accum_loss:.4f} | ppl={ppl:.1f} | lr={current_lr:.2e} | "
-                    f"tok/s={tps:,.0f} | vram={vram_alloc_mb:.0f}/{peak_vram_mb:.0f} MiB"
+                    f"tok/s={tps:,.0f} | vram={vram_alloc_mb:.0f}/{peak_vram_mb:.0f} MiB{cb_str}"
                 )
 
         if cfg.checkpoint.save_every_steps > 0 and step % cfg.checkpoint.save_every_steps == 0:
@@ -367,6 +407,7 @@ def train_streaming(
         param_counts=param_counts,
         total_tokens_seen=total_tokens_seen,
         peak_vram_mb=round(peak_vram_mb, 2),
+        quantization_stats=model.quantization_stats(),
     )
 
     steady_tps = step_tps[1:] if len(step_tps) >= 3 else step_tps

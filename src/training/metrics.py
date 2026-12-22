@@ -1,8 +1,8 @@
 """Compact baseline metrics logger (CSV, JSONL, and summary.json).
 
 Produces small, versionable benchmark logs (< 50 KB) capturing Loss, Perplexity,
-Tokens/sec, per-module gradient norms, and VRAM so Milestone 2B (Sub-1-Bit experiments)
-can be compared directly against the Milestone 2A 1.58-Bit baseline.
+Tokens/sec, per-module gradient norms, VRAM, effective bitrate, and codebook utilization
+for direct 1:1 comparisons across Milestone 2A and Milestone 2B experiments.
 """
 
 from __future__ import annotations
@@ -30,6 +30,10 @@ CSV_FIELDNAMES = [
     "total_tokens_seen",
     "vram_allocated_mb",
     "vram_peak_mb",
+    "aux_loss",
+    "codebook_active_mean",
+    "codebook_utilization_pct",
+    "codebook_dead_resets",
 ]
 
 
@@ -49,6 +53,10 @@ class StepMetrics:
     total_tokens_seen: int
     vram_allocated_mb: float
     vram_peak_mb: float
+    aux_loss: float | None = None
+    codebook_active_mean: float | None = None
+    codebook_utilization_pct: float | None = None
+    codebook_dead_resets: int | None = None
 
 
 def get_git_commit_hash() -> str:
@@ -116,6 +124,7 @@ class BaselineMetricsLogger:
         param_counts: dict[str, int],
         total_tokens_seen: int,
         peak_vram_mb: float,
+        quantization_stats: dict[str, Any] | None = None,
     ) -> Path:
         """Write final benchmark summary JSON for cross-run comparison."""
         losses = [r.loss for r in self._records]
@@ -123,7 +132,7 @@ class BaselineMetricsLogger:
         # Exclude step 1 warmup spike when computing steady-state throughput if >= 3 steps logged
         steady_tps = tps_list[1:] if len(tps_list) >= 3 else tps_list
 
-        summary = {
+        summary: dict[str, Any] = {
             "run_name": run_name,
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "git_commit": get_git_commit_hash(),
@@ -142,6 +151,7 @@ class BaselineMetricsLogger:
             "peak_vram_mb": peak_vram_mb,
             "total_tokens_seen": total_tokens_seen,
             "param_counts": param_counts,
+            "quantization_stats": quantization_stats,
             "config": config_dict,
         }
         self.summary_path.write_text(

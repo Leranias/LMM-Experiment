@@ -4,9 +4,12 @@ from .bitlinear import BitLinear, RMSNorm
 from .dummy_model import DummyQwenHybridModel
 from .engram import EngramTable
 from .mamba_adapter import MambaContextAdapter
+from .sub1bit import CodebookLinear, LowRankBitLinear
 
 __all__ = [
     "BitLinear",
+    "CodebookLinear",
+    "LowRankBitLinear",
     "RMSNorm",
     "EngramTable",
     "MambaContextAdapter",

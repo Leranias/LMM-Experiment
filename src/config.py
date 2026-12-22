@@ -17,7 +17,7 @@ import yaml
 
 ALLOWED_MASTER_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}
 ALLOWED_AUTOCAST_DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
-ALLOWED_BITLINEAR_MODES = {"1.58bit", "1bit"}
+ALLOWED_BITLINEAR_MODES = {"1.58bit", "1bit", "lowrank_bitlinear", "codebook"}
 ALLOWED_MAMBA_BACKENDS = {"pytorch_ssm", "mamba_ssm"}
 ALLOWED_OPTIMIZERS = {"adamw", "adamw8bit"}
 ALLOWED_LR_SCHEDULES = {"cosine", "constant"}
@@ -54,6 +54,13 @@ class BitLinearConfig:
     enabled: bool
     mode: str
     eps: float
+    # Optional mode-specific fields (strictly required when corresponding mode is selected)
+    target_bits: float | None = None
+    codebook_size: int | None = None
+    block_size: int | None = None
+    ema_decay: float | None = None
+    dead_code_threshold: float | None = None
+    commitment_weight: float | None = None
 
 
 @dataclass(frozen=True)
@@ -244,10 +251,52 @@ def _parse_model(raw: dict[str, Any]) -> ModelConfig:
         raise ConfigValidationError(
             f"Invalid model.bitlinear.mode='{bl_mode}'. Allowed: {sorted(ALLOWED_BITLINEAR_MODES)}"
         )
+
+    target_bits: float | None = None
+    codebook_size: int | None = None
+    block_size: int | None = None
+    ema_decay: float | None = None
+    dead_code_threshold: float | None = None
+    commitment_weight: float | None = None
+
+    if bl_mode == "lowrank_bitlinear":
+        target_bits = float(_require(bl_raw, "target_bits", "model.bitlinear"))
+        if target_bits <= 0.0 or target_bits >= 1.585:
+            raise ConfigValidationError(
+                f"model.bitlinear.target_bits ({target_bits}) must be in (0, 1.585)."
+            )
+    elif bl_mode == "codebook":
+        codebook_size = int(_require(bl_raw, "codebook_size", "model.bitlinear"))
+        block_size = int(_require(bl_raw, "block_size", "model.bitlinear"))
+        ema_decay = float(_require(bl_raw, "ema_decay", "model.bitlinear"))
+        dead_code_threshold = float(_require(bl_raw, "dead_code_threshold", "model.bitlinear"))
+        commitment_weight = float(_require(bl_raw, "commitment_weight", "model.bitlinear"))
+        if codebook_size < 2:
+            raise ConfigValidationError("model.bitlinear.codebook_size must be >= 2.")
+        if block_size < 1:
+            raise ConfigValidationError("model.bitlinear.block_size must be >= 1.")
+        if not (0.0 < ema_decay < 1.0):
+            raise ConfigValidationError("model.bitlinear.ema_decay must be in (0, 1).")
+        if dead_code_threshold < 0.0:
+            raise ConfigValidationError("model.bitlinear.dead_code_threshold must be >= 0.")
+        if commitment_weight < 0.0:
+            raise ConfigValidationError("model.bitlinear.commitment_weight must be >= 0.")
+        if hidden_size % block_size != 0 or intermediate_size % block_size != 0:
+            raise ConfigValidationError(
+                f"model.bitlinear.block_size ({block_size}) must divide hidden_size ({hidden_size}) "
+                f"and intermediate_size ({intermediate_size})."
+            )
+
     bitlinear = BitLinearConfig(
         enabled=bool(_require(bl_raw, "enabled", "model.bitlinear")),
         mode=bl_mode,
         eps=float(_require(bl_raw, "eps", "model.bitlinear")),
+        target_bits=target_bits,
+        codebook_size=codebook_size,
+        block_size=block_size,
+        ema_decay=ema_decay,
+        dead_code_threshold=dead_code_threshold,
+        commitment_weight=commitment_weight,
     )
 
     eg_raw = _require(m_raw, "engram", "model")

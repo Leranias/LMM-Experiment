@@ -8,6 +8,8 @@ Integrates all three core components:
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -17,6 +19,7 @@ from src.config import ModelConfig
 from .bitlinear import BitLinear, RMSNorm
 from .engram import EngramTable
 from .mamba_adapter import MambaContextAdapter
+from .sub1bit import TERNARY_BITS, CodebookLinear, LowRankBitLinear
 
 
 def _build_linear(
@@ -25,15 +28,45 @@ def _build_linear(
     cfg: ModelConfig,
     bias: bool = False,
 ) -> nn.Module:
-    if cfg.bitlinear.enabled:
+    if not cfg.bitlinear.enabled:
+        return nn.Linear(in_features, out_features, bias=bias)
+
+    mode = cfg.bitlinear.mode
+    if mode in ("1.58bit", "1bit"):
         return BitLinear(
             in_features=in_features,
             out_features=out_features,
             bias=bias,
-            mode=cfg.bitlinear.mode,  # type: ignore[arg-type]
+            mode=mode,  # type: ignore[arg-type]
             eps=cfg.bitlinear.eps,
         )
-    return nn.Linear(in_features, out_features, bias=bias)
+    if mode == "lowrank_bitlinear":
+        assert cfg.bitlinear.target_bits is not None
+        return LowRankBitLinear(
+            in_features=in_features,
+            out_features=out_features,
+            target_bits=cfg.bitlinear.target_bits,
+            bias=bias,
+            eps=cfg.bitlinear.eps,
+        )
+    if mode == "codebook":
+        assert cfg.bitlinear.codebook_size is not None
+        assert cfg.bitlinear.block_size is not None
+        assert cfg.bitlinear.ema_decay is not None
+        assert cfg.bitlinear.dead_code_threshold is not None
+        assert cfg.bitlinear.commitment_weight is not None
+        return CodebookLinear(
+            in_features=in_features,
+            out_features=out_features,
+            codebook_size=cfg.bitlinear.codebook_size,
+            block_size=cfg.bitlinear.block_size,
+            ema_decay=cfg.bitlinear.ema_decay,
+            dead_code_threshold=cfg.bitlinear.dead_code_threshold,
+            commitment_weight=cfg.bitlinear.commitment_weight,
+            bias=bias,
+            eps=cfg.bitlinear.eps,
+        )
+    raise ValueError(f"Unsupported bitlinear mode '{mode}'.")
 
 
 class RotaryEmbedding(nn.Module):
@@ -241,13 +274,83 @@ class DummyQwenHybridModel(nn.Module):
                 counts["other"] += n
         return counts
 
+    def quantization_stats(self) -> dict[str, float | int | str | None]:
+        """Compute model-wide effective bitrate and live codebook utilization stats."""
+        total_virtual = 0
+        weighted_index_bits = 0.0
+        weighted_amortized_bits = 0.0
+
+        cb_layers: list[CodebookLinear] = []
+        for module in self.modules():
+            if isinstance(module, BitLinear):
+                n_virt = module.in_features * module.out_features
+                bits = TERNARY_BITS if module.mode == "1.58bit" else 1.0
+                total_virtual += n_virt
+                weighted_index_bits += n_virt * bits
+                weighted_amortized_bits += n_virt * bits
+            elif isinstance(module, LowRankBitLinear):
+                n_virt = module.virtual_weight_count
+                bits = module.effective_bits_per_param()
+                total_virtual += n_virt
+                weighted_index_bits += n_virt * bits
+                weighted_amortized_bits += n_virt * bits
+            elif isinstance(module, CodebookLinear):
+                n_virt = module.virtual_weight_count
+                total_virtual += n_virt
+                weighted_index_bits += n_virt * module.index_bits_per_param()
+                weighted_amortized_bits += n_virt * module.amortized_bits_per_param()
+                cb_layers.append(module)
+
+        eff_bits = weighted_index_bits / float(total_virtual) if total_virtual > 0 else 16.0
+        amort_bits = weighted_amortized_bits / float(total_virtual) if total_virtual > 0 else 16.0
+
+        stats: dict[str, float | int | str | None] = {
+            "mode": self.cfg.bitlinear.mode if self.cfg.bitlinear.enabled else "fp_linear",
+            "virtual_linear_params": total_virtual,
+            "effective_bits_per_param": round(eff_bits, 4),
+            "amortized_bits_per_param": round(amort_bits, 4),
+            "codebook_layers": len(cb_layers),
+            "codebook_size": cb_layers[0].codebook_size if cb_layers else None,
+            "codebook_block_size": cb_layers[0].block_size if cb_layers else None,
+            "codebook_active_mean": None,
+            "codebook_utilization_pct": None,
+            "codebook_perplexity_mean": None,
+            "codebook_step_dead_resets": None,
+            "codebook_total_dead_resets": None,
+        }
+        if cb_layers:
+            stats["codebook_active_mean"] = round(
+                sum(m.last_active_codes for m in cb_layers) / len(cb_layers), 2
+            )
+            stats["codebook_utilization_pct"] = round(
+                sum(m.last_utilization_pct for m in cb_layers) / len(cb_layers), 2
+            )
+            stats["codebook_perplexity_mean"] = round(
+                sum(m.last_codebook_perplexity for m in cb_layers) / len(cb_layers), 2
+            )
+            stats["codebook_step_dead_resets"] = sum(m.last_dead_code_resets for m in cb_layers)
+            stats["codebook_total_dead_resets"] = sum(m.total_dead_code_resets for m in cb_layers)
+        return stats
+
+    def collect_auxiliary_loss(self) -> torch.Tensor | None:
+        """Collect and clear pending VQ commitment losses across all CodebookLinear layers."""
+        losses: list[torch.Tensor] = []
+        for module in self.modules():
+            if isinstance(module, CodebookLinear):
+                aux = module.pop_commitment_loss()
+                if aux is not None:
+                    losses.append(aux)
+        if not losses:
+            return None
+        return torch.stack(losses).mean()
+
     def forward(
         self,
         input_ids: torch.Tensor,
         context_ids: torch.Tensor | None = None,
         labels: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Forward pass returning logits and optional next-token cross-entropy loss."""
+        """Forward pass returning logits, optional next-token CE loss, and optional aux loss."""
         tok_embeds = self.embed_tokens(input_ids)
 
         if self.mamba_adapter is not None:
@@ -278,6 +381,10 @@ class DummyQwenHybridModel(nn.Module):
         logits = self.lm_head(target_hidden)
 
         out: dict[str, torch.Tensor] = {"logits": logits}
+        aux_loss = self.collect_auxiliary_loss()
+        if aux_loss is not None:
+            out["aux_loss"] = aux_loss
+
         if labels is not None:
             shift_logits = logits[:, :-1, :].contiguous()
             shift_labels = labels[:, 1:].contiguous()
