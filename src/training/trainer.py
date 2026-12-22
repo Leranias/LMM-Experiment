@@ -1,0 +1,387 @@
+"""Streaming training loop for Milestone 2A (Local RTX 3060 & Colab GPU).
+
+Enforces all AGENTS.md invariants:
+- FP32 master weights + BF16 autocast (verified before and after steps).
+- Zero silent fallbacks (missing CUDA, mamba_ssm, or bitsandbytes fails hard).
+- Streaming dataset only (streaming=True).
+- Hard checkpoint limit save_total_limit <= 2 with seamless resume_from_checkpoint.
+- Clean baseline logging (Loss, PPL, Tokens/sec, VRAM) for Milestone 2B comparisons.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from collections.abc import Iterable
+from contextlib import nullcontext
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.nn as nn
+
+from src.config import TrainExperimentConfig
+from src.data.streaming import (
+    PackedWindowStream,
+    TokenizerLike,
+    load_qwen_tokenizer,
+    open_streaming_text_source,
+)
+from src.model.dummy_model import DummyQwenHybridModel
+from src.training.checkpoint import CheckpointManager
+from src.training.metrics import BaselineMetricsLogger, StepMetrics
+
+
+@dataclass
+class TrainRunResult:
+    device_name: str
+    start_step: int
+    end_step: int
+    initial_loss: float | None
+    final_loss: float | None
+    mean_tokens_per_sec: float | None
+    peak_vram_mb: float
+    total_tokens_seen: int
+    max_checkpoints_on_disk: int
+    metrics_csv_path: Path
+    summary_json_path: Path
+
+
+def _resolve_device(requested_device: str) -> tuple[torch.device, str]:
+    if requested_device.startswith("cuda") and not torch.cuda.is_available():
+        raise RuntimeError(
+            f"Config requested training.device='{requested_device}', but CUDA is not available. "
+            "Refusing silent fallback to CPU per AGENTS.md."
+        )
+    device = torch.device(requested_device)
+    if device.type == "cuda":
+        idx = device.index if device.index is not None else 0
+        return device, torch.cuda.get_device_name(idx)
+    return device, "cpu"
+
+
+def _build_optimizer(model: nn.Module, cfg: TrainExperimentConfig) -> torch.optim.Optimizer:
+    opt_name = cfg.training.optimizer
+    if opt_name == "adamw":
+        return torch.optim.AdamW(
+            model.parameters(),
+            lr=cfg.training.learning_rate,
+            betas=cfg.training.betas,
+            weight_decay=cfg.training.weight_decay,
+        )
+    if opt_name == "adamw8bit":
+        try:
+            import bitsandbytes as bnb  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise RuntimeError(
+                "Config requested training.optimizer='adamw8bit', but 'bitsandbytes' is not "
+                "installed in this environment. Refusing silent fallback per AGENTS.md."
+            ) from exc
+        return bnb.optim.AdamW8bit(
+            model.parameters(),
+            lr=cfg.training.learning_rate,
+            betas=cfg.training.betas,
+            weight_decay=cfg.training.weight_decay,
+        )
+    raise ValueError(f"Unsupported optimizer '{opt_name}'.")
+
+
+def _build_scheduler(
+    optimizer: torch.optim.Optimizer, cfg: TrainExperimentConfig
+) -> torch.optim.lr_scheduler.LambdaLR:
+    max_steps = cfg.training.max_steps
+    warmup = cfg.training.warmup_steps
+    min_ratio = cfg.training.min_learning_rate / max(cfg.training.learning_rate, 1e-12)
+    schedule = cfg.training.lr_schedule
+
+    def lr_lambda(step: int) -> float:
+        if warmup > 0 and step < warmup:
+            return float(step + 1) / float(warmup)
+        if schedule == "constant" or max_steps <= warmup:
+            return 1.0
+        progress = min(1.0, max(0.0, (step - warmup) / float(max(1, max_steps - warmup))))
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return min_ratio + (1.0 - min_ratio) * cosine
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
+
+
+def _classify_param(name: str) -> str:
+    if "engram" in name:
+        return "engram"
+    if "mamba_adapter" in name:
+        return "mamba_adapter"
+    if any(
+        k in name
+        for k in ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+    ):
+        return "bitlinear"
+    return "other"
+
+
+def _diagnose_and_measure_grads(model: nn.Module) -> dict[str, float]:
+    """Abort loudly on any NaN/Inf gradient; return per-module & total L2 grad norms."""
+    sq: dict[str, float] = {"bitlinear": 0.0, "engram": 0.0, "mamba_adapter": 0.0, "other": 0.0}
+    bad: list[str] = []
+    for name, param in model.named_parameters():
+        if not param.requires_grad or param.grad is None:
+            continue
+        if not torch.isfinite(param.grad).all():
+            bad.append(name)
+            continue
+        sq[_classify_param(name)] += float(param.grad.detach().float().pow(2).sum().item())
+
+    if bad:
+        raise RuntimeError(
+            f"Non-finite (NaN/Inf) gradients detected in {len(bad)} layers: {bad[:10]}. "
+            "Aborting without modifying config per AGENTS.md."
+        )
+    total_sq = sum(sq.values())
+    return {
+        "total": total_sq**0.5,
+        "bitlinear": sq["bitlinear"] ** 0.5,
+        "engram": sq["engram"] ** 0.5,
+        "mamba_adapter": sq["mamba_adapter"] ** 0.5,
+    }
+
+
+def train_streaming(
+    cfg: TrainExperimentConfig,
+    *,
+    tokenizer_override: TokenizerLike | None = None,
+    records_override: Iterable[dict[str, Any]] | None = None,
+    verbose: bool = True,
+) -> TrainRunResult:
+    """Run streaming training with checkpoint rotation and structured baseline logging."""
+    torch.manual_seed(cfg.seed)
+    device, device_name = _resolve_device(cfg.training.device)
+    if device.type == "cuda":
+        torch.cuda.manual_seed_all(cfg.seed)
+        torch.cuda.reset_peak_memory_stats(device)
+
+    expected_master = cfg.precision.torch_master_dtype()
+    model = DummyQwenHybridModel(cfg.model).to(device=device, dtype=expected_master)
+    for name, param in model.named_parameters():
+        if param.dtype != expected_master:
+            raise AssertionError(
+                f"Master weight dtype violation on '{name}': {param.dtype} != {expected_master}"
+            )
+
+    optimizer = _build_optimizer(model, cfg)
+    scheduler = _build_scheduler(optimizer, cfg)
+    ckpt_mgr = CheckpointManager(
+        checkpoint_dir=cfg.checkpoint.dir,
+        save_total_limit=cfg.checkpoint.save_total_limit,
+    )
+
+    start_step = 0
+    total_tokens_seen = 0
+    windows_consumed = 0
+
+    if cfg.checkpoint.resume_from_checkpoint:
+        latest = ckpt_mgr.latest_checkpoint()
+        if latest is not None:
+            payload = ckpt_mgr.load(
+                model=model,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                checkpoint_path=latest,
+                map_location=device,
+            )
+            start_step = int(payload["step"])
+            extra = payload.get("extra_state", {})
+            total_tokens_seen = int(extra.get("total_tokens_seen", 0))
+            windows_consumed = int(extra.get("windows_consumed", 0))
+            if verbose:
+                print(
+                    f"[Resume] Loaded checkpoint {latest} (step={start_step}, "
+                    f"tokens_seen={total_tokens_seen:,}, windows_consumed={windows_consumed:,})"
+                )
+        elif verbose:
+            print(f"[Resume] No checkpoint found in {cfg.checkpoint.dir}; starting fresh at step 0.")
+
+    # Load tokenizer & streaming source (injectable for offline unit tests)
+    tokenizer = (
+        tokenizer_override
+        if tokenizer_override is not None
+        else load_qwen_tokenizer(cfg.data.tokenizer_name, expected_min_vocab=cfg.model.vocab_size)
+    )
+    records = (
+        records_override
+        if records_override is not None
+        else open_streaming_text_source(cfg.data, seed=cfg.seed)
+    )
+    stream = PackedWindowStream(
+        records=records,
+        tokenizer=tokenizer,
+        text_column=cfg.data.text_column,
+        context_len=cfg.data.context_len,
+        target_len=cfg.data.target_len,
+        batch_size=cfg.training.batch_size,
+        skip_windows=windows_consumed,
+    )
+
+    logger = BaselineMetricsLogger(
+        output_dir=cfg.logging.output_dir,
+        run_name=cfg.logging.run_name,
+        write_csv=cfg.logging.write_csv,
+        write_jsonl=cfg.logging.write_jsonl,
+        append=(start_step > 0),
+    )
+
+    param_counts = model.parameter_breakdown()
+    if verbose:
+        print(
+            f"[Model] Device={device_name} | Total Params={param_counts['total']:,} "
+            f"(BitLinear={param_counts['bitlinear']:,}, Engram={param_counts['engram']:,}, "
+            f"Mamba={param_counts['mamba_adapter']:,}, Emb/Head={param_counts['embeddings_and_head']:,})"
+        )
+        print(
+            f"[Data] Dataset={cfg.data.dataset_name} (streaming={cfg.data.streaming}) | "
+            f"Tokenizer={cfg.data.tokenizer_name} | window={cfg.data.context_len}+{cfg.data.target_len}"
+        )
+
+    use_amp = cfg.precision.use_autocast
+    autocast_dtype = cfg.precision.torch_autocast_dtype()
+    tokens_per_micro_total = cfg.training.batch_size * (cfg.data.context_len + cfg.data.target_len)
+    tokens_per_micro_target = cfg.training.batch_size * (cfg.data.target_len - 1)
+    tokens_per_step_total = tokens_per_micro_total * cfg.training.grad_accum_steps
+    tokens_per_step_target = tokens_per_micro_target * cfg.training.grad_accum_steps
+
+    max_ckpts_seen = len(ckpt_mgr.list_checkpoints())
+    step_losses: list[float] = []
+    step_tps: list[float] = []
+    peak_vram_mb = 0.0
+
+    model.train()
+    for step in range(start_step + 1, cfg.training.max_steps + 1):
+        t0 = time.perf_counter()
+        optimizer.zero_grad(set_to_none=True)
+        accum_loss = 0.0
+
+        for _ in range(cfg.training.grad_accum_steps):
+            context_ids, target_ids = stream.next_batch(device)
+            amp_ctx = (
+                torch.amp.autocast(device_type=device.type, dtype=autocast_dtype)
+                if use_amp
+                else nullcontext()
+            )
+            with amp_ctx:
+                out = model(
+                    input_ids=target_ids,
+                    context_ids=context_ids if cfg.model.mamba_adapter.enabled else None,
+                    labels=target_ids,
+                )
+                raw_loss = out["loss"]
+
+            if not torch.isfinite(raw_loss):
+                raise RuntimeError(
+                    f"Non-finite loss ({raw_loss.item()}) at step {step}. "
+                    "Aborting without modifying config per AGENTS.md."
+                )
+
+            scaled_loss = raw_loss / float(cfg.training.grad_accum_steps)
+            scaled_loss.backward()
+            accum_loss += float(raw_loss.detach().item()) / float(cfg.training.grad_accum_steps)
+
+        grad_norms = _diagnose_and_measure_grads(model)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.training.grad_clip_norm)
+        current_lr = float(optimizer.param_groups[0]["lr"])
+        optimizer.step()
+        scheduler.step()
+
+        # Verify FP32 master-weight invariant after optimizer update
+        for name, param in model.named_parameters():
+            if param.dtype != expected_master:
+                raise AssertionError(
+                    f"Post-step master weight dtype drift on '{name}': {param.dtype} != {expected_master}"
+                )
+
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+            vram_alloc_mb = torch.cuda.memory_allocated(device) / (1024.0**2)
+            peak_vram_mb = torch.cuda.max_memory_allocated(device) / (1024.0**2)
+        else:
+            vram_alloc_mb = 0.0
+
+        dt = max(time.perf_counter() - t0, 1e-6)
+        tps = tokens_per_step_total / dt
+        target_tps = tokens_per_step_target / dt
+        total_tokens_seen += tokens_per_step_total
+        ppl = math.exp(min(accum_loss, 20.0))
+
+        step_losses.append(accum_loss)
+        step_tps.append(tps)
+
+        if step % cfg.logging.log_every_steps == 0 or step == cfg.training.max_steps:
+            metrics = StepMetrics(
+                step=step,
+                loss=round(accum_loss, 6),
+                ppl=round(ppl, 4),
+                lr=current_lr,
+                grad_norm_total=round(grad_norms["total"], 6),
+                grad_norm_bitlinear=round(grad_norms["bitlinear"], 6),
+                grad_norm_engram=round(grad_norms["engram"], 6),
+                grad_norm_mamba=round(grad_norms["mamba_adapter"], 6),
+                step_time_sec=round(dt, 4),
+                tokens_per_sec=round(tps, 2),
+                target_tokens_per_sec=round(target_tps, 2),
+                total_tokens_seen=total_tokens_seen,
+                vram_allocated_mb=round(vram_alloc_mb, 2),
+                vram_peak_mb=round(peak_vram_mb, 2),
+            )
+            logger.log_step(metrics)
+
+            if verbose and (step == 1 or step % 10 == 0 or step == cfg.training.max_steps):
+                print(
+                    f"[Step {step:4d}/{cfg.training.max_steps}] "
+                    f"loss={accum_loss:.4f} | ppl={ppl:.1f} | lr={current_lr:.2e} | "
+                    f"tok/s={tps:,.0f} | vram={vram_alloc_mb:.0f}/{peak_vram_mb:.0f} MiB"
+                )
+
+        if cfg.checkpoint.save_every_steps > 0 and step % cfg.checkpoint.save_every_steps == 0:
+            saved_dir = ckpt_mgr.save(
+                step=step,
+                model=model,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                extra_state={
+                    "loss": accum_loss,
+                    "total_tokens_seen": total_tokens_seen,
+                    "windows_consumed": stream.windows_consumed,
+                },
+            )
+            on_disk = len(ckpt_mgr.list_checkpoints())
+            max_ckpts_seen = max(max_ckpts_seen, on_disk)
+            if verbose:
+                print(
+                    f"[Checkpoint] Saved {saved_dir} "
+                    f"({on_disk}/{cfg.checkpoint.save_total_limit} on disk)"
+                )
+
+    summary_path = logger.write_summary(
+        run_name=cfg.logging.run_name,
+        device_name=device_name,
+        config_dict=cfg.to_dict(),
+        param_counts=param_counts,
+        total_tokens_seen=total_tokens_seen,
+        peak_vram_mb=round(peak_vram_mb, 2),
+    )
+
+    steady_tps = step_tps[1:] if len(step_tps) >= 3 else step_tps
+    mean_tps = sum(steady_tps) / len(steady_tps) if steady_tps else None
+
+    return TrainRunResult(
+        device_name=device_name,
+        start_step=start_step,
+        end_step=max(start_step, cfg.training.max_steps),
+        initial_loss=step_losses[0] if step_losses else None,
+        final_loss=step_losses[-1] if step_losses else None,
+        mean_tokens_per_sec=mean_tps,
+        peak_vram_mb=peak_vram_mb,
+        total_tokens_seen=total_tokens_seen,
+        max_checkpoints_on_disk=max_ckpts_seen,
+        metrics_csv_path=logger.csv_path,
+        summary_json_path=summary_path,
+    )

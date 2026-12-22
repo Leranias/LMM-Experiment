@@ -1,14 +1,14 @@
-"""Strict, validated configuration loader.
+"""Strict, validated configuration loader for Milestone 1 & Milestone 2+.
 
-Enforces project rules:
-- No silent fallbacks for precision, backend, or optimizer.
-- Hard limit: save_total_limit must be in [1, 2].
-- All required fields must be explicitly present in the YAML config.
+Enforces non-negotiable project rules from AGENTS.md:
+- No silent defaults or fallbacks for precision, backend, optimizer, or streaming.
+- Hard limit: checkpoint.save_total_limit must be in [1, 2].
+- Hard limit: data.streaming must be True (anti-data-bloat).
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +20,7 @@ ALLOWED_AUTOCAST_DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32"
 ALLOWED_BITLINEAR_MODES = {"1.58bit", "1bit"}
 ALLOWED_MAMBA_BACKENDS = {"pytorch_ssm", "mamba_ssm"}
 ALLOWED_OPTIMIZERS = {"adamw", "adamw8bit"}
+ALLOWED_LR_SCHEDULES = {"cosine", "constant"}
 MAX_SAVE_TOTAL_LIMIT = 2
 
 
@@ -96,6 +97,8 @@ class ModelConfig:
 
 @dataclass(frozen=True)
 class TrainingConfig:
+    """Milestone 1 smoke-test training config."""
+
     device: str
     optimizer: str
     learning_rate: float
@@ -116,11 +119,13 @@ class CheckpointConfig:
     save_every_steps: int
     save_total_limit: int
     resume_from_checkpoint: bool
-    cleanup_after_smoke_test: bool
+    cleanup_after_smoke_test: bool = False
 
 
 @dataclass(frozen=True)
 class ExperimentConfig:
+    """Milestone 1 smoke-test root configuration."""
+
     seed: int
     precision: PrecisionConfig
     model: ModelConfig
@@ -128,14 +133,67 @@ class ExperimentConfig:
     checkpoint: CheckpointConfig
 
 
-def parse_config(raw: dict[str, Any]) -> ExperimentConfig:
-    """Parse and strictly validate a raw config dictionary."""
-    if not isinstance(raw, dict):
-        raise ConfigValidationError("Top-level YAML config must be a mapping.")
+@dataclass(frozen=True)
+class DataConfig:
+    """Streaming dataset & tokenizer configuration (Milestone 2+)."""
 
-    seed = int(_require(raw, "seed", "root"))
+    dataset_name: str
+    dataset_config: str | None
+    split: str
+    text_column: str
+    tokenizer_name: str
+    streaming: bool
+    shuffle_buffer_size: int
+    context_len: int
+    target_len: int
 
-    # Precision
+
+@dataclass(frozen=True)
+class TrainLoopConfig:
+    """Full streaming training loop configuration (Milestone 2+)."""
+
+    device: str
+    optimizer: str
+    learning_rate: float
+    min_learning_rate: float
+    weight_decay: float
+    betas: tuple[float, float]
+    grad_clip_norm: float
+    max_steps: int
+    batch_size: int
+    grad_accum_steps: int
+    warmup_steps: int
+    lr_schedule: str
+
+
+@dataclass(frozen=True)
+class LoggingConfig:
+    """Structured baseline metrics logging configuration (Milestone 2+)."""
+
+    output_dir: str
+    run_name: str
+    log_every_steps: int
+    write_csv: bool
+    write_jsonl: bool
+
+
+@dataclass(frozen=True)
+class TrainExperimentConfig:
+    """Milestone 2+ streaming training root configuration."""
+
+    seed: int
+    precision: PrecisionConfig
+    model: ModelConfig
+    data: DataConfig
+    training: TrainLoopConfig
+    checkpoint: CheckpointConfig
+    logging: LoggingConfig
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _parse_precision(raw: dict[str, Any]) -> PrecisionConfig:
     p_raw = _require(raw, "precision", "root")
     master_dtype = str(_require(p_raw, "master_dtype", "precision"))
     autocast_dtype = str(_require(p_raw, "autocast_dtype", "precision"))
@@ -148,13 +206,14 @@ def parse_config(raw: dict[str, Any]) -> ExperimentConfig:
         raise ConfigValidationError(
             f"Invalid precision.autocast_dtype='{autocast_dtype}'. Allowed: {sorted(ALLOWED_AUTOCAST_DTYPES)}"
         )
-    precision = PrecisionConfig(
+    return PrecisionConfig(
         master_dtype=master_dtype,
         autocast_dtype=autocast_dtype,
         use_autocast=use_autocast,
     )
 
-    # Model
+
+def _parse_model(raw: dict[str, Any]) -> ModelConfig:
     m_raw = _require(raw, "model", "root")
     vocab_size = int(_require(m_raw, "vocab_size", "model"))
     hidden_size = int(_require(m_raw, "hidden_size", "model"))
@@ -231,7 +290,7 @@ def parse_config(raw: dict[str, Any]) -> ExperimentConfig:
     if mamba_adapter.num_layers < 1 or mamba_adapter.num_memory_tokens < 1:
         raise ConfigValidationError("Invalid MambaAdapter num_layers / num_memory_tokens.")
 
-    model = ModelConfig(
+    return ModelConfig(
         vocab_size=vocab_size,
         hidden_size=hidden_size,
         num_layers=num_layers,
@@ -247,7 +306,38 @@ def parse_config(raw: dict[str, Any]) -> ExperimentConfig:
         mamba_adapter=mamba_adapter,
     )
 
-    # Training
+
+def _parse_checkpoint(raw: dict[str, Any], require_cleanup_flag: bool) -> CheckpointConfig:
+    c_raw = _require(raw, "checkpoint", "root")
+    save_total_limit = int(_require(c_raw, "save_total_limit", "checkpoint"))
+    if save_total_limit < 1 or save_total_limit > MAX_SAVE_TOTAL_LIMIT:
+        raise ConfigValidationError(
+            f"HARD RULE VIOLATION: checkpoint.save_total_limit={save_total_limit}. "
+            f"Must be between 1 and {MAX_SAVE_TOTAL_LIMIT} to protect disk space."
+        )
+    cleanup_flag = (
+        bool(_require(c_raw, "cleanup_after_smoke_test", "checkpoint"))
+        if require_cleanup_flag
+        else bool(c_raw.get("cleanup_after_smoke_test", False))
+    )
+    return CheckpointConfig(
+        dir=str(_require(c_raw, "dir", "checkpoint")),
+        save_every_steps=int(_require(c_raw, "save_every_steps", "checkpoint")),
+        save_total_limit=save_total_limit,
+        resume_from_checkpoint=bool(_require(c_raw, "resume_from_checkpoint", "checkpoint")),
+        cleanup_after_smoke_test=cleanup_flag,
+    )
+
+
+def parse_config(raw: dict[str, Any]) -> ExperimentConfig:
+    """Parse and strictly validate a Milestone 1 smoke-test config dictionary."""
+    if not isinstance(raw, dict):
+        raise ConfigValidationError("Top-level YAML config must be a mapping.")
+
+    seed = int(_require(raw, "seed", "root"))
+    precision = _parse_precision(raw)
+    model = _parse_model(raw)
+
     t_raw = _require(raw, "training", "root")
     optimizer = str(_require(t_raw, "optimizer", "training"))
     if optimizer not in ALLOWED_OPTIMIZERS:
@@ -271,29 +361,15 @@ def parse_config(raw: dict[str, Any]) -> ExperimentConfig:
         overfit_min_loss_drop=float(_require(t_raw, "overfit_min_loss_drop", "training")),
         vram_leak_tolerance_mb=float(_require(t_raw, "vram_leak_tolerance_mb", "training")),
     )
-    total_seq_needed = (
-        training.target_len + (mamba_adapter.num_memory_tokens if mamba_adapter.enabled else 0)
+    total_seq_needed = training.target_len + (
+        model.mamba_adapter.num_memory_tokens if model.mamba_adapter.enabled else 0
     )
     if total_seq_needed > model.max_seq_len:
         raise ConfigValidationError(
             f"target_len + num_memory_tokens ({total_seq_needed}) exceeds model.max_seq_len ({model.max_seq_len})."
         )
 
-    # Checkpoint (HARD RULE: save_total_limit <= 2)
-    c_raw = _require(raw, "checkpoint", "root")
-    save_total_limit = int(_require(c_raw, "save_total_limit", "checkpoint"))
-    if save_total_limit < 1 or save_total_limit > MAX_SAVE_TOTAL_LIMIT:
-        raise ConfigValidationError(
-            f"HARD RULE VIOLATION: checkpoint.save_total_limit={save_total_limit}. "
-            f"Must be between 1 and {MAX_SAVE_TOTAL_LIMIT} to protect disk space."
-        )
-    checkpoint = CheckpointConfig(
-        dir=str(_require(c_raw, "dir", "checkpoint")),
-        save_every_steps=int(_require(c_raw, "save_every_steps", "checkpoint")),
-        save_total_limit=save_total_limit,
-        resume_from_checkpoint=bool(_require(c_raw, "resume_from_checkpoint", "checkpoint")),
-        cleanup_after_smoke_test=bool(_require(c_raw, "cleanup_after_smoke_test", "checkpoint")),
-    )
+    checkpoint = _parse_checkpoint(raw, require_cleanup_flag=True)
 
     return ExperimentConfig(
         seed=seed,
@@ -304,11 +380,129 @@ def parse_config(raw: dict[str, Any]) -> ExperimentConfig:
     )
 
 
+def parse_train_config(raw: dict[str, Any]) -> TrainExperimentConfig:
+    """Parse and strictly validate a Milestone 2+ streaming training config dictionary."""
+    if not isinstance(raw, dict):
+        raise ConfigValidationError("Top-level YAML config must be a mapping.")
+
+    seed = int(_require(raw, "seed", "root"))
+    precision = _parse_precision(raw)
+    model = _parse_model(raw)
+
+    # Data (HARD RULE: streaming MUST be True)
+    d_raw = _require(raw, "data", "root")
+    streaming = _require(d_raw, "streaming", "data")
+    if streaming is not True:
+        raise ConfigValidationError(
+            "HARD RULE VIOLATION: data.streaming must be true. "
+            "Full local dataset downloads are forbidden per AGENTS.md."
+        )
+    dataset_config_raw = _require(d_raw, "dataset_config", "data")
+    dataset_config = None if dataset_config_raw is None else str(dataset_config_raw)
+    context_len = int(_require(d_raw, "context_len", "data"))
+    target_len = int(_require(d_raw, "target_len", "data"))
+    if context_len < 1 or target_len < 2:
+        raise ConfigValidationError("data.context_len >= 1 and data.target_len >= 2 required.")
+
+    data = DataConfig(
+        dataset_name=str(_require(d_raw, "dataset_name", "data")),
+        dataset_config=dataset_config,
+        split=str(_require(d_raw, "split", "data")),
+        text_column=str(_require(d_raw, "text_column", "data")),
+        tokenizer_name=str(_require(d_raw, "tokenizer_name", "data")),
+        streaming=True,
+        shuffle_buffer_size=int(_require(d_raw, "shuffle_buffer_size", "data")),
+        context_len=context_len,
+        target_len=target_len,
+    )
+
+    total_seq_needed = data.target_len + (
+        model.mamba_adapter.num_memory_tokens if model.mamba_adapter.enabled else 0
+    )
+    if total_seq_needed > model.max_seq_len:
+        raise ConfigValidationError(
+            f"data.target_len + num_memory_tokens ({total_seq_needed}) exceeds model.max_seq_len ({model.max_seq_len})."
+        )
+
+    # Training
+    t_raw = _require(raw, "training", "root")
+    optimizer = str(_require(t_raw, "optimizer", "training"))
+    if optimizer not in ALLOWED_OPTIMIZERS:
+        raise ConfigValidationError(
+            f"Invalid training.optimizer='{optimizer}'. Allowed: {sorted(ALLOWED_OPTIMIZERS)}"
+        )
+    lr_schedule = str(_require(t_raw, "lr_schedule", "training"))
+    if lr_schedule not in ALLOWED_LR_SCHEDULES:
+        raise ConfigValidationError(
+            f"Invalid training.lr_schedule='{lr_schedule}'. Allowed: {sorted(ALLOWED_LR_SCHEDULES)}"
+        )
+    betas_raw = _require(t_raw, "betas", "training")
+    if not isinstance(betas_raw, (list, tuple)) or len(betas_raw) != 2:
+        raise ConfigValidationError("training.betas must be a 2-element list [beta1, beta2].")
+
+    max_steps = int(_require(t_raw, "max_steps", "training"))
+    batch_size = int(_require(t_raw, "batch_size", "training"))
+    grad_accum_steps = int(_require(t_raw, "grad_accum_steps", "training"))
+    warmup_steps = int(_require(t_raw, "warmup_steps", "training"))
+    if max_steps < 1 or batch_size < 1 or grad_accum_steps < 1 or warmup_steps < 0:
+        raise ConfigValidationError("Invalid max_steps / batch_size / grad_accum_steps / warmup_steps.")
+
+    training = TrainLoopConfig(
+        device=str(_require(t_raw, "device", "training")),
+        optimizer=optimizer,
+        learning_rate=float(_require(t_raw, "learning_rate", "training")),
+        min_learning_rate=float(_require(t_raw, "min_learning_rate", "training")),
+        weight_decay=float(_require(t_raw, "weight_decay", "training")),
+        betas=(float(betas_raw[0]), float(betas_raw[1])),
+        grad_clip_norm=float(_require(t_raw, "grad_clip_norm", "training")),
+        max_steps=max_steps,
+        batch_size=batch_size,
+        grad_accum_steps=grad_accum_steps,
+        warmup_steps=warmup_steps,
+        lr_schedule=lr_schedule,
+    )
+
+    checkpoint = _parse_checkpoint(raw, require_cleanup_flag=False)
+
+    # Logging
+    l_raw = _require(raw, "logging", "root")
+    log_every = int(_require(l_raw, "log_every_steps", "logging"))
+    if log_every < 1:
+        raise ConfigValidationError("logging.log_every_steps must be >= 1.")
+    logging_cfg = LoggingConfig(
+        output_dir=str(_require(l_raw, "output_dir", "logging")),
+        run_name=str(_require(l_raw, "run_name", "logging")),
+        log_every_steps=log_every,
+        write_csv=bool(_require(l_raw, "write_csv", "logging")),
+        write_jsonl=bool(_require(l_raw, "write_jsonl", "logging")),
+    )
+
+    return TrainExperimentConfig(
+        seed=seed,
+        precision=precision,
+        model=model,
+        data=data,
+        training=training,
+        checkpoint=checkpoint,
+        logging=logging_cfg,
+    )
+
+
 def load_config(path: str | Path) -> ExperimentConfig:
-    """Load and strictly validate a YAML experiment config file."""
+    """Load and strictly validate a Milestone 1 smoke-test YAML config file."""
     cfg_path = Path(path)
     if not cfg_path.is_file():
         raise FileNotFoundError(f"Config file not found: {cfg_path}")
     with cfg_path.open("r", encoding="utf-8") as f:
         raw = yaml.safe_load(f)
     return parse_config(raw)
+
+
+def load_train_config(path: str | Path) -> TrainExperimentConfig:
+    """Load and strictly validate a Milestone 2+ streaming training YAML config file."""
+    cfg_path = Path(path)
+    if not cfg_path.is_file():
+        raise FileNotFoundError(f"Config file not found: {cfg_path}")
+    with cfg_path.open("r", encoding="utf-8") as f:
+        raw = yaml.safe_load(f)
+    return parse_train_config(raw)

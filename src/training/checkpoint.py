@@ -67,6 +67,7 @@ class CheckpointManager:
         model: torch.nn.Module,
         optimizer: torch.optim.Optimizer,
         extra_state: dict[str, Any] | None = None,
+        scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
     ) -> Path:
         """Atomically save a checkpoint and prune old checkpoints to save_total_limit."""
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -77,12 +78,15 @@ class CheckpointManager:
             shutil.rmtree(tmp_dir)
         tmp_dir.mkdir(parents=True, exist_ok=True)
 
-        payload = {
+        payload: dict[str, Any] = {
             "step": step,
             "model_state_dict": model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
             "extra_state": extra_state or {},
         }
+        if scheduler is not None:
+            payload["scheduler_state_dict"] = scheduler.state_dict()
+
         torch.save(payload, tmp_dir / "checkpoint.pt")
 
         if target_dir.exists():
@@ -102,8 +106,9 @@ class CheckpointManager:
         optimizer: torch.optim.Optimizer | None = None,
         checkpoint_path: str | Path | None = None,
         map_location: str | torch.device = "cpu",
+        scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
     ) -> dict[str, Any]:
-        """Load the specified or latest checkpoint into model (and optional optimizer)."""
+        """Load the specified or latest checkpoint into model (and optional optimizer/scheduler)."""
         ckpt_dir = Path(checkpoint_path) if checkpoint_path is not None else self.latest_checkpoint()
         if ckpt_dir is None or not ckpt_dir.exists():
             raise FileNotFoundError(f"No checkpoint found to load in {self.checkpoint_dir}")
@@ -113,6 +118,8 @@ class CheckpointManager:
         model.load_state_dict(payload["model_state_dict"])
         if optimizer is not None and "optimizer_state_dict" in payload:
             optimizer.load_state_dict(payload["optimizer_state_dict"])
+        if scheduler is not None and "scheduler_state_dict" in payload:
+            scheduler.load_state_dict(payload["scheduler_state_dict"])
         return payload
 
     def cleanup_all(self) -> None:

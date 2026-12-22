@@ -20,6 +20,7 @@ logs/
 *.bin
 *.safetensors
 *.ckpt
+runs/**/*.jsonl
 
 # OS / IDE
 .DS_Store
