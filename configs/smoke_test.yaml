@@ -1,0 +1,65 @@
+# Versioned Configuration for Milestone 1: Local 10M Dummy Smoke-Test (RTX 3060 12 GB)
+# RULE: Never modify hyperparameters, precision, architecture, or backend silently.
+
+seed: 42
+
+precision:
+  master_dtype: fp32        # Master weights remain in FP32 to preserve small STE updates
+  autocast_dtype: bf16      # Forward/Backward autocast precision (native on RTX 3060 Ampere)
+  use_autocast: true
+
+model:
+  vocab_size: 4096
+  hidden_size: 256
+  num_layers: 4
+  num_heads: 4
+  num_kv_heads: 2
+  intermediate_size: 768
+  max_seq_len: 256
+  rms_norm_eps: 1.0e-6
+  rope_theta: 10000.0
+  tie_word_embeddings: false
+
+  bitlinear:
+    enabled: true
+    mode: "1.58bit"         # Options: "1.58bit" (ternary {-1,0,+1}) or "1bit" ({-1,+1})
+    eps: 1.0e-5
+
+  engram:
+    enabled: true
+    layer_indices: [1, 3]   # Transformer blocks receiving gated Engram injection
+    table_size: 8192
+    ngram_orders: [2, 3]    # Deterministic multi-head N-gram hashing (DeepSeek-Engram style)
+    num_heads: 4
+    head_dim: 32
+    conv_kernel_size: 4
+
+  mamba_adapter:
+    enabled: true
+    backend: "pytorch_ssm"  # Explicit: "pytorch_ssm" (local Windows) or "mamba_ssm" (Colab Linux); no silent fallback
+    num_layers: 2
+    d_state: 16
+    d_conv: 4
+    expand: 2
+    num_memory_tokens: 16
+
+training:
+  device: "cuda"
+  optimizer: "adamw"        # Explicit: "adamw" (local) or "adamw8bit" (Colab); no silent fallback
+  learning_rate: 3.0e-3
+  weight_decay: 0.01
+  betas: [0.9, 0.95]
+  grad_clip_norm: 1.0
+  num_steps: 30
+  batch_size: 4
+  context_len: 64
+  target_len: 64
+  overfit_min_loss_drop: 0.20  # Fixed mini-batch sanity check: loss must drop measurably
+  vram_leak_tolerance_mb: 32.0 # Max allowed steady-state VRAM drift after warmup step
+
+checkpoint:
+  dir: "smoke_checkpoints"
+  save_every_steps: 10
+  save_total_limit: 2       # HARD RULE: Must never exceed 2
+  resume_from_checkpoint: false
+  cleanup_after_smoke_test: true

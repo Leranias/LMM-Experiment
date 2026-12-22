@@ -1,0 +1,314 @@
+"""Strict, validated configuration loader.
+
+Enforces project rules:
+- No silent fallbacks for precision, backend, or optimizer.
+- Hard limit: save_total_limit must be in [1, 2].
+- All required fields must be explicitly present in the YAML config.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import torch
+import yaml
+
+ALLOWED_MASTER_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}
+ALLOWED_AUTOCAST_DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
+ALLOWED_BITLINEAR_MODES = {"1.58bit", "1bit"}
+ALLOWED_MAMBA_BACKENDS = {"pytorch_ssm", "mamba_ssm"}
+ALLOWED_OPTIMIZERS = {"adamw", "adamw8bit"}
+MAX_SAVE_TOTAL_LIMIT = 2
+
+
+class ConfigValidationError(ValueError):
+    """Raised when a configuration violates schema or project rules."""
+
+
+def _require(mapping: dict[str, Any], key: str, section: str) -> Any:
+    if key not in mapping:
+        raise ConfigValidationError(
+            f"Missing required config key '{section}.{key}'. Silent defaults are forbidden."
+        )
+    return mapping[key]
+
+
+@dataclass(frozen=True)
+class PrecisionConfig:
+    master_dtype: str
+    autocast_dtype: str
+    use_autocast: bool
+
+    def torch_master_dtype(self) -> torch.dtype:
+        return ALLOWED_MASTER_DTYPES[self.master_dtype]
+
+    def torch_autocast_dtype(self) -> torch.dtype:
+        return ALLOWED_AUTOCAST_DTYPES[self.autocast_dtype]
+
+
+@dataclass(frozen=True)
+class BitLinearConfig:
+    enabled: bool
+    mode: str
+    eps: float
+
+
+@dataclass(frozen=True)
+class EngramConfig:
+    enabled: bool
+    layer_indices: tuple[int, ...]
+    table_size: int
+    ngram_orders: tuple[int, ...]
+    num_heads: int
+    head_dim: int
+    conv_kernel_size: int
+
+
+@dataclass(frozen=True)
+class MambaAdapterConfig:
+    enabled: bool
+    backend: str
+    num_layers: int
+    d_state: int
+    d_conv: int
+    expand: int
+    num_memory_tokens: int
+
+
+@dataclass(frozen=True)
+class ModelConfig:
+    vocab_size: int
+    hidden_size: int
+    num_layers: int
+    num_heads: int
+    num_kv_heads: int
+    intermediate_size: int
+    max_seq_len: int
+    rms_norm_eps: float
+    rope_theta: float
+    tie_word_embeddings: bool
+    bitlinear: BitLinearConfig
+    engram: EngramConfig
+    mamba_adapter: MambaAdapterConfig
+
+
+@dataclass(frozen=True)
+class TrainingConfig:
+    device: str
+    optimizer: str
+    learning_rate: float
+    weight_decay: float
+    betas: tuple[float, float]
+    grad_clip_norm: float
+    num_steps: int
+    batch_size: int
+    context_len: int
+    target_len: int
+    overfit_min_loss_drop: float
+    vram_leak_tolerance_mb: float
+
+
+@dataclass(frozen=True)
+class CheckpointConfig:
+    dir: str
+    save_every_steps: int
+    save_total_limit: int
+    resume_from_checkpoint: bool
+    cleanup_after_smoke_test: bool
+
+
+@dataclass(frozen=True)
+class ExperimentConfig:
+    seed: int
+    precision: PrecisionConfig
+    model: ModelConfig
+    training: TrainingConfig
+    checkpoint: CheckpointConfig
+
+
+def parse_config(raw: dict[str, Any]) -> ExperimentConfig:
+    """Parse and strictly validate a raw config dictionary."""
+    if not isinstance(raw, dict):
+        raise ConfigValidationError("Top-level YAML config must be a mapping.")
+
+    seed = int(_require(raw, "seed", "root"))
+
+    # Precision
+    p_raw = _require(raw, "precision", "root")
+    master_dtype = str(_require(p_raw, "master_dtype", "precision"))
+    autocast_dtype = str(_require(p_raw, "autocast_dtype", "precision"))
+    use_autocast = bool(_require(p_raw, "use_autocast", "precision"))
+    if master_dtype not in ALLOWED_MASTER_DTYPES:
+        raise ConfigValidationError(
+            f"Invalid precision.master_dtype='{master_dtype}'. Allowed: {sorted(ALLOWED_MASTER_DTYPES)}"
+        )
+    if autocast_dtype not in ALLOWED_AUTOCAST_DTYPES:
+        raise ConfigValidationError(
+            f"Invalid precision.autocast_dtype='{autocast_dtype}'. Allowed: {sorted(ALLOWED_AUTOCAST_DTYPES)}"
+        )
+    precision = PrecisionConfig(
+        master_dtype=master_dtype,
+        autocast_dtype=autocast_dtype,
+        use_autocast=use_autocast,
+    )
+
+    # Model
+    m_raw = _require(raw, "model", "root")
+    vocab_size = int(_require(m_raw, "vocab_size", "model"))
+    hidden_size = int(_require(m_raw, "hidden_size", "model"))
+    num_layers = int(_require(m_raw, "num_layers", "model"))
+    num_heads = int(_require(m_raw, "num_heads", "model"))
+    num_kv_heads = int(_require(m_raw, "num_kv_heads", "model"))
+    intermediate_size = int(_require(m_raw, "intermediate_size", "model"))
+    max_seq_len = int(_require(m_raw, "max_seq_len", "model"))
+    rms_norm_eps = float(_require(m_raw, "rms_norm_eps", "model"))
+    rope_theta = float(_require(m_raw, "rope_theta", "model"))
+    tie_word_embeddings = bool(_require(m_raw, "tie_word_embeddings", "model"))
+
+    if hidden_size % num_heads != 0:
+        raise ConfigValidationError(
+            f"model.hidden_size ({hidden_size}) must be divisible by model.num_heads ({num_heads})."
+        )
+    if num_heads % num_kv_heads != 0:
+        raise ConfigValidationError(
+            f"model.num_heads ({num_heads}) must be divisible by model.num_kv_heads ({num_kv_heads})."
+        )
+    head_dim = hidden_size // num_heads
+    if head_dim % 2 != 0:
+        raise ConfigValidationError(f"Attention head_dim ({head_dim}) must be even for RoPE.")
+
+    bl_raw = _require(m_raw, "bitlinear", "model")
+    bl_mode = str(_require(bl_raw, "mode", "model.bitlinear"))
+    if bl_mode not in ALLOWED_BITLINEAR_MODES:
+        raise ConfigValidationError(
+            f"Invalid model.bitlinear.mode='{bl_mode}'. Allowed: {sorted(ALLOWED_BITLINEAR_MODES)}"
+        )
+    bitlinear = BitLinearConfig(
+        enabled=bool(_require(bl_raw, "enabled", "model.bitlinear")),
+        mode=bl_mode,
+        eps=float(_require(bl_raw, "eps", "model.bitlinear")),
+    )
+
+    eg_raw = _require(m_raw, "engram", "model")
+    layer_indices = tuple(int(i) for i in _require(eg_raw, "layer_indices", "model.engram"))
+    for idx in layer_indices:
+        if idx < 0 or idx >= num_layers:
+            raise ConfigValidationError(
+                f"model.engram.layer_indices contains {idx}, out of bounds for num_layers={num_layers}."
+            )
+    ngram_orders = tuple(int(n) for n in _require(eg_raw, "ngram_orders", "model.engram"))
+    if not ngram_orders or any(n < 1 for n in ngram_orders):
+        raise ConfigValidationError("model.engram.ngram_orders must contain positive integers >= 1.")
+    engram = EngramConfig(
+        enabled=bool(_require(eg_raw, "enabled", "model.engram")),
+        layer_indices=layer_indices,
+        table_size=int(_require(eg_raw, "table_size", "model.engram")),
+        ngram_orders=ngram_orders,
+        num_heads=int(_require(eg_raw, "num_heads", "model.engram")),
+        head_dim=int(_require(eg_raw, "head_dim", "model.engram")),
+        conv_kernel_size=int(_require(eg_raw, "conv_kernel_size", "model.engram")),
+    )
+    if engram.table_size < 16 or engram.num_heads < 1 or engram.head_dim < 1:
+        raise ConfigValidationError("Invalid Engram table_size / num_heads / head_dim.")
+
+    mb_raw = _require(m_raw, "mamba_adapter", "model")
+    mb_backend = str(_require(mb_raw, "backend", "model.mamba_adapter"))
+    if mb_backend not in ALLOWED_MAMBA_BACKENDS:
+        raise ConfigValidationError(
+            f"Invalid model.mamba_adapter.backend='{mb_backend}'. Allowed: {sorted(ALLOWED_MAMBA_BACKENDS)}"
+        )
+    mamba_adapter = MambaAdapterConfig(
+        enabled=bool(_require(mb_raw, "enabled", "model.mamba_adapter")),
+        backend=mb_backend,
+        num_layers=int(_require(mb_raw, "num_layers", "model.mamba_adapter")),
+        d_state=int(_require(mb_raw, "d_state", "model.mamba_adapter")),
+        d_conv=int(_require(mb_raw, "d_conv", "model.mamba_adapter")),
+        expand=int(_require(mb_raw, "expand", "model.mamba_adapter")),
+        num_memory_tokens=int(_require(mb_raw, "num_memory_tokens", "model.mamba_adapter")),
+    )
+    if mamba_adapter.num_layers < 1 or mamba_adapter.num_memory_tokens < 1:
+        raise ConfigValidationError("Invalid MambaAdapter num_layers / num_memory_tokens.")
+
+    model = ModelConfig(
+        vocab_size=vocab_size,
+        hidden_size=hidden_size,
+        num_layers=num_layers,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        intermediate_size=intermediate_size,
+        max_seq_len=max_seq_len,
+        rms_norm_eps=rms_norm_eps,
+        rope_theta=rope_theta,
+        tie_word_embeddings=tie_word_embeddings,
+        bitlinear=bitlinear,
+        engram=engram,
+        mamba_adapter=mamba_adapter,
+    )
+
+    # Training
+    t_raw = _require(raw, "training", "root")
+    optimizer = str(_require(t_raw, "optimizer", "training"))
+    if optimizer not in ALLOWED_OPTIMIZERS:
+        raise ConfigValidationError(
+            f"Invalid training.optimizer='{optimizer}'. Allowed: {sorted(ALLOWED_OPTIMIZERS)}"
+        )
+    betas_raw = _require(t_raw, "betas", "training")
+    if not isinstance(betas_raw, (list, tuple)) or len(betas_raw) != 2:
+        raise ConfigValidationError("training.betas must be a 2-element list [beta1, beta2].")
+    training = TrainingConfig(
+        device=str(_require(t_raw, "device", "training")),
+        optimizer=optimizer,
+        learning_rate=float(_require(t_raw, "learning_rate", "training")),
+        weight_decay=float(_require(t_raw, "weight_decay", "training")),
+        betas=(float(betas_raw[0]), float(betas_raw[1])),
+        grad_clip_norm=float(_require(t_raw, "grad_clip_norm", "training")),
+        num_steps=int(_require(t_raw, "num_steps", "training")),
+        batch_size=int(_require(t_raw, "batch_size", "training")),
+        context_len=int(_require(t_raw, "context_len", "training")),
+        target_len=int(_require(t_raw, "target_len", "training")),
+        overfit_min_loss_drop=float(_require(t_raw, "overfit_min_loss_drop", "training")),
+        vram_leak_tolerance_mb=float(_require(t_raw, "vram_leak_tolerance_mb", "training")),
+    )
+    total_seq_needed = (
+        training.target_len + (mamba_adapter.num_memory_tokens if mamba_adapter.enabled else 0)
+    )
+    if total_seq_needed > model.max_seq_len:
+        raise ConfigValidationError(
+            f"target_len + num_memory_tokens ({total_seq_needed}) exceeds model.max_seq_len ({model.max_seq_len})."
+        )
+
+    # Checkpoint (HARD RULE: save_total_limit <= 2)
+    c_raw = _require(raw, "checkpoint", "root")
+    save_total_limit = int(_require(c_raw, "save_total_limit", "checkpoint"))
+    if save_total_limit < 1 or save_total_limit > MAX_SAVE_TOTAL_LIMIT:
+        raise ConfigValidationError(
+            f"HARD RULE VIOLATION: checkpoint.save_total_limit={save_total_limit}. "
+            f"Must be between 1 and {MAX_SAVE_TOTAL_LIMIT} to protect disk space."
+        )
+    checkpoint = CheckpointConfig(
+        dir=str(_require(c_raw, "dir", "checkpoint")),
+        save_every_steps=int(_require(c_raw, "save_every_steps", "checkpoint")),
+        save_total_limit=save_total_limit,
+        resume_from_checkpoint=bool(_require(c_raw, "resume_from_checkpoint", "checkpoint")),
+        cleanup_after_smoke_test=bool(_require(c_raw, "cleanup_after_smoke_test", "checkpoint")),
+    )
+
+    return ExperimentConfig(
+        seed=seed,
+        precision=precision,
+        model=model,
+        training=training,
+        checkpoint=checkpoint,
+    )
+
+
+def load_config(path: str | Path) -> ExperimentConfig:
+    """Load and strictly validate a YAML experiment config file."""
+    cfg_path = Path(path)
+    if not cfg_path.is_file():
+        raise FileNotFoundError(f"Config file not found: {cfg_path}")
+    with cfg_path.open("r", encoding="utf-8") as f:
+        raw = yaml.safe_load(f)
+    return parse_config(raw)

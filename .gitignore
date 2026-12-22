@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Checkpoints, weights, caches (Anti-Datenmüll)
+checkpoints/
+smoke_checkpoints/
+outputs/
+logs/
+.cache/
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.ckpt
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,289 @@
+"""Mini-Qwen-style ~10M parameter hybrid dummy model for Milestone 1 smoke testing.
+
+Integrates all three core components:
+- Component A: EngramTable (deterministic multi-head N-gram hash lookup + gating)
+- Component B: MambaContextAdapter (SSM context compression into memory prefix vectors)
+- Component C: BitLinear (1.58-bit / 1-bit STE projections with FP32 master weights)
+"""
+
+from __future__ import annotations
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from src.config import ModelConfig
+
+from .bitlinear import BitLinear, RMSNorm
+from .engram import EngramTable
+from .mamba_adapter import MambaContextAdapter
+
+
+def _build_linear(
+    in_features: int,
+    out_features: int,
+    cfg: ModelConfig,
+    bias: bool = False,
+) -> nn.Module:
+    if cfg.bitlinear.enabled:
+        return BitLinear(
+            in_features=in_features,
+            out_features=out_features,
+            bias=bias,
+            mode=cfg.bitlinear.mode,  # type: ignore[arg-type]
+            eps=cfg.bitlinear.eps,
+        )
+    return nn.Linear(in_features, out_features, bias=bias)
+
+
+class RotaryEmbedding(nn.Module):
+    """Precomputed Rotary Positional Embeddings (RoPE)."""
+
+    def __init__(self, head_dim: int, max_seq_len: int, theta: float = 10000.0) -> None:
+        super().__init__()
+        inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
+        positions = torch.arange(max_seq_len, dtype=torch.float32)
+        freqs = torch.outer(positions, inv_freq)
+        emb = torch.cat([freqs, freqs], dim=-1)
+        self.register_buffer("cos_cached", emb.cos(), persistent=False)
+        self.register_buffer("sin_cached", emb.sin(), persistent=False)
+
+    def forward(self, seq_len: int, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        return (
+            self.cos_cached[:seq_len].to(dtype),
+            self.sin_cached[:seq_len].to(dtype),
+        )
+
+
+def _rotate_half(x: torch.Tensor) -> torch.Tensor:
+    x1, x2 = x.chunk(2, dim=-1)
+    return torch.cat([-x2, x1], dim=-1)
+
+
+def _apply_rope(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # q, k: (B, H, L, head_dim); cos, sin: (L, head_dim)
+    cos_b = cos.to(q.dtype).unsqueeze(0).unsqueeze(0)
+    sin_b = sin.to(q.dtype).unsqueeze(0).unsqueeze(0)
+    q_rot = (q * cos_b) + (_rotate_half(q) * sin_b)
+    k_rot = (k * cos_b) + (_rotate_half(k) * sin_b)
+    return q_rot, k_rot
+
+
+class GroupedQueryAttention(nn.Module):
+    """Qwen-style Grouped-Query Attention using BitLinear (or nn.Linear)."""
+
+    def __init__(self, cfg: ModelConfig) -> None:
+        super().__init__()
+        self.hidden_size = cfg.hidden_size
+        self.num_heads = cfg.num_heads
+        self.num_kv_heads = cfg.num_kv_heads
+        self.head_dim = cfg.hidden_size // cfg.num_heads
+        self.kv_repeat = self.num_heads // self.num_kv_heads
+
+        self.q_proj = _build_linear(cfg.hidden_size, self.num_heads * self.head_dim, cfg)
+        self.k_proj = _build_linear(cfg.hidden_size, self.num_kv_heads * self.head_dim, cfg)
+        self.v_proj = _build_linear(cfg.hidden_size, self.num_kv_heads * self.head_dim, cfg)
+        self.o_proj = _build_linear(self.num_heads * self.head_dim, cfg.hidden_size, cfg)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+    ) -> torch.Tensor:
+        bsz, seq_len, _ = x.shape
+        q = self.q_proj(x).view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(x).view(bsz, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(x).view(bsz, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+
+        q, k = _apply_rope(q, k, cos, sin)
+
+        if self.kv_repeat > 1:
+            k = k.repeat_interleave(self.kv_repeat, dim=1)
+            v = v.repeat_interleave(self.kv_repeat, dim=1)
+
+        attn_out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, self.hidden_size)
+        return self.o_proj(attn_out)
+
+
+class SwiGLUMLP(nn.Module):
+    """Qwen-style SwiGLU feed-forward block using BitLinear (or nn.Linear)."""
+
+    def __init__(self, cfg: ModelConfig) -> None:
+        super().__init__()
+        self.gate_proj = _build_linear(cfg.hidden_size, cfg.intermediate_size, cfg)
+        self.up_proj = _build_linear(cfg.hidden_size, cfg.intermediate_size, cfg)
+        self.down_proj = _build_linear(cfg.intermediate_size, cfg.hidden_size, cfg)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+
+
+class HybridTransformerBlock(nn.Module):
+    """Single Transformer block with optional gated EngramTable injection."""
+
+    def __init__(self, cfg: ModelConfig, layer_idx: int) -> None:
+        super().__init__()
+        self.layer_idx = layer_idx
+        self.input_norm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+        self.attn = GroupedQueryAttention(cfg)
+        self.post_attn_norm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+        self.mlp = SwiGLUMLP(cfg)
+
+        if cfg.engram.enabled and layer_idx in cfg.engram.layer_indices:
+            self.engram: EngramTable | None = EngramTable(
+                hidden_size=cfg.hidden_size,
+                table_size=cfg.engram.table_size,
+                ngram_orders=cfg.engram.ngram_orders,
+                num_heads=cfg.engram.num_heads,
+                head_dim=cfg.engram.head_dim,
+                conv_kernel_size=cfg.engram.conv_kernel_size,
+                rms_norm_eps=cfg.rms_norm_eps,
+            )
+        else:
+            self.engram = None
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        input_ids: torch.Tensor,
+        mem_len: int,
+    ) -> torch.Tensor:
+        x = x + self.attn(self.input_norm(x), cos, sin)
+
+        if self.engram is not None:
+            if mem_len > 0:
+                mem_slice = x[:, :mem_len, :]
+                tok_slice = x[:, mem_len:, :]
+                tok_slice = tok_slice + self.engram(tok_slice, input_ids)
+                x = torch.cat([mem_slice, tok_slice], dim=1)
+            else:
+                x = x + self.engram(x, input_ids)
+
+        x = x + self.mlp(self.post_attn_norm(x))
+        return x
+
+
+class DummyQwenHybridModel(nn.Module):
+    """~10M parameter Mini-Qwen hybrid model integrating BitLinear + Engram + Mamba."""
+
+    def __init__(self, cfg: ModelConfig) -> None:
+        super().__init__()
+        self.cfg = cfg
+
+        self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
+        nn.init.normal_(self.embed_tokens.weight, mean=0.0, std=0.02)
+
+        self.rotary = RotaryEmbedding(
+            head_dim=cfg.hidden_size // cfg.num_heads,
+            max_seq_len=cfg.max_seq_len,
+            theta=cfg.rope_theta,
+        )
+
+        if cfg.mamba_adapter.enabled:
+            self.mamba_adapter: MambaContextAdapter | None = MambaContextAdapter(
+                hidden_size=cfg.hidden_size,
+                num_layers=cfg.mamba_adapter.num_layers,
+                d_state=cfg.mamba_adapter.d_state,
+                d_conv=cfg.mamba_adapter.d_conv,
+                expand=cfg.mamba_adapter.expand,
+                num_memory_tokens=cfg.mamba_adapter.num_memory_tokens,
+                backend=cfg.mamba_adapter.backend,  # type: ignore[arg-type]
+                rms_norm_eps=cfg.rms_norm_eps,
+            )
+        else:
+            self.mamba_adapter = None
+
+        self.layers = nn.ModuleList(
+            [HybridTransformerBlock(cfg, layer_idx=i) for i in range(cfg.num_layers)]
+        )
+        self.norm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+        self.lm_head = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False)
+        if cfg.tie_word_embeddings:
+            self.lm_head.weight = self.embed_tokens.weight
+        else:
+            nn.init.normal_(self.lm_head.weight, mean=0.0, std=0.02)
+
+    def parameter_breakdown(self) -> dict[str, int]:
+        """Return parameter counts by component for inspection & logging."""
+        counts = {
+            "total": 0,
+            "bitlinear": 0,
+            "engram": 0,
+            "mamba_adapter": 0,
+            "embeddings_and_head": 0,
+            "other": 0,
+        }
+        seen: set[int] = set()
+        for name, param in self.named_parameters():
+            if id(param) in seen:
+                continue
+            seen.add(id(param))
+            n = param.numel()
+            counts["total"] += n
+            if "engram" in name:
+                counts["engram"] += n
+            elif "mamba_adapter" in name:
+                counts["mamba_adapter"] += n
+            elif any(k in name for k in ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")):
+                counts["bitlinear"] += n
+            elif name.startswith("embed_tokens") or name.startswith("lm_head"):
+                counts["embeddings_and_head"] += n
+            else:
+                counts["other"] += n
+        return counts
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        context_ids: torch.Tensor | None = None,
+        labels: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Forward pass returning logits and optional next-token cross-entropy loss."""
+        tok_embeds = self.embed_tokens(input_ids)
+
+        if self.mamba_adapter is not None:
+            if context_ids is None:
+                raise ValueError(
+                    "mamba_adapter is enabled in config, so context_ids must be provided."
+                )
+            ctx_embeds = self.embed_tokens(context_ids)
+            mem_prefix = self.mamba_adapter(ctx_embeds)
+            mem_len = mem_prefix.shape[1]
+            hidden = torch.cat([mem_prefix, tok_embeds], dim=1)
+        else:
+            mem_len = 0
+            hidden = tok_embeds
+
+        total_len = hidden.shape[1]
+        if total_len > self.cfg.max_seq_len:
+            raise ValueError(
+                f"Total sequence length ({total_len}) exceeds model.max_seq_len ({self.cfg.max_seq_len})."
+            )
+
+        cos, sin = self.rotary(total_len, dtype=hidden.dtype)
+        for layer in self.layers:
+            hidden = layer(hidden, cos, sin, input_ids=input_ids, mem_len=mem_len)
+
+        hidden = self.norm(hidden)
+        target_hidden = hidden[:, mem_len:, :] if mem_len > 0 else hidden
+        logits = self.lm_head(target_hidden)
+
+        out: dict[str, torch.Tensor] = {"logits": logits}
+        if labels is not None:
+            shift_logits = logits[:, :-1, :].contiguous()
+            shift_labels = labels[:, 1:].contiguous()
+            loss = F.cross_entropy(
+                shift_logits.view(-1, self.cfg.vocab_size).float(),
+                shift_labels.view(-1),
+            )
+            out["loss"] = loss
+        return out
