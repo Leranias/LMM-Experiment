@@ -204,3 +204,57 @@ def test_two_phase_stop_at_step_and_resume_preserves_cosine_schedule(tmp_path: P
     summary = json.loads(res2.summary_json_path.read_text(encoding="utf-8"))
     assert summary["last_step"] == 6
     assert summary["generated_samples"] is not None
+
+
+def test_baseline_83m_config_matches_m3_hyperparams_and_memory_budget() -> None:
+    from dataclasses import replace
+    from src.config import ConfigValidationError
+    from src.model.bitlinear import BitLinear
+    from src.model.engram import EngramTable
+    from src.model.sub1bit import CodebookLinear, LowRankBitLinear
+
+    m3_cfg = load_train_config(COLAB_M3_CFG)
+    base_cfg = load_train_config(ROOT_DIR / "configs" / "baseline_83m_colab.yaml")
+
+    # Identical data, tokenizer, context window, and training schedule
+    assert base_cfg.data == m3_cfg.data
+    assert base_cfg.precision == m3_cfg.precision
+    assert base_cfg.training.max_steps == m3_cfg.training.max_steps == 5000
+    assert base_cfg.training.batch_size == m3_cfg.training.batch_size == 8
+    assert base_cfg.training.grad_accum_steps == m3_cfg.training.grad_accum_steps == 4
+    assert base_cfg.training.learning_rate == m3_cfg.training.learning_rate
+    assert base_cfg.training.min_learning_rate == m3_cfg.training.min_learning_rate
+    assert base_cfg.training.warmup_steps == m3_cfg.training.warmup_steps
+    assert base_cfg.training.lr_schedule == m3_cfg.training.lr_schedule
+    assert base_cfg.training.gradient_checkpointing is False
+    assert base_cfg.checkpoint.save_total_limit == 2
+    assert base_cfg.checkpoint.dir != m3_cfg.checkpoint.dir
+    assert base_cfg.logging.run_name == "baseline_83m_bf16"
+
+    # Quantization & Engram disabled
+    assert base_cfg.model.bitlinear.enabled is False
+    assert base_cfg.model.bitlinear.mode == "none"
+    assert base_cfg.model.engram.enabled is False
+
+    # Instantiate locally with parameter-equivalent pytorch_ssm to verify exact 83M / 166 MB budget
+    dry_model_cfg = replace(
+        base_cfg.model,
+        mamba_adapter=replace(base_cfg.model.mamba_adapter, backend="pytorch_ssm"),
+    )
+    model = HybridBitMambaEngramModel(dry_model_cfg)
+    for mod in model.modules():
+        assert not isinstance(mod, (BitLinear, LowRankBitLinear, CodebookLinear, EngramTable))
+
+    counts = model.parameter_breakdown()
+    q_stats = model.quantization_stats()
+    assert 82_500_000 <= counts["total"] <= 83_500_000
+    assert counts["engram"] == 0
+    assert q_stats["mode"] == "fp_linear"
+    assert q_stats["effective_bits_per_param"] == 16.0
+    assert q_stats["virtual_total_params"] == counts["total"]
+
+    # Reject contradictory enabled=true + mode="none"
+    raw_bad = yaml.safe_load((ROOT_DIR / "configs" / "baseline_83m_colab.yaml").read_text(encoding="utf-8"))
+    raw_bad["model"]["bitlinear"]["enabled"] = True
+    with pytest.raises(ConfigValidationError, match="cannot be combined with mode='none'"):
+        parse_train_config(raw_bad)

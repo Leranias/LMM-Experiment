@@ -1,0 +1,93 @@
+# Fair A/B Baseline for Milestone 3: Standard BF16 (~83M Params = ~166 MB in BF16)
+# Matches exact inference weight memory budget (~166 MB) of configs/m3_100m_colab.yaml
+# using standard nn.Linear (no BitLinear/LowRankBitLinear) and NO Engram module.
+# Launch: python scripts/train.py --config configs/baseline_83m_colab.yaml --resume
+# RULE: Never modify hyperparameters, precision, architecture, or backend silently.
+
+seed: 42
+
+precision:
+  master_dtype: fp32        # Master weights stay in FP32, Forward/Backward in BF16 autocast
+  autocast_dtype: bf16
+  use_autocast: true
+
+model:
+  vocab_size: 151936        # Identical Qwen2.5 vocabulary (factorized tied embeddings)
+  embed_dim: 256            # Factorized tied embeddings (~39.2M params, matching M3)
+  hidden_size: 512          # Balanced 12-layer standard BF16 Transformer (~83.0M total / ~166 MB)
+  num_layers: 12
+  num_heads: 8
+  num_kv_heads: 4
+  intermediate_size: 1536
+  max_seq_len: 1024
+  rms_norm_eps: 1.0e-6
+  rope_theta: 10000.0
+  tie_word_embeddings: true
+
+  bitlinear:
+    enabled: false          # Uses standard nn.Linear in BF16 autocast (no quantization)
+    mode: "none"
+    eps: 1.0e-5
+
+  engram:
+    enabled: false          # Engram disabled for pure BF16 baseline A/B comparison
+    layer_indices: []
+    table_size: 16384
+    ngram_orders: [2, 3]
+    num_heads: 4
+    head_dim: 48
+    conv_kernel_size: 4
+
+  mamba_adapter:
+    enabled: true           # Processes the exact same 256-token context window as M3
+    backend: "mamba_ssm"    # Explicit Linux CUDA kernel backend (hard-fails if missing)
+    num_layers: 3
+    d_state: 16
+    d_conv: 4
+    expand: 2
+    num_memory_tokens: 32
+
+data:
+  dataset_name: "HuggingFaceFW/fineweb-edu"
+  dataset_config: "sample-10BT"
+  split: "train"
+  text_column: "text"
+  tokenizer_name: "Qwen/Qwen2.5-0.5B"
+  streaming: true           # HARD RULE: Must always remain true
+  shuffle_buffer_size: 1000
+  context_len: 256
+  target_len: 512
+
+training:
+  device: "cuda"
+  optimizer: "adamw8bit"    # Identical optimizer to m3_100m_colab.yaml
+  gradient_checkpointing: false  # Disabled for higher throughput on Colab L4 (24 GB VRAM)
+  learning_rate: 6.0e-4
+  min_learning_rate: 6.0e-5
+  weight_decay: 0.05
+  betas: [0.9, 0.95]
+  grad_clip_norm: 1.0
+  max_steps: 5000           # Identical ~122.9M tokens at batch=8 x accum=4 x (256+512)
+  batch_size: 8
+  grad_accum_steps: 4
+  warmup_steps: 200
+  lr_schedule: "cosine"
+
+checkpoint:
+  dir: "/content/drive/MyDrive/LMM_Experiment/checkpoints/baseline_83m_bf16"
+  save_every_steps: 500
+  save_total_limit: 2       # HARD RULE: Must never exceed 2
+  resume_from_checkpoint: true
+
+logging:
+  output_dir: "/content/drive/MyDrive/LMM_Experiment/runs"
+  run_name: "baseline_83m_bf16"
+  log_every_steps: 10
+  write_csv: true
+  write_jsonl: true
+
+generation:
+  prompt: "The history of science shows that"
+  max_new_tokens: 80
+  temperature: 0.8
+  top_k: 40

@@ -330,15 +330,17 @@ class DummyQwenHybridModel(nn.Module):
 
         eff_bits = weighted_index_bits / float(total_virtual) if total_virtual > 0 else 16.0
         amort_bits = weighted_amortized_bits / float(total_virtual) if total_virtual > 0 else 16.0
+        breakdown = self.parameter_breakdown()
+        if not self.cfg.bitlinear.enabled:
+            total_virtual = breakdown["bitlinear"]
+            virtual_total = breakdown["total"]
+        else:
+            virtual_total = breakdown["total"] - breakdown["bitlinear"] + total_virtual
 
         stats: dict[str, float | int | str | None] = {
             "mode": self.cfg.bitlinear.mode if self.cfg.bitlinear.enabled else "fp_linear",
             "virtual_linear_params": total_virtual,
-            "virtual_total_params": (
-                self.parameter_breakdown()["total"]
-                - self.parameter_breakdown()["bitlinear"]
-                + total_virtual
-            ),
+            "virtual_total_params": virtual_total,
             "effective_bits_per_param": round(eff_bits, 4),
             "amortized_bits_per_param": round(amort_bits, 4),
             "codebook_layers": len(cb_layers),
