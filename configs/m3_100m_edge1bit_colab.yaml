@@ -1,0 +1,94 @@
+# Milestone 3 Mixed-Precision Variant: Edge Blocks (Layer 0 & 15) at full 1.58-Bit BitLinear,
+# Inner Blocks (Layers 1..14) at 0.25-Bit LowRankBitLinear + Mamba + Engram (Colab / RunPod)
+# Launch: python scripts/train.py --config configs/m3_100m_edge1bit_colab.yaml --resume
+# RULE: Never modify hyperparameters, precision, architecture, or backend silently.
+
+seed: 42
+
+precision:
+  master_dtype: fp32        # Master weights stay in FP32 to preserve small STE updates
+  autocast_dtype: bf16      # Forward/Backward autocast precision
+  use_autocast: true
+
+model:
+  vocab_size: 151936        # Qwen2.5 vocabulary (factorized tied embeddings)
+  embed_dim: 256            # Factorized tied embeddings (256 <-> 768)
+  hidden_size: 768
+  num_layers: 16
+  num_heads: 12
+  num_kv_heads: 4
+  intermediate_size: 2560
+  max_seq_len: 1024
+  rms_norm_eps: 1.0e-6
+  rope_theta: 10000.0
+  tie_word_embeddings: true
+
+  bitlinear:
+    enabled: true
+    mode: "lowrank_bitlinear"
+    target_bits: 0.25                  # Inner blocks (1..14): 0.25-Bit LowRankBitLinear
+    edge_blocks_quant_mode: "bitlinear" # Edge blocks (0 & 15): full-rank 1.58-Bit BitLinear
+    eps: 1.0e-5
+
+  engram:
+    enabled: true
+    layer_indices: [3, 7, 11, 15]
+    table_size: 16384
+    ngram_orders: [2, 3]    # Deterministic multi-head N-gram hashing (DeepSeek-Engram style)
+    num_heads: 4
+    head_dim: 48
+    conv_kernel_size: 4
+
+  mamba_adapter:
+    enabled: true
+    backend: "mamba_ssm"    # Explicit Linux CUDA kernel backend (hard-fails if missing)
+    num_layers: 3
+    d_state: 16
+    d_conv: 4
+    expand: 2
+    num_memory_tokens: 32
+
+data:
+  dataset_name: "HuggingFaceFW/fineweb-edu"
+  dataset_config: "sample-10BT"
+  split: "train"
+  text_column: "text"
+  tokenizer_name: "Qwen/Qwen2.5-0.5B"
+  streaming: true           # HARD RULE: Must always remain true
+  shuffle_buffer_size: 1000
+  context_len: 256
+  target_len: 512
+
+training:
+  device: "cuda"
+  optimizer: "adamw8bit"    # Explicit 8-bit optimizer via bitsandbytes (hard-fails if missing)
+  gradient_checkpointing: true
+  learning_rate: 6.0e-4
+  min_learning_rate: 6.0e-5
+  weight_decay: 0.05
+  betas: [0.9, 0.95]
+  grad_clip_norm: 1.0
+  max_steps: 5000           # ~122.9M tokens at batch=8 x accum=4 x (256+512)
+  batch_size: 8
+  grad_accum_steps: 4
+  warmup_steps: 200
+  lr_schedule: "cosine"
+
+checkpoint:
+  dir: "/content/drive/MyDrive/LMM_Experiment/checkpoints/m3_100m_edge1bit"
+  save_every_steps: 500
+  save_total_limit: 2       # HARD RULE: Must never exceed 2
+  resume_from_checkpoint: true
+
+logging:
+  output_dir: "/content/drive/MyDrive/LMM_Experiment/runs"
+  run_name: "m3_100m_edge1bit"
+  log_every_steps: 10
+  write_csv: true
+  write_jsonl: true
+
+generation:
+  prompt: "The history of science shows that"
+  max_new_tokens: 80
+  temperature: 0.8
+  top_k: 40

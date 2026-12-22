@@ -29,11 +29,15 @@ def _build_linear(
     out_features: int,
     cfg: ModelConfig,
     bias: bool = False,
+    mode_override: str | None = None,
 ) -> nn.Module:
     if not cfg.bitlinear.enabled:
         return nn.Linear(in_features, out_features, bias=bias)
 
-    mode = cfg.bitlinear.mode
+    mode = mode_override if mode_override is not None else cfg.bitlinear.mode
+    if mode == "bitlinear":
+        mode = "1.58bit"
+
     if mode in ("1.58bit", "1bit"):
         return BitLinear(
             in_features=in_features,
@@ -112,7 +116,7 @@ def _apply_rope(
 class GroupedQueryAttention(nn.Module):
     """Qwen-style Grouped-Query Attention using BitLinear (or nn.Linear)."""
 
-    def __init__(self, cfg: ModelConfig) -> None:
+    def __init__(self, cfg: ModelConfig, mode_override: str | None = None) -> None:
         super().__init__()
         self.hidden_size = cfg.hidden_size
         self.num_heads = cfg.num_heads
@@ -120,10 +124,18 @@ class GroupedQueryAttention(nn.Module):
         self.head_dim = cfg.hidden_size // cfg.num_heads
         self.kv_repeat = self.num_heads // self.num_kv_heads
 
-        self.q_proj = _build_linear(cfg.hidden_size, self.num_heads * self.head_dim, cfg)
-        self.k_proj = _build_linear(cfg.hidden_size, self.num_kv_heads * self.head_dim, cfg)
-        self.v_proj = _build_linear(cfg.hidden_size, self.num_kv_heads * self.head_dim, cfg)
-        self.o_proj = _build_linear(self.num_heads * self.head_dim, cfg.hidden_size, cfg)
+        self.q_proj = _build_linear(
+            cfg.hidden_size, self.num_heads * self.head_dim, cfg, mode_override=mode_override
+        )
+        self.k_proj = _build_linear(
+            cfg.hidden_size, self.num_kv_heads * self.head_dim, cfg, mode_override=mode_override
+        )
+        self.v_proj = _build_linear(
+            cfg.hidden_size, self.num_kv_heads * self.head_dim, cfg, mode_override=mode_override
+        )
+        self.o_proj = _build_linear(
+            self.num_heads * self.head_dim, cfg.hidden_size, cfg, mode_override=mode_override
+        )
 
     def forward(
         self,
@@ -150,11 +162,17 @@ class GroupedQueryAttention(nn.Module):
 class SwiGLUMLP(nn.Module):
     """Qwen-style SwiGLU feed-forward block using BitLinear (or nn.Linear)."""
 
-    def __init__(self, cfg: ModelConfig) -> None:
+    def __init__(self, cfg: ModelConfig, mode_override: str | None = None) -> None:
         super().__init__()
-        self.gate_proj = _build_linear(cfg.hidden_size, cfg.intermediate_size, cfg)
-        self.up_proj = _build_linear(cfg.hidden_size, cfg.intermediate_size, cfg)
-        self.down_proj = _build_linear(cfg.intermediate_size, cfg.hidden_size, cfg)
+        self.gate_proj = _build_linear(
+            cfg.hidden_size, cfg.intermediate_size, cfg, mode_override=mode_override
+        )
+        self.up_proj = _build_linear(
+            cfg.hidden_size, cfg.intermediate_size, cfg, mode_override=mode_override
+        )
+        self.down_proj = _build_linear(
+            cfg.intermediate_size, cfg.hidden_size, cfg, mode_override=mode_override
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
@@ -166,10 +184,14 @@ class HybridTransformerBlock(nn.Module):
     def __init__(self, cfg: ModelConfig, layer_idx: int) -> None:
         super().__init__()
         self.layer_idx = layer_idx
+        is_edge_block = (layer_idx == 0) or (layer_idx == cfg.num_layers - 1)
+        block_mode_override = (
+            cfg.bitlinear.edge_blocks_quant_mode if is_edge_block else None
+        )
         self.input_norm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
-        self.attn = GroupedQueryAttention(cfg)
+        self.attn = GroupedQueryAttention(cfg, mode_override=block_mode_override)
         self.post_attn_norm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
-        self.mlp = SwiGLUMLP(cfg)
+        self.mlp = SwiGLUMLP(cfg, mode_override=block_mode_override)
 
         if cfg.engram.enabled and layer_idx in cfg.engram.layer_indices:
             self.engram: EngramTable | None = EngramTable(
@@ -308,6 +330,8 @@ class DummyQwenHybridModel(nn.Module):
         weighted_amortized_bits = 0.0
 
         cb_layers: list[CodebookLinear] = []
+        bitlinear_layer_count = 0
+        lowrank_layer_count = 0
         for module in self.modules():
             if isinstance(module, BitLinear):
                 n_virt = module.in_features * module.out_features
@@ -315,12 +339,14 @@ class DummyQwenHybridModel(nn.Module):
                 total_virtual += n_virt
                 weighted_index_bits += n_virt * bits
                 weighted_amortized_bits += n_virt * bits
+                bitlinear_layer_count += 1
             elif isinstance(module, LowRankBitLinear):
                 n_virt = module.virtual_weight_count
                 bits = module.effective_bits_per_param()
                 total_virtual += n_virt
                 weighted_index_bits += n_virt * bits
                 weighted_amortized_bits += n_virt * bits
+                lowrank_layer_count += 1
             elif isinstance(module, CodebookLinear):
                 n_virt = module.virtual_weight_count
                 total_virtual += n_virt
@@ -334,11 +360,21 @@ class DummyQwenHybridModel(nn.Module):
         if not self.cfg.bitlinear.enabled:
             total_virtual = breakdown["bitlinear"]
             virtual_total = breakdown["total"]
+            mode_label = "fp_linear"
         else:
             virtual_total = breakdown["total"] - breakdown["bitlinear"] + total_virtual
+            if self.cfg.bitlinear.edge_blocks_quant_mode is not None:
+                mode_label = (
+                    f"{self.cfg.bitlinear.mode}+edge_{self.cfg.bitlinear.edge_blocks_quant_mode}"
+                )
+            else:
+                mode_label = self.cfg.bitlinear.mode
 
         stats: dict[str, float | int | str | None] = {
-            "mode": self.cfg.bitlinear.mode if self.cfg.bitlinear.enabled else "fp_linear",
+            "mode": mode_label,
+            "edge_blocks_quant_mode": self.cfg.bitlinear.edge_blocks_quant_mode,
+            "bitlinear_layers": bitlinear_layer_count,
+            "lowrank_layers": lowrank_layer_count,
             "virtual_linear_params": total_virtual,
             "virtual_total_params": virtual_total,
             "effective_bits_per_param": round(eff_bits, 4),

@@ -18,6 +18,7 @@ import yaml
 ALLOWED_MASTER_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}
 ALLOWED_AUTOCAST_DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
 ALLOWED_BITLINEAR_MODES = {"1.58bit", "1bit", "lowrank_bitlinear", "codebook", "none"}
+ALLOWED_EDGE_QUANT_MODES = {"bitlinear", "1.58bit", "1bit"}
 ALLOWED_MAMBA_BACKENDS = {"pytorch_ssm", "mamba_ssm"}
 ALLOWED_OPTIMIZERS = {"adamw", "adamw8bit"}
 ALLOWED_LR_SCHEDULES = {"cosine", "constant"}
@@ -61,6 +62,7 @@ class BitLinearConfig:
     ema_decay: float | None = None
     dead_code_threshold: float | None = None
     commitment_weight: float | None = None
+    edge_blocks_quant_mode: str | None = None
 
 
 @dataclass(frozen=True)
@@ -309,6 +311,19 @@ def _parse_model(raw: dict[str, Any]) -> ModelConfig:
                 f"and intermediate_size ({intermediate_size})."
             )
 
+    edge_mode_raw = bl_raw.get("edge_blocks_quant_mode", None)
+    edge_blocks_quant_mode = None if edge_mode_raw is None else str(edge_mode_raw)
+    if edge_blocks_quant_mode is not None:
+        if not bl_enabled:
+            raise ConfigValidationError(
+                "Invalid config: model.bitlinear.edge_blocks_quant_mode cannot be set when bitlinear.enabled=false."
+            )
+        if edge_blocks_quant_mode not in ALLOWED_EDGE_QUANT_MODES:
+            raise ConfigValidationError(
+                f"Invalid model.bitlinear.edge_blocks_quant_mode='{edge_blocks_quant_mode}'. "
+                f"Allowed: {sorted(ALLOWED_EDGE_QUANT_MODES)}"
+            )
+
     bitlinear = BitLinearConfig(
         enabled=bl_enabled,
         mode=bl_mode,
@@ -319,6 +334,7 @@ def _parse_model(raw: dict[str, Any]) -> ModelConfig:
         ema_decay=ema_decay,
         dead_code_threshold=dead_code_threshold,
         commitment_weight=commitment_weight,
+        edge_blocks_quant_mode=edge_blocks_quant_mode,
     )
 
     eg_raw = _require(m_raw, "engram", "model")

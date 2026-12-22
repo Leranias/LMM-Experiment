@@ -258,3 +258,105 @@ def test_baseline_83m_config_matches_m3_hyperparams_and_memory_budget() -> None:
     raw_bad["model"]["bitlinear"]["enabled"] = True
     with pytest.raises(ConfigValidationError, match="cannot be combined with mode='none'"):
         parse_train_config(raw_bad)
+
+
+def test_edge_blocks_quant_mode_layer_assignment_effbits_and_forward_backward() -> None:
+    from dataclasses import replace
+    import math
+    from src.config import ConfigValidationError
+    from src.model.bitlinear import BitLinear
+    from src.model.sub1bit import LowRankBitLinear
+
+    m3_cfg = load_train_config(COLAB_M3_CFG)
+    edge_cfg = load_train_config(ROOT_DIR / "configs" / "m3_100m_edge1bit_colab.yaml")
+
+    # Exact parity on all training/data/architecture hyperparams except edge_blocks_quant_mode & paths
+    assert edge_cfg.seed == m3_cfg.seed
+    assert edge_cfg.precision == m3_cfg.precision
+    assert edge_cfg.data == m3_cfg.data
+    assert edge_cfg.training == m3_cfg.training
+    assert edge_cfg.generation == m3_cfg.generation
+    assert edge_cfg.model.engram == m3_cfg.model.engram
+    assert edge_cfg.model.mamba_adapter == m3_cfg.model.mamba_adapter
+    assert edge_cfg.model.bitlinear.mode == "lowrank_bitlinear"
+    assert edge_cfg.model.bitlinear.target_bits == 0.25
+    assert edge_cfg.model.bitlinear.edge_blocks_quant_mode == "bitlinear"
+    assert edge_cfg.checkpoint.save_total_limit == 2
+    assert edge_cfg.checkpoint.dir == "/content/drive/MyDrive/LMM_Experiment/checkpoints/m3_100m_edge1bit"
+    assert edge_cfg.logging.output_dir == "/content/drive/MyDrive/LMM_Experiment/runs"
+    assert edge_cfg.logging.run_name == "m3_100m_edge1bit"
+
+    # Instantiate locally with parameter-equivalent pytorch_ssm to check every layer & exact EffBits
+    dry_model_cfg = replace(
+        edge_cfg.model,
+        mamba_adapter=replace(edge_cfg.model.mamba_adapter, backend="pytorch_ssm"),
+    )
+    model = HybridBitMambaEngramModel(dry_model_cfg)
+
+    for idx, block in enumerate(model.layers):
+        linears = [
+            block.attn.q_proj,
+            block.attn.k_proj,
+            block.attn.v_proj,
+            block.attn.o_proj,
+            block.mlp.gate_proj,
+            block.mlp.up_proj,
+            block.mlp.down_proj,
+        ]
+        if idx in (0, len(model.layers) - 1):
+            for lin in linears:
+                assert isinstance(lin, BitLinear) and lin.mode == "1.58bit"
+        else:
+            for lin in linears:
+                assert isinstance(lin, LowRankBitLinear)
+
+    q_stats = model.quantization_stats()
+    assert q_stats["mode"] == "lowrank_bitlinear+edge_bitlinear"
+    assert q_stats["bitlinear_layers"] == 14
+    assert q_stats["lowrank_layers"] == 98
+    expected_eff = (2.0 * math.log2(3.0) + 14.0 * 0.2491) / 16.0
+    assert abs(float(q_stats["effective_bits_per_param"]) - expected_eff) < 0.002
+    assert q_stats["effective_bits_per_param"] == q_stats["amortized_bits_per_param"]
+
+    # Reject unknown edge_blocks_quant_mode
+    raw_bad = yaml.safe_load((ROOT_DIR / "configs" / "m3_100m_edge1bit_colab.yaml").read_text(encoding="utf-8"))
+    raw_bad["model"]["bitlinear"]["edge_blocks_quant_mode"] = "4bit"
+    with pytest.raises(ConfigValidationError, match="edge_blocks_quant_mode"):
+        parse_train_config(raw_bad)
+
+    # Compact forward + backward pass verifying finite non-zero grads on both edge & inner blocks
+    raw_small = yaml.safe_load((ROOT_DIR / "configs" / "m3_100m_edge1bit_colab.yaml").read_text(encoding="utf-8"))
+    raw_small["model"]["vocab_size"] = 256
+    raw_small["model"]["embed_dim"] = 32
+    raw_small["model"]["hidden_size"] = 64
+    raw_small["model"]["num_layers"] = 4
+    raw_small["model"]["num_heads"] = 4
+    raw_small["model"]["num_kv_heads"] = 2
+    raw_small["model"]["intermediate_size"] = 128
+    raw_small["model"]["max_seq_len"] = 64
+    raw_small["model"]["engram"]["layer_indices"] = [1, 3]
+    raw_small["model"]["engram"]["table_size"] = 64
+    raw_small["model"]["engram"]["head_dim"] = 8
+    raw_small["model"]["mamba_adapter"]["backend"] = "pytorch_ssm"
+    raw_small["model"]["mamba_adapter"]["num_layers"] = 1
+    raw_small["model"]["mamba_adapter"]["num_memory_tokens"] = 4
+    raw_small["data"]["context_len"] = 8
+    raw_small["data"]["target_len"] = 16
+
+    small_cfg = parse_train_config(raw_small)
+    small_model = HybridBitMambaEngramModel(small_cfg.model)
+    ctx = torch.randint(0, 256, (2, 8))
+    tgt = torch.randint(0, 256, (2, 16))
+    out = small_model(input_ids=tgt, context_ids=ctx, labels=tgt)
+    assert torch.isfinite(out["loss"])
+    out["loss"].backward()
+
+    # Edge blocks (0, 3) use BitLinear.weight; inner blocks (1, 2) use LowRankBitLinear.weight_a/b
+    for idx in (0, 3):
+        w = small_model.layers[idx].attn.q_proj.weight
+        assert w.grad is not None and torch.isfinite(w.grad).all() and w.grad.abs().sum().item() > 0.0
+    for idx in (1, 2):
+        wa = small_model.layers[idx].attn.q_proj.weight_a
+        wb = small_model.layers[idx].attn.q_proj.weight_b
+        assert wa.grad is not None and torch.isfinite(wa.grad).all() and wa.grad.abs().sum().item() > 0.0
+        assert wb.grad is not None and torch.isfinite(wb.grad).all() and wb.grad.abs().sum().item() > 0.0
