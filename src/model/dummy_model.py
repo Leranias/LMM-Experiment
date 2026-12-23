@@ -306,6 +306,29 @@ class DummyQwenHybridModel(nn.Module):
     def set_gradient_checkpointing(self, enabled: bool) -> None:
         self.gradient_checkpointing = bool(enabled)
 
+    def compile_quantized_modules(
+        self,
+        *,
+        dynamic: bool = False,
+        backend: Any | None = None,
+    ) -> int:
+        """Compile only BitLinear and LowRankBitLinear submodules in-place (dynamic=False).
+
+        Avoids TorchDynamo graph breaks and C++/Triton custom-op interactions in mamba_ssm,
+        EngramTable buffer hashing, and LigerFusedLinearCrossEntropyLoss while fusing all
+        quantization/RMSNorm/STE elementwise kernels and keeping state_dict keys clean.
+        """
+        compile_kwargs: dict[str, Any] = {"fullgraph": False, "dynamic": dynamic}
+        if backend is not None:
+            compile_kwargs["backend"] = backend
+
+        compiled_count = 0
+        for module in self.modules():
+            if isinstance(module, (BitLinear, LowRankBitLinear)):
+                module.compile(**compile_kwargs)
+                compiled_count += 1
+        return compiled_count
+
     def set_liger_cross_entropy(
         self,
         enabled: bool,
@@ -621,36 +644,39 @@ class DummyQwenHybridModel(nn.Module):
 
         generated = prompt_ids.clone()
         ctx_ids = prompt_ids if self.mamba_adapter is not None else None
+        set_stance = getattr(torch.compiler, "set_stance", None)
+        stance_ctx = set_stance("force_eager") if callable(set_stance) else nullcontext()
 
         try:
-            for _ in range(max_new_tokens):
-                cur_input = (
-                    generated[:, -max_tok_window:]
-                    if generated.shape[1] > max_tok_window
-                    else generated
-                )
-                amp_ctx = (
-                    torch.amp.autocast(device_type=device.type, dtype=autocast_dtype)
-                    if autocast_dtype is not None
-                    else nullcontext()
-                )
-                with amp_ctx:
-                    out = self.forward(input_ids=cur_input, context_ids=ctx_ids)
+            with stance_ctx:
+                for _ in range(max_new_tokens):
+                    cur_input = (
+                        generated[:, -max_tok_window:]
+                        if generated.shape[1] > max_tok_window
+                        else generated
+                    )
+                    amp_ctx = (
+                        torch.amp.autocast(device_type=device.type, dtype=autocast_dtype)
+                        if autocast_dtype is not None
+                        else nullcontext()
+                    )
+                    with amp_ctx:
+                        out = self.forward(input_ids=cur_input, context_ids=ctx_ids)
 
-                next_logits = out["logits"][:, -1, :].float()
-                if temperature <= 0.0:
-                    next_token = next_logits.argmax(dim=-1, keepdim=True)
-                else:
-                    scaled = next_logits / temperature
-                    if top_k > 0 and top_k < scaled.shape[-1]:
-                        top_vals, _ = torch.topk(scaled, top_k, dim=-1)
-                        scaled = scaled.masked_fill(scaled < top_vals[:, -1:], float("-inf"))
-                    probs = F.softmax(scaled, dim=-1)
-                    next_token = torch.multinomial(probs, num_samples=1, generator=gen)
+                    next_logits = out["logits"][:, -1, :].float()
+                    if temperature <= 0.0:
+                        next_token = next_logits.argmax(dim=-1, keepdim=True)
+                    else:
+                        scaled = next_logits / temperature
+                        if top_k > 0 and top_k < scaled.shape[-1]:
+                            top_vals, _ = torch.topk(scaled, top_k, dim=-1)
+                            scaled = scaled.masked_fill(scaled < top_vals[:, -1:], float("-inf"))
+                        probs = F.softmax(scaled, dim=-1)
+                        next_token = torch.multinomial(probs, num_samples=1, generator=gen)
 
-                generated = torch.cat([generated, next_token], dim=1)
-                if eos_token_id is not None and int(next_token.item()) == eos_token_id:
-                    break
+                    generated = torch.cat([generated, next_token], dim=1)
+                    if eos_token_id is not None and int(next_token.item()) == eos_token_id:
+                        break
         finally:
             self.train(was_training)
 

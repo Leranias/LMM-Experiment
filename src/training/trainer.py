@@ -223,12 +223,13 @@ def train_streaming(
         elif verbose:
             print(f"[Resume] No checkpoint found in {cfg.checkpoint.dir}; starting fresh at step 0.")
 
+    compiled_submodules = 0
     if cfg.training.torch_compile:
-        model: nn.Module = torch.compile(raw_model, fullgraph=False)  # type: ignore[assignment]
-        compile_active = True
+        compiled_submodules = raw_model.compile_quantized_modules(dynamic=False)
+        compile_active = compiled_submodules > 0
     else:
-        model = raw_model
         compile_active = False
+    model: nn.Module = raw_model
 
     # Load tokenizer & streaming source (injectable for offline unit tests)
     tokenizer = (
@@ -291,7 +292,8 @@ def train_streaming(
         )
         print(
             f"[Speed] Opt={cfg.training.optimizer} | LigerCE={liger_active} "
-            f"(req={cfg.training.use_liger_cross_entropy}) | Compile={compile_active} | "
+            f"(req={cfg.training.use_liger_cross_entropy}) | "
+            f"Compile={compile_active} (submodules={compiled_submodules}, dynamic=False) | "
             f"MatmulPrec={torch.get_float32_matmul_precision()}"
         )
         print(

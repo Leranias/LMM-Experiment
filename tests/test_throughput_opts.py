@@ -176,6 +176,64 @@ def test_liger_missing_logs_warning_and_falls_back_cleanly() -> None:
     assert model.use_liger_cross_entropy is False
 
 
+def test_targeted_submodule_compile_dynamic_false_no_recompiles_and_checkpoint_safe(
+    tmp_path: Path,
+) -> None:
+    """Verify targeted BitLinear/LowRankBitLinear compilation (dynamic=False) avoids mamba_ssm & generation recompiles."""
+    cfg = parse_train_config(_build_small_m3_cfg(device="cpu"))
+    torch.manual_seed(88)
+    model = HybridBitMambaEngramModel(cfg.model)
+
+    compile_calls = 0
+
+    def _counting_backend(gm: torch.fx.GraphModule, example_inputs: list[torch.Tensor]):
+        nonlocal compile_calls
+        compile_calls += 1
+        return gm.forward
+
+    # 4 blocks * 7 linear projections = 28 quantized submodules (14 edge BitLinear + 14 inner LowRankBitLinear)
+    compiled_n = model.compile_quantized_modules(dynamic=False, backend=_counting_backend)
+    assert compiled_n == 28
+    # Mamba adapter must NOT be compiled (avoids mamba_ssm custom CUDA kernel graph breaks)
+    assert model.mamba_adapter is not None
+    assert getattr(model.mamba_adapter, "_compiled_call_impl", None) is None
+
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    ctx = torch.randint(1, 512, (2, 12))
+    tgt = torch.randint(1, 512, (2, 20))
+
+    # Step 1 compiles each submodule once for static training shape
+    loss1 = model(input_ids=tgt, context_ids=ctx, labels=tgt)["loss"]
+    loss1.backward()
+    opt.step()
+    calls_after_step1 = compile_calls
+    assert calls_after_step1 > 0
+
+    # Step 2 with identical static shapes must trigger ZERO new compilations
+    opt.zero_grad(set_to_none=True)
+    loss2 = model(input_ids=tgt, context_ids=ctx, labels=tgt)["loss"]
+    loss2.backward()
+    opt.step()
+    assert compile_calls == calls_after_step1
+
+    # End-of-run autoregressive generation (changing seq lengths) must trigger ZERO recompilations
+    prompt = torch.randint(1, 512, (1, 5))
+    gen_out = model.generate(prompt_ids=prompt, max_new_tokens=10, temperature=0.0)
+    assert gen_out.shape == (1, 15)
+    assert compile_calls == calls_after_step1
+
+    # Checkpoint state_dict keys remain 100% clean (no '_orig_mod.') and load into uncompiled model
+    mgr = CheckpointManager(tmp_path / "submod_ckpts", save_total_limit=2)
+    saved_dir = mgr.save(step=2, model=model, optimizer=opt)
+    payload = torch.load(saved_dir / "checkpoint.pt", map_location="cpu", weights_only=False)
+    assert all(not k.startswith("_orig_mod.") for k in payload["model_state_dict"])
+
+    fresh_uncompiled = HybridBitMambaEngramModel(cfg.model)
+    mgr.load(model=fresh_uncompiled)
+    for (n1, p1), (n2, p2) in zip(model.named_parameters(), fresh_uncompiled.named_parameters()):
+        assert n1 == n2 and torch.equal(p1, p2)
+
+
 def test_torch_compile_checkpoint_save_and_load_compatibility(tmp_path: Path) -> None:
     """Verify CheckpointManager saves/loads cleanly across compiled and uncompiled models."""
     cfg = parse_train_config(_build_small_m3_cfg(device="cpu"))
@@ -183,7 +241,7 @@ def test_torch_compile_checkpoint_save_and_load_compatibility(tmp_path: Path) ->
 
     raw_base = HybridBitMambaEngramModel(cfg.model)
     # Use aot_eager backend so torch.compile works identically on Windows (no Triton) and Linux
-    compiled_model = torch.compile(raw_base, backend="aot_eager", fullgraph=False)
+    compiled_model = torch.compile(raw_base, backend="aot_eager", fullgraph=False, dynamic=False)
     assert unwrap_model(compiled_model) is raw_base
     assert any(k.startswith("_orig_mod.") for k in compiled_model.state_dict())
 
