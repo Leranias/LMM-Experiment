@@ -17,6 +17,7 @@ Phase 2 (Block-wise 8-bit Optimizer States -> ~6.03 B/param):
 
 from __future__ import annotations
 
+import importlib.util
 import math
 from collections.abc import Iterable
 from typing import Any, Literal
@@ -31,6 +32,11 @@ ALLOWED_STATE_DTYPES: dict[str, torch.dtype] = {
 
 # Cap transient FP32 workspace to <= 4M elements (~64-80 MiB even for 1B+ models)
 _DEFAULT_BUCKET_ELEMS = 4_194_304
+
+
+def _triton_is_available() -> bool:
+    """Return True if Triton is installed (available on Linux/Colab CUDA for Inductor fusion)."""
+    return importlib.util.find_spec("triton") is not None
 
 
 @torch.no_grad()
@@ -172,6 +178,77 @@ def estimate_static_bytes_per_param(
 
 
 @torch.no_grad()
+def _compute_int8_chunk(
+    w_chunk: torch.Tensor,
+    g_chunk: torch.Tensor,
+    m_q_chunk: torch.Tensor,
+    m_sc_chunk: torch.Tensor,
+    v_q_chunk: torch.Tensor,
+    v_sc_chunk: torch.Tensor,
+    *,
+    block_size: int,
+    beta1: float,
+    beta2: float,
+    eps: float,
+    weight_decay: float,
+    decay_factor: float,
+    step_size: float,
+    inv_sqrt_bc2: float,
+    use_sr: bool,
+    use_state_sr: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pure functional, Dynamo-fullgraph-safe block-wise 8-bit AdamW + BF16 SR chunk update.
+
+    Returns (w_new_bf16, m_q_new_int8, m_sc_new_fp32, v_q_new_uint8, v_sc_new_fp32).
+    """
+    nb = m_sc_chunk.shape[0]
+    g_fp = g_chunk.float()
+
+    # 1. Dequantize m_t (int8 linear) & v_t = (uint8 sqrt(v_t))^2 in FP32 registers
+    m_fp = (m_q_chunk.view(nb, block_size).float() * m_sc_chunk.unsqueeze(1)).view(-1)
+    v_fp = (v_q_chunk.view(nb, block_size).float() * v_sc_chunk.unsqueeze(1)).square().view(-1)
+
+    # 2. Exact FP32 decoupled AdamW moment updates
+    m_fp = m_fp * beta1 + g_fp * (1.0 - beta1)
+    v_fp = v_fp * beta2 + (g_fp * g_fp) * (1.0 - beta2)
+
+    # 3. Re-quantize m_t -> symmetric int8 [-127, 127] with FP32 block scale (optional SR)
+    m_blk = m_fp.view(nb, block_size)
+    new_m_sc = m_blk.abs().amax(dim=1).clamp(min=1e-12) / 127.0
+    m_scaled = m_blk / new_m_sc.unsqueeze(1)
+    if use_state_sr:
+        m_noise = torch.rand(m_scaled.shape, device=m_scaled.device, dtype=torch.float32)
+        q_m_f = torch.floor(m_scaled + m_noise)
+    else:
+        q_m_f = torch.round(m_scaled)
+    q_m = q_m_f.clamp(-127.0, 127.0).to(torch.int8).view(-1)
+
+    # 4. Re-quantize s_new = sqrt(v_t) -> uint8 [0, 255] with 1-LSB positive floor
+    s_new = v_fp.sqrt()
+    s_blk = s_new.view(nb, block_size)
+    new_v_sc = s_blk.amax(dim=1).clamp(min=1e-12) / 255.0
+    q_v_f = torch.round(s_blk / new_v_sc.unsqueeze(1)).clamp(0.0, 255.0)
+    q_v_f = torch.where(s_blk > 0.0, q_v_f.clamp(min=1.0), q_v_f)
+    q_v = q_v_f.to(torch.uint8).view(-1)
+
+    # 5. Weight update in FP32 registers using fresh moments -> SR or RNE into BF16
+    denom = s_new * inv_sqrt_bc2 + eps
+    w_fp = w_chunk.float()
+    if weight_decay != 0.0:
+        w_fp = w_fp * decay_factor
+    w_fp = w_fp - step_size * (m_fp / denom)
+
+    if use_sr:
+        bits = w_fp.contiguous().view(torch.int32)
+        rand_16 = torch.randint(0, 65536, bits.shape, device=bits.device, dtype=torch.int32)
+        w_new = ((bits + rand_16) & -65536).view(torch.float32).to(torch.bfloat16)
+    else:
+        w_new = w_fp.to(torch.bfloat16)
+
+    return w_new, q_m, new_m_sc, q_v, new_v_sc
+
+
+@torch.no_grad()
 def _update_int8_chunk_inplace(
     w_chunk: torch.Tensor,
     g_chunk: torch.Tensor,
@@ -191,8 +268,35 @@ def _update_int8_chunk_inplace(
     use_sr: bool,
     use_state_sr: bool,
     generator: torch.Generator | None,
+    compiled_compute_fn: Any | None = None,
 ) -> None:
     """Vectorized in-place block-wise 8-bit AdamW + BF16 SR update on a flat block-aligned chunk."""
+    if compiled_compute_fn is not None and generator is None:
+        w_new, q_m, new_m_sc, q_v, new_v_sc = compiled_compute_fn(
+            w_chunk,
+            g_chunk,
+            m_q_chunk,
+            m_sc_chunk,
+            v_q_chunk,
+            v_sc_chunk,
+            block_size=block_size,
+            beta1=beta1,
+            beta2=beta2,
+            eps=eps,
+            weight_decay=weight_decay,
+            decay_factor=decay_factor,
+            step_size=step_size,
+            inv_sqrt_bc2=inv_sqrt_bc2,
+            use_sr=use_sr,
+            use_state_sr=use_state_sr,
+        )
+        w_chunk.copy_(w_new)
+        m_q_chunk.copy_(q_m)
+        m_sc_chunk.copy_(new_m_sc)
+        v_q_chunk.copy_(q_v)
+        v_sc_chunk.copy_(new_v_sc)
+        return
+
     nb = m_sc_chunk.numel()
     g_fp = g_chunk.float()
 
@@ -266,6 +370,8 @@ class BF16MasterAdamW(torch.optim.Optimizer):
         state_stochastic_rounding: bool = False,
         bucket_max_elems: int = _DEFAULT_BUCKET_ELEMS,
         sr_seed: int | None = None,
+        compile_step: bool = False,
+        compile_backend: Any | None = None,
     ) -> None:
         if lr < 0.0:
             raise ValueError(f"Invalid learning rate: {lr}")
@@ -301,6 +407,19 @@ class BF16MasterAdamW(torch.optim.Optimizer):
         self.bucket_max_elems = (int(bucket_max_elems) // self.state_block_size) * self.state_block_size
         self._sr_seed = sr_seed
         self._generators: dict[torch.device, torch.Generator] = {}
+
+        # Optional fullgraph dynamic-shape torch.compile fusion on pure functional _compute_int8_chunk
+        self.compile_step_requested = bool(compile_step)
+        self.compile_step_active = False
+        self._compiled_compute_fn: Any | None = None
+        if self.compile_step_requested and self.state_dtype_name == "int8" and sr_seed is None:
+            can_compile = (compile_backend is not None) or _triton_is_available()
+            if can_compile:
+                compile_kwargs: dict[str, Any] = {"fullgraph": True, "dynamic": True}
+                if compile_backend is not None:
+                    compile_kwargs["backend"] = compile_backend
+                self._compiled_compute_fn = torch.compile(_compute_int8_chunk, **compile_kwargs)
+                self.compile_step_active = True
 
         defaults = {
             "lr": lr,
@@ -451,6 +570,7 @@ class BF16MasterAdamW(torch.optim.Optimizer):
                             use_sr=use_sr,
                             use_state_sr=use_state_sr,
                             generator=gen,
+                            compiled_compute_fn=self._compiled_compute_fn,
                         )
                 else:
                     small_params.append(p)
@@ -544,6 +664,7 @@ class BF16MasterAdamW(torch.optim.Optimizer):
                     use_sr=use_sr,
                     use_state_sr=use_state_sr,
                     generator=gen,
+                    compiled_compute_fn=self._compiled_compute_fn,
                 )
 
                 torch._foreach_copy_(p_srcs, w_dst)

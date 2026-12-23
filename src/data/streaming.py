@@ -14,6 +14,8 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Iterable, Iterator
 import itertools
+import queue
+import threading
 from typing import Any, Protocol
 
 import torch
@@ -176,3 +178,108 @@ class PackedWindowStream:
         context_ids = torch.tensor(ctx_batch, dtype=torch.long, device=device)
         input_ids = torch.tensor(tgt_batch, dtype=torch.long, device=device)
         return context_ids, input_ids
+
+
+class _StreamError:
+    """Sentinel wrapping an exception raised inside the prefetch producer thread."""
+
+    def __init__(self, exc: BaseException) -> None:
+        self.exc = exc
+
+
+class PrefetchWindowStream:
+    """Asynchronous background-thread prefetcher for PackedWindowStream.
+
+    Overlaps HuggingFace streaming I/O, tokenization, and window packing with GPU compute
+    using pinned host memory and non_blocking H2D transfers, while tracking exact
+    docs_consumed / windows_consumed strictly for batches consumed by the training loop
+    (preserving 1:1 exact --resume semantics).
+    """
+
+    def __init__(
+        self,
+        stream: PackedWindowStream,
+        *,
+        prefetch_batches: int = 4,
+        pin_memory: bool = True,
+    ) -> None:
+        if prefetch_batches < 1:
+            raise ValueError(f"prefetch_batches must be >= 1, got {prefetch_batches}")
+        self._stream = stream
+        self._pin_memory = bool(pin_memory and torch.cuda.is_available())
+        self._queue: queue.Queue[Any] = queue.Queue(maxsize=prefetch_batches)
+        self._stop_event = threading.Event()
+        self.docs_consumed: int = stream.docs_consumed
+        self.windows_consumed: int = stream.windows_consumed
+        self._closed = False
+        self._thread = threading.Thread(
+            target=self._producer_loop,
+            name="PrefetchWindowStream",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _producer_loop(self) -> None:
+        try:
+            while not self._stop_event.is_set():
+                ctx_batch: list[list[int]] = []
+                tgt_batch: list[list[int]] = []
+                for _ in range(self._stream.batch_size):
+                    ctx, tgt = next(self._stream._window_iter)
+                    ctx_batch.append(ctx)
+                    tgt_batch.append(tgt)
+                ctx_cpu = torch.tensor(ctx_batch, dtype=torch.long)
+                tgt_cpu = torch.tensor(tgt_batch, dtype=torch.long)
+                if self._pin_memory:
+                    ctx_cpu = ctx_cpu.pin_memory()
+                    tgt_cpu = tgt_cpu.pin_memory()
+                item = (
+                    ctx_cpu,
+                    tgt_cpu,
+                    self._stream.docs_consumed,
+                    self._stream.windows_consumed,
+                )
+                while not self._stop_event.is_set():
+                    try:
+                        self._queue.put(item, timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+        except BaseException as exc:
+            if not self._stop_event.is_set():
+                while not self._stop_event.is_set():
+                    try:
+                        self._queue.put(_StreamError(exc), timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+
+    def next_batch(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        """Pop the next prefetched batch and transfer to device asynchronously (non_blocking=True)."""
+        if self._closed:
+            raise RuntimeError("Cannot read from a closed PrefetchWindowStream.")
+        item = self._queue.get()
+        if isinstance(item, _StreamError):
+            raise item.exc
+        ctx_cpu, tgt_cpu, docs_c, wins_c = item
+        self.docs_consumed = docs_c
+        self.windows_consumed = wins_c
+        non_blocking = self._pin_memory and device.type == "cuda"
+        return (
+            ctx_cpu.to(device, non_blocking=non_blocking),
+            tgt_cpu.to(device, non_blocking=non_blocking),
+        )
+
+    def close(self) -> None:
+        """Stop the producer thread cleanly and drain any queued items."""
+        if self._closed:
+            return
+        self._closed = True
+        self._stop_event.set()
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+        if self._thread.is_alive():
+            self._thread.join(timeout=2.0)

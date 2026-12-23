@@ -24,6 +24,7 @@ import torch.nn as nn
 from src.config import TrainExperimentConfig
 from src.data.streaming import (
     PackedWindowStream,
+    PrefetchWindowStream,
     TokenizerLike,
     load_qwen_tokenizer,
     open_streaming_text_source,
@@ -78,6 +79,7 @@ def _build_optimizer(model: nn.Module, cfg: TrainExperimentConfig) -> torch.opti
             state_dtype=cfg.precision.optimizer_state_dtype,  # type: ignore[arg-type]
             state_block_size=cfg.precision.optimizer_state_block_size,
             state_stochastic_rounding=cfg.precision.optimizer_state_stochastic_rounding,
+            compile_step=cfg.training.torch_compile,
         )
 
     if opt_name == "adamw":
@@ -148,26 +150,56 @@ def _classify_param(name: str) -> str:
     return "other"
 
 
-def _diagnose_and_measure_grads(model: nn.Module) -> dict[str, float]:
-    """Abort loudly on any NaN/Inf gradient; return per-module & total L2 grad norms."""
-    sq: dict[str, float] = {"bitlinear": 0.0, "engram": 0.0, "mamba_adapter": 0.0, "other": 0.0}
-    bad: list[str] = []
-    for name, param in model.named_parameters():
-        if not param.requires_grad or param.grad is None:
-            continue
-        if not torch.isfinite(param.grad).all():
-            bad.append(name)
-            continue
-        sq[_classify_param(name)] += float(param.grad.detach().float().pow(2).sum().item())
+def _check_and_clip_grads(
+    model: nn.Module,
+    max_norm: float,
+    *,
+    compute_module_breakdown: bool = False,
+) -> dict[str, float]:
+    """Fused 1-sync gradient finiteness check, norm measurement, and in-place clipping.
 
-    if bad:
+    Replaces ~500-1100 per-tensor CPU-GPU syncs (.all() / .item()) with a single
+    torch._foreach_norm CUDA kernel + 1 scalar sync, falling back to per-layer inspection
+    ONLY if total_norm is non-finite (NaN/Inf).
+    """
+    names: list[str] = []
+    grads: list[torch.Tensor] = []
+    for name, param in model.named_parameters():
+        if param.requires_grad and param.grad is not None:
+            names.append(name)
+            grads.append(param.grad)
+
+    if not grads:
+        return {"total": 0.0, "bitlinear": 0.0, "engram": 0.0, "mamba_adapter": 0.0}
+
+    # Single fused multi-tensor CUDA kernel computing exact FP32 L2 norm for every gradient tensor
+    per_tensor_norms = torch._foreach_norm(grads, 2.0, dtype=torch.float32)
+    norms_fp32 = torch.stack(per_tensor_norms)
+    total_norm_t = torch.linalg.vector_norm(norms_fp32, ord=2.0)
+
+    # Single CPU-GPU sync per step to check NaN/Inf and compute clip factor
+    total_norm = float(total_norm_t.item())
+    if not math.isfinite(total_norm):
+        bad = [n for n, g in zip(names, grads) if not torch.isfinite(g).all()]
         raise RuntimeError(
             f"Non-finite (NaN/Inf) gradients detected in {len(bad)} layers: {bad[:10]}. "
             "Aborting without modifying config per AGENTS.md."
         )
-    total_sq = sum(sq.values())
+
+    if max_norm > 0.0:
+        clip_coef = max_norm / (total_norm + 1e-6)
+        if clip_coef < 1.0:
+            torch._foreach_mul_(grads, clip_coef)
+
+    if not compute_module_breakdown:
+        return {"total": total_norm, "bitlinear": 0.0, "engram": 0.0, "mamba_adapter": 0.0}
+
+    # Single bulk D2H transfer ONLY on logging steps
+    sq: dict[str, float] = {"bitlinear": 0.0, "engram": 0.0, "mamba_adapter": 0.0, "other": 0.0}
+    for name, n_val in zip(names, norms_fp32.cpu().tolist()):
+        sq[_classify_param(name)] += n_val * n_val
     return {
-        "total": total_sq**0.5,
+        "total": total_norm,
         "bitlinear": sq["bitlinear"] ** 0.5,
         "engram": sq["engram"] ** 0.5,
         "mamba_adapter": sq["mamba_adapter"] ** 0.5,
@@ -265,9 +297,10 @@ def train_streaming(
         if tokenizer_override is not None
         else load_qwen_tokenizer(cfg.data.tokenizer_name, expected_min_vocab=cfg.model.vocab_size)
     )
+    prefetch_stream: PrefetchWindowStream | None = None
     if records_override is not None:
         records = records_override
-        stream = PackedWindowStream(
+        raw_stream = PackedWindowStream(
             records=records,
             tokenizer=tokenizer,
             text_column=cfg.data.text_column,
@@ -277,9 +310,10 @@ def train_streaming(
             skip_docs=docs_consumed,
             skip_windows=windows_consumed if docs_consumed == 0 else 0,
         )
+        stream: PackedWindowStream | PrefetchWindowStream = raw_stream
     else:
         records = open_streaming_text_source(cfg.data, seed=cfg.seed, skip_docs=docs_consumed)
-        stream = PackedWindowStream(
+        raw_stream = PackedWindowStream(
             records=records,
             tokenizer=tokenizer,
             text_column=cfg.data.text_column,
@@ -288,6 +322,12 @@ def train_streaming(
             batch_size=cfg.training.batch_size,
             already_skipped_docs=docs_consumed,
         )
+        prefetch_stream = PrefetchWindowStream(
+            raw_stream,
+            prefetch_batches=4,
+            pin_memory=(device.type == "cuda"),
+        )
+        stream = prefetch_stream
 
     effective_end_step = (
         min(cfg.training.max_steps, stop_at_step)
@@ -324,10 +364,15 @@ def train_streaming(
             optimizer_state_dtype=cfg.precision.optimizer_state_dtype,
             optimizer_state_block_size=cfg.precision.optimizer_state_block_size,
         )
+        opt_compile_tag = (
+            f", compile={optimizer.compile_step_active}"
+            if isinstance(optimizer, BF16MasterAdamW)
+            else ""
+        )
         opt_label = (
             f"BF16MasterAdamW(sr={cfg.precision.stochastic_rounding}, "
             f"state={cfg.precision.optimizer_state_dtype}, bs={cfg.precision.optimizer_state_block_size}, "
-            f"m_sr={cfg.precision.optimizer_state_stochastic_rounding})"
+            f"m_sr={cfg.precision.optimizer_state_stochastic_rounding}{opt_compile_tag})"
             if cfg.precision.master_dtype == "bf16"
             else cfg.training.optimizer
         )
@@ -336,6 +381,7 @@ def train_streaming(
             f"(SR={cfg.precision.stochastic_rounding}, {static_bpp:.2f} B/param static) | "
             f"Opt={opt_label} | LigerCE={liger_active} (req={cfg.training.use_liger_cross_entropy}) | "
             f"Compile={compile_active} ({compile_mode_desc}) | "
+            f"Prefetch={prefetch_stream is not None} | "
             f"MatmulPrec={torch.get_float32_matmul_precision()}"
         )
         print(
@@ -356,153 +402,166 @@ def train_streaming(
     peak_vram_mb = 0.0
 
     model.train()
-    for step in range(start_step + 1, effective_end_step + 1):
-        t0 = time.perf_counter()
-        optimizer.zero_grad(set_to_none=True)
-        accum_loss = 0.0
-        accum_aux_loss: float | None = None
-
-        for _ in range(cfg.training.grad_accum_steps):
-            context_ids, target_ids = stream.next_batch(device)
-            amp_ctx = (
-                torch.amp.autocast(device_type=device.type, dtype=autocast_dtype)
-                if use_amp
-                else nullcontext()
+    try:
+        for step in range(start_step + 1, effective_end_step + 1):
+            t0 = time.perf_counter()
+            is_log_step = (
+                step == 1 or step % cfg.logging.log_every_steps == 0 or step == effective_end_step
             )
-            with amp_ctx:
-                use_ctx = (
-                    context_ids
-                    if (cfg.model.backend == "mla" or cfg.model.mamba_adapter.enabled)
-                    else None
-                )
-                out = model(
-                    input_ids=target_ids,
-                    context_ids=use_ctx,
-                    labels=target_ids,
-                )
-                raw_loss = out["loss"]
-                aux_loss = out.get("aux_loss")
+            optimizer.zero_grad(set_to_none=True)
+            accum_loss = 0.0
+            accum_aux_loss: float | None = None
 
-            if not torch.isfinite(raw_loss):
-                raise RuntimeError(
-                    f"Non-finite loss ({raw_loss.item()}) at step {step}. "
-                    "Aborting without modifying config per AGENTS.md."
+            for _ in range(cfg.training.grad_accum_steps):
+                context_ids, target_ids = stream.next_batch(device)
+                amp_ctx = (
+                    torch.amp.autocast(device_type=device.type, dtype=autocast_dtype)
+                    if use_amp
+                    else nullcontext()
                 )
-            if aux_loss is not None and not torch.isfinite(aux_loss):
-                raise RuntimeError(
-                    f"Non-finite auxiliary loss ({aux_loss.item()}) at step {step}. "
-                    "Aborting without modifying config per AGENTS.md."
+                with amp_ctx:
+                    use_ctx = (
+                        context_ids
+                        if (cfg.model.backend == "mla" or cfg.model.mamba_adapter.enabled)
+                        else None
+                    )
+                    out = model(
+                        input_ids=target_ids,
+                        context_ids=use_ctx,
+                        labels=target_ids,
+                    )
+                    raw_loss = out["loss"]
+                    aux_loss = out.get("aux_loss")
+
+                if not torch.isfinite(raw_loss):
+                    raise RuntimeError(
+                        f"Non-finite loss ({raw_loss.item()}) at step {step}. "
+                        "Aborting without modifying config per AGENTS.md."
+                    )
+                if aux_loss is not None and not torch.isfinite(aux_loss):
+                    raise RuntimeError(
+                        f"Non-finite auxiliary loss ({aux_loss.item()}) at step {step}. "
+                        "Aborting without modifying config per AGENTS.md."
+                    )
+
+                total_loss = raw_loss + aux_loss if aux_loss is not None else raw_loss
+                scaled_loss = total_loss / float(cfg.training.grad_accum_steps)
+                scaled_loss.backward()
+                accum_loss += float(raw_loss.detach().item()) / float(cfg.training.grad_accum_steps)
+                if aux_loss is not None:
+                    val = float(aux_loss.detach().item()) / float(cfg.training.grad_accum_steps)
+                    accum_aux_loss = val if accum_aux_loss is None else accum_aux_loss + val
+
+            grad_norms = _check_and_clip_grads(
+                raw_model,
+                cfg.training.grad_clip_norm,
+                compute_module_breakdown=is_log_step,
+            )
+            current_lr = float(optimizer.param_groups[0]["lr"])
+            optimizer.step()
+            scheduler.step()
+
+            # Verify master-weight dtype invariant after optimizer update
+            for name, param in raw_model.named_parameters():
+                if param.dtype != expected_master:
+                    raise AssertionError(
+                        f"Post-step master weight dtype drift on '{name}': {param.dtype} != {expected_master}"
+                    )
+
+            if device.type == "cuda" and is_log_step:
+                torch.cuda.synchronize(device)
+                vram_alloc_mb = torch.cuda.memory_allocated(device) / (1024.0**2)
+                peak_vram_mb = torch.cuda.max_memory_allocated(device) / (1024.0**2)
+            else:
+                vram_alloc_mb = 0.0
+
+            dt = max(time.perf_counter() - t0, 1e-6)
+            tps = tokens_per_step_total / dt
+            target_tps = tokens_per_step_target / dt
+            total_tokens_seen += tokens_per_step_total
+            ppl = math.exp(min(accum_loss, 20.0))
+
+            step_losses.append(accum_loss)
+            step_tps.append(tps)
+
+            if is_log_step:
+                q_stats = raw_model.quantization_stats()
+                metrics = StepMetrics(
+                    step=step,
+                    loss=round(accum_loss, 6),
+                    ppl=round(ppl, 4),
+                    lr=current_lr,
+                    grad_norm_total=round(grad_norms["total"], 6),
+                    grad_norm_bitlinear=round(grad_norms["bitlinear"], 6),
+                    grad_norm_engram=round(grad_norms["engram"], 6),
+                    grad_norm_mamba=round(grad_norms["mamba_adapter"], 6),
+                    step_time_sec=round(dt, 4),
+                    tokens_per_sec=round(tps, 2),
+                    target_tokens_per_sec=round(target_tps, 2),
+                    total_tokens_seen=total_tokens_seen,
+                    vram_allocated_mb=round(vram_alloc_mb, 2),
+                    vram_peak_mb=round(peak_vram_mb, 2),
+                    aux_loss=round(accum_aux_loss, 6) if accum_aux_loss is not None else None,
+                    codebook_active_mean=(
+                        float(q_stats["codebook_active_mean"])
+                        if q_stats["codebook_active_mean"] is not None
+                        else None
+                    ),
+                    codebook_utilization_pct=(
+                        float(q_stats["codebook_utilization_pct"])
+                        if q_stats["codebook_utilization_pct"] is not None
+                        else None
+                    ),
+                    codebook_dead_resets=(
+                        int(q_stats["codebook_step_dead_resets"])
+                        if q_stats["codebook_step_dead_resets"] is not None
+                        else None
+                    ),
                 )
+                logger.log_step(metrics)
 
-            total_loss = raw_loss + aux_loss if aux_loss is not None else raw_loss
-            scaled_loss = total_loss / float(cfg.training.grad_accum_steps)
-            scaled_loss.backward()
-            accum_loss += float(raw_loss.detach().item()) / float(cfg.training.grad_accum_steps)
-            if aux_loss is not None:
-                val = float(aux_loss.detach().item()) / float(cfg.training.grad_accum_steps)
-                accum_aux_loss = val if accum_aux_loss is None else accum_aux_loss + val
+                print_every = max(5, min(100, cfg.training.max_steps // 10 if cfg.training.max_steps <= 100 else cfg.training.max_steps // 30))
+                if verbose and (step == 1 or step % print_every == 0 or step == effective_end_step):
+                    cb_str = ""
+                    if q_stats["codebook_active_mean"] is not None:
+                        cb_str = (
+                            f" | cb={q_stats['codebook_active_mean']:.1f}/"
+                            f"{q_stats['codebook_size']} ({q_stats['codebook_utilization_pct']:.1f}%)"
+                        )
+                    print(
+                        f"[Step {step:4d}/{cfg.training.max_steps}] "
+                        f"loss={accum_loss:.4f} | ppl={ppl:.1f} | lr={current_lr:.2e} | "
+                        f"tok/s={tps:,.0f} | vram={vram_alloc_mb:.0f}/{peak_vram_mb:.0f} MiB{cb_str}"
+                    )
 
-        grad_norms = _diagnose_and_measure_grads(raw_model)
-        torch.nn.utils.clip_grad_norm_(raw_model.parameters(), cfg.training.grad_clip_norm)
-        current_lr = float(optimizer.param_groups[0]["lr"])
-        optimizer.step()
-        scheduler.step()
-
-        # Verify FP32 master-weight invariant after optimizer update
-        for name, param in raw_model.named_parameters():
-            if param.dtype != expected_master:
-                raise AssertionError(
-                    f"Post-step master weight dtype drift on '{name}': {param.dtype} != {expected_master}"
+            if cfg.checkpoint.save_every_steps > 0 and (
+                step % cfg.checkpoint.save_every_steps == 0 or step == effective_end_step
+            ):
+                saved_dir = ckpt_mgr.save(
+                    step=step,
+                    model=model,
+                    optimizer=optimizer,
+                    scheduler=scheduler,
+                    extra_state={
+                        "loss": accum_loss,
+                        "total_tokens_seen": total_tokens_seen,
+                        "windows_consumed": stream.windows_consumed,
+                        "docs_consumed": stream.docs_consumed,
+                    },
                 )
-
+                on_disk = len(ckpt_mgr.list_checkpoints())
+                max_ckpts_seen = max(max_ckpts_seen, on_disk)
+                if verbose:
+                    print(
+                        f"[Checkpoint] Saved {saved_dir} "
+                        f"({on_disk}/{cfg.checkpoint.save_total_limit} on disk)"
+                    )
+    finally:
+        if prefetch_stream is not None:
+            prefetch_stream.close()
         if device.type == "cuda":
             torch.cuda.synchronize(device)
-            vram_alloc_mb = torch.cuda.memory_allocated(device) / (1024.0**2)
-            peak_vram_mb = torch.cuda.max_memory_allocated(device) / (1024.0**2)
-        else:
-            vram_alloc_mb = 0.0
-
-        dt = max(time.perf_counter() - t0, 1e-6)
-        tps = tokens_per_step_total / dt
-        target_tps = tokens_per_step_target / dt
-        total_tokens_seen += tokens_per_step_total
-        ppl = math.exp(min(accum_loss, 20.0))
-
-        step_losses.append(accum_loss)
-        step_tps.append(tps)
-
-        if step == 1 or step % cfg.logging.log_every_steps == 0 or step == effective_end_step:
-            q_stats = raw_model.quantization_stats()
-            metrics = StepMetrics(
-                step=step,
-                loss=round(accum_loss, 6),
-                ppl=round(ppl, 4),
-                lr=current_lr,
-                grad_norm_total=round(grad_norms["total"], 6),
-                grad_norm_bitlinear=round(grad_norms["bitlinear"], 6),
-                grad_norm_engram=round(grad_norms["engram"], 6),
-                grad_norm_mamba=round(grad_norms["mamba_adapter"], 6),
-                step_time_sec=round(dt, 4),
-                tokens_per_sec=round(tps, 2),
-                target_tokens_per_sec=round(target_tps, 2),
-                total_tokens_seen=total_tokens_seen,
-                vram_allocated_mb=round(vram_alloc_mb, 2),
-                vram_peak_mb=round(peak_vram_mb, 2),
-                aux_loss=round(accum_aux_loss, 6) if accum_aux_loss is not None else None,
-                codebook_active_mean=(
-                    float(q_stats["codebook_active_mean"])
-                    if q_stats["codebook_active_mean"] is not None
-                    else None
-                ),
-                codebook_utilization_pct=(
-                    float(q_stats["codebook_utilization_pct"])
-                    if q_stats["codebook_utilization_pct"] is not None
-                    else None
-                ),
-                codebook_dead_resets=(
-                    int(q_stats["codebook_step_dead_resets"])
-                    if q_stats["codebook_step_dead_resets"] is not None
-                    else None
-                ),
-            )
-            logger.log_step(metrics)
-
-            print_every = max(5, min(100, cfg.training.max_steps // 10 if cfg.training.max_steps <= 100 else cfg.training.max_steps // 30))
-            if verbose and (step == 1 or step % print_every == 0 or step == effective_end_step):
-                cb_str = ""
-                if q_stats["codebook_active_mean"] is not None:
-                    cb_str = (
-                        f" | cb={q_stats['codebook_active_mean']:.1f}/"
-                        f"{q_stats['codebook_size']} ({q_stats['codebook_utilization_pct']:.1f}%)"
-                    )
-                print(
-                    f"[Step {step:4d}/{cfg.training.max_steps}] "
-                    f"loss={accum_loss:.4f} | ppl={ppl:.1f} | lr={current_lr:.2e} | "
-                    f"tok/s={tps:,.0f} | vram={vram_alloc_mb:.0f}/{peak_vram_mb:.0f} MiB{cb_str}"
-                )
-
-        if cfg.checkpoint.save_every_steps > 0 and (
-            step % cfg.checkpoint.save_every_steps == 0 or step == effective_end_step
-        ):
-            saved_dir = ckpt_mgr.save(
-                step=step,
-                model=model,
-                optimizer=optimizer,
-                scheduler=scheduler,
-                extra_state={
-                    "loss": accum_loss,
-                    "total_tokens_seen": total_tokens_seen,
-                    "windows_consumed": stream.windows_consumed,
-                    "docs_consumed": stream.docs_consumed,
-                },
-            )
-            on_disk = len(ckpt_mgr.list_checkpoints())
-            max_ckpts_seen = max(max_ckpts_seen, on_disk)
-            if verbose:
-                print(
-                    f"[Checkpoint] Saved {saved_dir} "
-                    f"({on_disk}/{cfg.checkpoint.save_total_limit} on disk)"
-                )
+            peak_vram_mb = max(peak_vram_mb, torch.cuda.max_memory_allocated(device) / (1024.0**2))
 
     generated_samples: dict[str, Any] | None = None
     if cfg.generation is not None:

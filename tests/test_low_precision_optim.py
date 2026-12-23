@@ -20,7 +20,7 @@ from src.training.low_precision_optim import (
     quantize_second_moment_sqrt_uint8,
     stochastic_round_fp32_to_bf16,
 )
-from src.training.trainer import train_streaming
+from src.training.trainer import _check_and_clip_grads, train_streaming
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 P1_RUN_A = ROOT_DIR / "configs" / "p1_40m_fp32_baseline.yaml"
@@ -28,6 +28,9 @@ P1_RUN_B = ROOT_DIR / "configs" / "p1_40m_bf16_naive.yaml"
 P1_RUN_C = ROOT_DIR / "configs" / "p1_40m_bf16_sr.yaml"
 P2_RUN_8BIT = ROOT_DIR / "configs" / "p2_40m_bf16_sr_8bit_opt.yaml"
 P2B_RUN_MSR = ROOT_DIR / "configs" / "p2b_40m_bf16_sr_8bit_opt_msr.yaml"
+P3_1B_L4 = ROOT_DIR / "configs" / "p3_1b_l4_fast.yaml"
+P3_17B_L4 = ROOT_DIR / "configs" / "p3_17b_l4_sweetspot.yaml"
+P3_23B_L4 = ROOT_DIR / "configs" / "p3_23b_l4_max.yaml"
 
 
 class _DummyTokenizer:
@@ -511,3 +514,117 @@ def test_phase2b_config_parity_validation_and_msr_optimizer_convergence() -> Non
     assert opt_msr.state[p_msr]["exp_avg_q"].dtype == torch.int8
     assert opt_msr.state[p_msr]["exp_avg_sq_q"].dtype == torch.uint8
     assert abs(p_msr.float().mean().item() - 0.96) < 4e-3
+
+
+def test_fused_1sync_check_and_clip_grads_parity_and_nan_detection() -> None:
+    """Phase 3: Verify _check_and_clip_grads matches clip_grad_norm_ 1:1 and aborts loudly on NaN."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.manual_seed(17)
+
+    class _TinyMod(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w_dq = torch.nn.Parameter(torch.randn(16, 16, device=device, dtype=torch.bfloat16))
+            self.engram_emb = torch.nn.Parameter(torch.randn(32, 8, device=device, dtype=torch.bfloat16))
+            self.norm = torch.nn.Parameter(torch.randn(16, device=device, dtype=torch.bfloat16))
+
+    m1 = _TinyMod()
+    m2 = _TinyMod()
+    for p1, p2 in zip(m1.parameters(), m2.parameters()):
+        g = torch.randn_like(p1) * 3.0
+        p1.grad = g.clone()
+        p2.grad = g.clone()
+
+    exact_fp32_norm = sum(float(p.grad.float().pow(2).sum().item()) for p in m2.parameters() if p.grad is not None) ** 0.5
+    ref_norm = float(torch.nn.utils.clip_grad_norm_(m1.parameters(), max_norm=1.0).item())
+    stats = _check_and_clip_grads(m2, max_norm=1.0, compute_module_breakdown=True)
+
+    # _check_and_clip_grads computes norms in FP32 (strictly more accurate than BF16 clip_grad_norm_)
+    assert abs(stats["total"] - exact_fp32_norm) / max(exact_fp32_norm, 1e-6) < 1e-3
+    assert abs(stats["total"] - ref_norm) / max(ref_norm, 1e-6) < 1e-2
+    assert stats["bitlinear"] > 0.0 and stats["engram"] > 0.0
+    for p1, p2 in zip(m1.parameters(), m2.parameters()):
+        assert p1.grad is not None and p2.grad is not None
+        assert torch.allclose(p1.grad.float(), p2.grad.float(), atol=2e-2, rtol=2e-2)
+
+    # Inject NaN into a single element -> must abort loudly identifying the exact layer
+    m2.engram_emb.grad[0, 0] = float("nan")  # type: ignore[index]
+    with pytest.raises(RuntimeError, match="engram_emb"):
+        _check_and_clip_grads(m2, max_norm=1.0, compute_module_breakdown=False)
+
+
+def test_bf16_int8_compiled_step_dynamic_shapes() -> None:
+    """Phase 3: Verify fullgraph=True, dynamic=True torch.compile on _compute_int8_chunk across bucket sizes."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    p_small = torch.nn.Parameter(torch.ones(128, device=device, dtype=torch.bfloat16))
+    p_large = torch.nn.Parameter(torch.ones(4096, device=device, dtype=torch.bfloat16))
+    opt = BF16MasterAdamW(
+        [p_small, p_large],
+        lr=1e-3,
+        stochastic_rounding=True,
+        state_dtype="int8",
+        state_block_size=256,
+        state_stochastic_rounding=True,
+        bucket_max_elems=2048,
+        compile_step=True,
+        compile_backend="aot_eager",
+    )
+    assert opt.compile_step_active is True
+    for _ in range(3):
+        p_small.grad = torch.full_like(p_small, 0.1)
+        p_large.grad = torch.full_like(p_large, 0.1)
+        opt.step()
+    assert p_small.dtype == torch.bfloat16 and p_large.dtype == torch.bfloat16
+    assert opt.state[p_large]["exp_avg_q"].dtype == torch.int8
+    assert opt.state[p_large]["exp_avg_sq_q"].dtype == torch.uint8
+
+
+@pytest.mark.parametrize(
+    ("cfg_path", "min_real_b", "max_real_b", "min_virt_b"),
+    [
+        (P3_1B_L4, 0.90, 1.05, 1.75),
+        (P3_17B_L4, 1.55, 1.80, 3.30),
+        (P3_23B_L4, 2.20, 2.50, 4.75),
+    ],
+)
+def test_phase3_l4_configs_meta_device_validation(
+    cfg_path: Path,
+    min_real_b: float,
+    max_real_b: float,
+    min_virt_b: float,
+) -> None:
+    """Phase 3: Validate all 3 Colab L4 configs (1B / 1.7B / 2.3B real -> up to 5B virtual) on meta device."""
+    cfg = load_train_config(cfg_path)
+    assert cfg.model.backend == "mla"
+    assert cfg.precision.master_dtype == "bf16"
+    assert cfg.precision.stochastic_rounding is True
+    assert cfg.precision.optimizer_state_dtype == "int8"
+    assert cfg.precision.optimizer_state_block_size == 256
+    assert cfg.precision.optimizer_state_stochastic_rounding is True
+    assert cfg.training.gradient_checkpointing is True
+    assert cfg.training.use_liger_cross_entropy is True
+    assert cfg.training.torch_compile is True
+    assert cfg.training.batch_size * cfg.training.grad_accum_steps == 32
+    assert cfg.data.streaming is True
+    assert cfg.checkpoint.save_total_limit == 2
+
+    with torch.device("meta"):
+        model = HybridBitMambaEngramModel(cfg.model)
+    counts = model.parameter_breakdown()
+    q_stats = model.quantization_stats()
+    real_b = counts["total"] / 1e9
+    virt_b = int(q_stats["virtual_total_params"]) / 1e9
+
+    assert min_real_b <= real_b <= max_real_b
+    assert virt_b >= min_virt_b
+    assert 0.62 <= float(q_stats["effective_bits_per_param"]) <= 0.65
+    assert float(q_stats["mla_kv_cache_reduction_pct"]) >= 85.0
+    assert (
+        estimate_static_bytes_per_param(
+            master_dtype=cfg.precision.master_dtype,
+            optimizer=cfg.training.optimizer,
+            optimizer_state_dtype=cfg.precision.optimizer_state_dtype,
+            optimizer_state_block_size=cfg.precision.optimizer_state_block_size,
+        )
+        == 6.03125
+    )

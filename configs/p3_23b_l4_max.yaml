@@ -1,0 +1,110 @@
+# Phase 3 Colab L4 (24 GB) - Tier C: Safe Hard-Max (~2.33B real / ~5.02B virtual)
+# Low-Precision Stack: BF16 Master Weights + IEEE-754 SR + Block-256 8-Bit States + m_t SR (6.03 B/Param)
+# Static VRAM: ~13.07 GiB (vs 34.69 GiB FP32!) | Est. Peak VRAM (B=2, grad_ckpt=true, LigerCE=true): ~16.5-18.5 GiB / 22.5 GiB
+# Colab Tip: export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True (strongly recommended for 2.3B on 24 GB L4)
+# RULE: Never modify hyperparameters, precision, architecture, or backend silently.
+
+seed: 42
+
+precision:
+  master_dtype: bf16                        # BF16 Master Weights (2B weight + 2B grad)
+  autocast_dtype: bf16                      # Native Ada Lovelace BF16 Tensor Cores
+  use_autocast: true
+  stochastic_rounding: true                 # Unbiased IEEE-754 FP32->BF16 SR on weights
+  optimizer_state_dtype: int8               # Block-wise 8-bit states (int8 m_t, uint8 sqrt(v_t)) -> 6.03 B/param
+  optimizer_state_block_size: 256           # FP32 per-block scales (+0.031 B/param overhead)
+  optimizer_state_stochastic_rounding: true # Phase 2B: Unbiased SR on m_t -> int8 (lossless vs FP32)
+
+model:
+  backend: "mla"                            # DeepSeek-Style Multi-Head Latent Attention
+  vocab_size: 151936                        # Qwen2.5 vocabulary (factorized tied embeddings)
+  embed_dim: 1024                           # Factorized tied embeddings (1024 <-> 3328) -> 162M Emb/Head
+  hidden_size: 3328
+  num_layers: 32
+  num_heads: 26
+  num_kv_heads: 26
+  intermediate_size: 11264
+  max_seq_len: 1024
+  rms_norm_eps: 1.0e-6
+  rope_theta: 10000.0
+  tie_word_embeddings: true
+
+  mla:
+    num_heads: 26
+    kv_lora_rank: 512                       # 512 + 32 = 544 vs 6656 full MHA (91.8% KV-cache savings)
+    q_lora_rank: 1792
+    qk_nope_head_dim: 96                    # 96 + 32 = 128 native FlashAttention-2 head dim
+    qk_rope_head_dim: 32                    # Shared unquantized k_rope preserves RoPE frequencies
+    v_head_dim: 128
+
+  bitlinear:
+    enabled: true
+    mode: "lowrank_bitlinear"
+    target_bits: 0.57                       # Inner blocks (1..30): 0.57-Bit LowRankBitLinear
+    edge_blocks_quant_mode: "bitlinear"     # Edge blocks (0 & 31): 1.58-Bit BitLinear -> EffBits ~0.633
+    eps: 1.0e-5
+
+  engram:
+    enabled: true
+    layer_indices: [3, 7, 11, 15, 19, 23, 27, 31]
+    table_size: 65536
+    ngram_orders: [2, 3]
+    num_heads: 4
+    head_dim: 80
+    conv_kernel_size: 4
+
+  mamba_adapter:
+    enabled: false
+    backend: "pytorch_ssm"
+    num_layers: 1
+    d_state: 16
+    d_conv: 4
+    expand: 2
+    num_memory_tokens: 1
+
+data:
+  dataset_name: "HuggingFaceFW/fineweb-edu"
+  dataset_config: "sample-10BT"
+  split: "train"
+  text_column: "text"
+  tokenizer_name: "Qwen/Qwen2.5-0.5B"
+  streaming: true                           # HARD RULE: Must always remain true
+  shuffle_buffer_size: 1000
+  context_len: 256
+  target_len: 512
+
+training:
+  device: "cuda"
+  optimizer: "adamw_fused"
+  gradient_checkpointing: true              # Mandatory for 2.3B scaling on 24 GB L4
+  use_liger_cross_entropy: true             # Eliminates [B, T, 152k] logits VRAM spike
+  torch_compile: true                       # Full-model MLA Inductor compile + dynamic int8 opt kernel compile
+  learning_rate: 2.0e-4
+  min_learning_rate: 2.0e-5
+  weight_decay: 0.05
+  betas: [0.9, 0.95]
+  grad_clip_norm: 1.0
+  max_steps: 5000                           # ~122.9M tokens at eff batch=32 (B=2 x accum=16) x (256+512)
+  batch_size: 2
+  grad_accum_steps: 16
+  warmup_steps: 200
+  lr_schedule: "cosine"
+
+checkpoint:
+  dir: "/content/drive/MyDrive/LMM_Experiment/checkpoints/p3_23b_l4_max"
+  save_every_steps: 500
+  save_total_limit: 2                       # HARD RULE: Must never exceed 2
+  resume_from_checkpoint: true
+
+logging:
+  output_dir: "/content/drive/MyDrive/LMM_Experiment/runs"
+  run_name: "p3_23b_l4_max"
+  log_every_steps: 10
+  write_csv: true
+  write_jsonl: true
+
+generation:
+  prompt: "The history of science shows that"
+  max_new_tokens: 80
+  temperature: 0.8
+  top_k: 40

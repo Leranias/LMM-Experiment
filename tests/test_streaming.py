@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from src.config import DataConfig
-from src.data.streaming import PackedWindowStream, open_streaming_text_source
+from src.data.streaming import PackedWindowStream, PrefetchWindowStream, open_streaming_text_source
 
 
 class _MockTokenizer:
@@ -87,3 +87,59 @@ def test_packed_window_stream_missing_text_column_fails_loudly() -> None:
     )
     with pytest.raises(KeyError, match="text_column='text'"):
         stream.next_batch(torch.device("cpu"))
+
+
+def test_prefetch_window_stream_parity_exact_docs_tracking_and_error_propagation() -> None:
+    """Phase 3: Verify PrefetchWindowStream matches PackedWindowStream 1:1 with exact docs_consumed."""
+    records = [{"text": f"document index {i} with enough tokens for packing"} for i in range(60)]
+    tok = _MockTokenizer()
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    sync_stream = PackedWindowStream(
+        records=records,
+        tokenizer=tok,
+        text_column="text",
+        context_len=8,
+        target_len=12,
+        batch_size=2,
+    )
+    base_for_prefetch = PackedWindowStream(
+        records=records,
+        tokenizer=tok,
+        text_column="text",
+        context_len=8,
+        target_len=12,
+        batch_size=2,
+    )
+    prefetch = PrefetchWindowStream(
+        base_for_prefetch,
+        prefetch_batches=4,
+        pin_memory=(device.type == "cuda"),
+    )
+    try:
+        for _ in range(5):
+            ctx_sync, tgt_sync = sync_stream.next_batch(device)
+            ctx_pre, tgt_pre = prefetch.next_batch(device)
+            assert torch.equal(ctx_sync, ctx_pre)
+            assert torch.equal(tgt_sync, tgt_pre)
+            # Even though producer prefetched up to 4 batches ahead, docs/windows reflect consumed batches ONLY
+            assert prefetch.docs_consumed == sync_stream.docs_consumed
+            assert prefetch.windows_consumed == sync_stream.windows_consumed
+    finally:
+        prefetch.close()
+
+    # Background producer exceptions must propagate cleanly to caller
+    bad_base = PackedWindowStream(
+        records=[{"wrong_col": "boom"}],
+        tokenizer=tok,
+        text_column="text",
+        context_len=4,
+        target_len=4,
+        batch_size=1,
+    )
+    bad_prefetch = PrefetchWindowStream(bad_base, prefetch_batches=2, pin_memory=False)
+    try:
+        with pytest.raises(KeyError, match="text_column='text'"):
+            bad_prefetch.next_batch(torch.device("cpu"))
+    finally:
+        bad_prefetch.close()
