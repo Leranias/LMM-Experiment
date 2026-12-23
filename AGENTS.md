@@ -18,6 +18,7 @@ Diese Regeln sind **NICHT VERHANDELBAR** und gelten verbindlich für jede Sessio
 - Master-Weights (insbesondere in `BitLinear`-Layern) bleiben während des Trainings in **`fp32`**, kombiniert mit **`bf16` Autocast** (Mixed Precision) für Forward/Backward, damit kleine STE-Updates nicht weggerundet werden.
 - Lokaler PC (`RTX 3060 12 GB`): ausschließlich für kleine Smoke-Tests (~10M Dummy-Modell) und Entwicklung.
 - Colab-Training: A100 / G4 / H100 mit automatischer Checkpoint-Sicherung (`save_total_limit = 2`) und `resume_from_checkpoint=True`.
+- Colab-Secrets: In allen zukünftigen Colab-Notebooks/Setup-Zellen immer `GITHUB_TOKEN` (privates Repo) und `HF_TOKEN` (für schnelleres, authentifiziertes HuggingFace-Streaming) per `google.colab.userdata.get(...)` laden und als `HF_TOKEN` / `HUGGINGFACE_HUB_TOKEN` in `os.environ` exportieren (niemals im Klartext ins Repo schreiben).
 
 ## 5. Git-Disziplin & Modell-Auswahl
 - Nach jedem lauffähigen Meilenstein wird sauber committed, damit kaputte Experimente sofort zurückgerollt werden können.
