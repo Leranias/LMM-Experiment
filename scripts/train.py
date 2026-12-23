@@ -86,7 +86,8 @@ def main() -> int:
         print(
             f"[Config] Precision: master={cfg.precision.master_dtype} "
             f"(SR={cfg.precision.stochastic_rounding}, opt_state={cfg.precision.optimizer_state_dtype}, "
-            f"block_size={cfg.precision.optimizer_state_block_size}), "
+            f"block_size={cfg.precision.optimizer_state_block_size}, "
+            f"m_sr={cfg.precision.optimizer_state_stochastic_rounding}), "
             f"autocast={cfg.precision.autocast_dtype} (enabled={cfg.precision.use_autocast})"
         )
         print(

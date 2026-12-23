@@ -70,9 +70,18 @@ def stochastic_round_fp32_to_bf16(
 
 @torch.no_grad()
 def quantize_first_moment_int8(
-    m_fp32: torch.Tensor, block_size: int = 256
+    m_fp32: torch.Tensor,
+    block_size: int = 256,
+    *,
+    stochastic_rounding: bool = False,
+    generator: torch.Generator | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Symmetric block-wise int8 quantization [-127, 127] with FP32 per-block scale."""
+    """Symmetric block-wise int8 quantization [-127, 127] with FP32 per-block scale.
+
+    When stochastic_rounding=True, uses unbiased floor(scaled + U[0, 1)) rounding so tiny
+    sub-LSB momenta (< 0.5 / 127 of block absmax, e.g. in sparse embeddings/Engram tables)
+    never deterministically underflow to 0 while keeping exact integer grid points unperturbed.
+    """
     flat = m_fp32.contiguous().view(-1)
     n = flat.numel()
     padded_n = ((n + block_size - 1) // block_size) * block_size
@@ -83,7 +92,15 @@ def quantize_first_moment_int8(
         buf = flat
     blk = buf.view(-1, block_size)
     scale = blk.abs().amax(dim=1).clamp_(min=1e-12).div_(127.0)
-    q = torch.round(blk / scale.unsqueeze(1)).clamp_(-127.0, 127.0).to(torch.int8)
+    scaled = blk / scale.unsqueeze(1)
+    if stochastic_rounding:
+        noise = torch.rand(
+            scaled.shape, device=scaled.device, dtype=torch.float32, generator=generator
+        )
+        q_f = torch.floor(scaled + noise)
+    else:
+        q_f = torch.round(scaled)
+    q = q_f.clamp_(-127.0, 127.0).to(torch.int8)
     return q.view(-1), scale
 
 
@@ -172,6 +189,7 @@ def _update_int8_chunk_inplace(
     step_size: float,
     inv_sqrt_bc2: float,
     use_sr: bool,
+    use_state_sr: bool,
     generator: torch.Generator | None,
 ) -> None:
     """Vectorized in-place block-wise 8-bit AdamW + BF16 SR update on a flat block-aligned chunk."""
@@ -192,11 +210,19 @@ def _update_int8_chunk_inplace(
     m_fp.mul_(beta1).add_(g_fp, alpha=1.0 - beta1)
     v_fp.mul_(beta2).addcmul_(g_fp, g_fp, value=1.0 - beta2)
 
-    # 3. Re-quantize m_t -> symmetric int8 [-127, 127] with FP32 block scale
+    # 3. Re-quantize m_t -> symmetric int8 [-127, 127] with FP32 block scale (optional SR)
     m_blk = m_fp.view(nb, block_size)
     new_m_sc = m_blk.abs().amax(dim=1).clamp_(min=1e-12).div_(127.0)
     m_sc_chunk.copy_(new_m_sc)
-    q_m = torch.round(m_blk / new_m_sc.unsqueeze(1)).clamp_(-127.0, 127.0).to(torch.int8)
+    m_scaled = m_blk / new_m_sc.unsqueeze(1)
+    if use_state_sr:
+        m_noise = torch.rand(
+            m_scaled.shape, device=m_scaled.device, dtype=torch.float32, generator=generator
+        )
+        q_m_f = torch.floor(m_scaled + m_noise)
+    else:
+        q_m_f = torch.round(m_scaled)
+    q_m = q_m_f.clamp_(-127.0, 127.0).to(torch.int8)
     m_q_chunk.copy_(q_m.view(-1))
 
     # 4. Re-quantize s_new = sqrt(v_t) -> uint8 [0, 255] with 1-LSB positive floor
@@ -237,6 +263,7 @@ class BF16MasterAdamW(torch.optim.Optimizer):
         stochastic_rounding: bool = True,
         state_dtype: Literal["fp32", "bf16", "int8"] = "fp32",
         state_block_size: int = 256,
+        state_stochastic_rounding: bool = False,
         bucket_max_elems: int = _DEFAULT_BUCKET_ELEMS,
         sr_seed: int | None = None,
     ) -> None:
@@ -252,6 +279,10 @@ class BF16MasterAdamW(torch.optim.Optimizer):
             raise ValueError(
                 f"Invalid state_dtype='{state_dtype}'. Allowed: {sorted(ALLOWED_STATE_DTYPES)}"
             )
+        if state_stochastic_rounding and state_dtype == "fp32":
+            raise ValueError(
+                "state_stochastic_rounding=True requires state_dtype in ('int8', 'bf16')."
+            )
         if state_block_size < 16 or (state_block_size & (state_block_size - 1)) != 0:
             raise ValueError(
                 f"state_block_size ({state_block_size}) must be a power of 2 >= 16 (e.g. 256, 512, 2048)."
@@ -265,6 +296,7 @@ class BF16MasterAdamW(torch.optim.Optimizer):
         self.state_dtype_name = state_dtype
         self.state_torch_dtype = ALLOWED_STATE_DTYPES[state_dtype]
         self.state_block_size = int(state_block_size)
+        self.state_stochastic_rounding = bool(state_stochastic_rounding)
         # Align bucket size down to a multiple of state_block_size
         self.bucket_max_elems = (int(bucket_max_elems) // self.state_block_size) * self.state_block_size
         self._sr_seed = sr_seed
@@ -338,6 +370,7 @@ class BF16MasterAdamW(torch.optim.Optimizer):
         decay_factor = 1.0 - lr * weight_decay
         bs = self.state_block_size
         use_sr = self.stochastic_rounding
+        use_state_sr = self.state_stochastic_rounding
         chunk_cap = self.bucket_max_elems
 
         # Collect active parameters grouped by (device, step_val) for exact bucketed vectorization
@@ -375,7 +408,7 @@ class BF16MasterAdamW(torch.optim.Optimizer):
             bias_correction2 = 1.0 - (beta2**step_val)
             step_size = lr / bias_correction1
             inv_sqrt_bc2 = 1.0 / math.sqrt(bias_correction2)
-            gen = self._get_generator(device) if use_sr else None
+            gen = self._get_generator(device) if (use_sr or use_state_sr) else None
 
             small_params: list[torch.Tensor] = []
 
@@ -416,6 +449,7 @@ class BF16MasterAdamW(torch.optim.Optimizer):
                             step_size=step_size,
                             inv_sqrt_bc2=inv_sqrt_bc2,
                             use_sr=use_sr,
+                            use_state_sr=use_state_sr,
                             generator=gen,
                         )
                 else:
@@ -508,6 +542,7 @@ class BF16MasterAdamW(torch.optim.Optimizer):
                     step_size=step_size,
                     inv_sqrt_bc2=inv_sqrt_bc2,
                     use_sr=use_sr,
+                    use_state_sr=use_state_sr,
                     generator=gen,
                 )
 
@@ -572,7 +607,11 @@ class BF16MasterAdamW(torch.optim.Optimizer):
                 inv_sqrt_bc2 = 1.0 / math.sqrt(bias_correction2)
 
                 grad_fp32 = p.grad.float()
-                gen = self._get_generator(p.device) if use_sr else None
+                gen = (
+                    self._get_generator(p.device)
+                    if (use_sr or self.state_stochastic_rounding)
+                    else None
+                )
 
                 if state_dtype == torch.float32:
                     exp_avg.mul_(beta1).add_(grad_fp32, alpha=1.0 - beta1)
@@ -587,7 +626,7 @@ class BF16MasterAdamW(torch.optim.Optimizer):
                     v_fp32 = exp_avg_sq.float().mul_(beta2).addcmul_(
                         grad_fp32, grad_fp32, value=1.0 - beta2
                     )
-                    if use_sr:
+                    if self.state_stochastic_rounding:
                         exp_avg.copy_(stochastic_round_fp32_to_bf16(m_fp32, generator=gen))
                     else:
                         exp_avg.copy_(m_fp32.to(torch.bfloat16))

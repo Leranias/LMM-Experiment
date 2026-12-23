@@ -27,6 +27,7 @@ P1_RUN_A = ROOT_DIR / "configs" / "p1_40m_fp32_baseline.yaml"
 P1_RUN_B = ROOT_DIR / "configs" / "p1_40m_bf16_naive.yaml"
 P1_RUN_C = ROOT_DIR / "configs" / "p1_40m_bf16_sr.yaml"
 P2_RUN_8BIT = ROOT_DIR / "configs" / "p2_40m_bf16_sr_8bit_opt.yaml"
+P2B_RUN_MSR = ROOT_DIR / "configs" / "p2b_40m_bf16_sr_8bit_opt_msr.yaml"
 
 
 class _DummyTokenizer:
@@ -423,3 +424,90 @@ def test_phase2_config_parity_validation_and_resume_preserves_int8_dtypes(tmp_pa
     assert first_st["exp_avg_sq_q"].dtype == torch.uint8
     assert first_st["exp_avg_scale"].dtype == torch.float32
     assert first_st["exp_avg_sq_scale"].dtype == torch.float32
+
+
+@pytest.mark.parametrize("device_str", ["cpu", "cuda"])
+def test_first_moment_int8_stochastic_rounding_unbiased_and_grid_exact(device_str: str) -> None:
+    """Phase 2B: Verify m_t -> int8 stochastic rounding is unbiased on sub-LSB momenta & exact on grid."""
+    if device_str == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    device = torch.device(device_str)
+    gen = torch.Generator(device=device).manual_seed(2026)
+
+    # 1. Exact integer grid points (0, +/-1, +/-63, +/-127) must have ZERO perturbation
+    exact_block = torch.zeros(256, device=device, dtype=torch.float32)
+    exact_ints = torch.tensor([127.0, -127.0, 63.0, -63.0, 1.0, -1.0, 0.0], device=device)
+    exact_block[: len(exact_ints)] = exact_ints
+    for _ in range(15):
+        q_exact, sc_exact = quantize_first_moment_int8(
+            exact_block, block_size=256, stochastic_rounding=True, generator=gen
+        )
+        assert torch.allclose(sc_exact, torch.ones_like(sc_exact), atol=1e-6)
+        assert torch.equal(q_exact[: len(exact_ints)].float(), exact_ints)
+
+    # 2. Sub-LSB positive & negative momenta (+/-0.15 of 1 LSB inside a block with absmax=127.0):
+    #    RNE crushes all of them deterministically to 0, while SR preserves exact unbiased expectation.
+    for sub_val in (0.15, -0.15, 0.35, -0.35):
+        trials = 128
+        m_blocks = torch.full((trials, 256), sub_val, device=device, dtype=torch.float32)
+        m_blocks[:, 0] = 127.0  # Sets block scale = 1.0 exactly so sub_val is sub-LSB (< 0.5)
+        flat = m_blocks.reshape(-1)
+
+        q_rne, sc_rne = quantize_first_moment_int8(flat, block_size=256, stochastic_rounding=False)
+        rec_rne = dequantize_first_moment_int8(q_rne, sc_rne, block_size=256).view(trials, 256)[:, 1:]
+        assert rec_rne.abs().max().item() == 0.0  # RNE completely underflows sub-LSB momentum
+
+        q_sr, sc_sr = quantize_first_moment_int8(
+            flat, block_size=256, stochastic_rounding=True, generator=gen
+        )
+        rec_sr = dequantize_first_moment_int8(q_sr, sc_sr, block_size=256).view(trials, 256)[:, 1:]
+        assert abs(rec_sr.mean().item() - sub_val) < 0.015
+
+
+def test_phase2b_config_parity_validation_and_msr_optimizer_convergence() -> None:
+    """Phase 2B: Verify p2b YAML parity, strict config validation, and BF16+SR+int8+mSR step."""
+    cfg_p2 = load_train_config(P2_RUN_8BIT)
+    cfg_p2b = load_train_config(P2B_RUN_MSR)
+
+    assert cfg_p2.precision.optimizer_state_stochastic_rounding is False
+    assert cfg_p2b.precision.optimizer_state_stochastic_rounding is True
+    assert cfg_p2b.precision.master_dtype == "bf16"
+    assert cfg_p2b.precision.stochastic_rounding is True
+    assert cfg_p2b.precision.optimizer_state_dtype == "int8"
+    assert cfg_p2b.precision.optimizer_state_block_size == 256
+    assert cfg_p2b.seed == cfg_p2.seed
+    assert cfg_p2b.model == cfg_p2.model
+    assert cfg_p2b.data == cfg_p2.data
+    assert cfg_p2b.training == cfg_p2.training
+    assert cfg_p2b.generation == cfg_p2.generation
+    assert cfg_p2b.checkpoint.save_total_limit == 2
+
+    # Reject optimizer_state_stochastic_rounding=True when optimizer_state_dtype='fp32'
+    bad_fp32_state = yaml.safe_load(P1_RUN_C.read_text(encoding="utf-8"))
+    bad_fp32_state["precision"]["optimizer_state_stochastic_rounding"] = True
+    with pytest.raises(ConfigValidationError, match="optimizer_state_stochastic_rounding"):
+        parse_train_config(bad_fp32_state)
+
+    # Verify BF16MasterAdamW with state_dtype='int8' + state_stochastic_rounding=True converges cleanly
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    p_msr = torch.nn.Parameter(torch.full((1024,), 1.0, device=device, dtype=torch.bfloat16))
+    opt_msr = BF16MasterAdamW(
+        [p_msr],
+        lr=2e-4,
+        weight_decay=0.0,
+        stochastic_rounding=True,
+        state_dtype="int8",
+        state_block_size=256,
+        state_stochastic_rounding=True,
+        sr_seed=321,
+    )
+    for _ in range(450):
+        opt_msr.zero_grad(set_to_none=True)
+        loss = ((p_msr.float() - 0.96) ** 2).sum()
+        loss.backward()
+        opt_msr.step()
+
+    assert p_msr.dtype == torch.bfloat16
+    assert opt_msr.state[p_msr]["exp_avg_q"].dtype == torch.int8
+    assert opt_msr.state[p_msr]["exp_avg_sq_q"].dtype == torch.uint8
+    assert abs(p_msr.float().mean().item() - 0.96) < 4e-3

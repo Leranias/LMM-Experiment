@@ -40,9 +40,13 @@ def _extract_master_precision(summary: dict[str, Any]) -> str:
     master = str(p_cfg.get("master_dtype", "fp32"))
     sr = bool(p_cfg.get("stochastic_rounding", False))
     opt_state = str(p_cfg.get("optimizer_state_dtype", "fp32"))
+    opt_sr = bool(p_cfg.get("optimizer_state_stochastic_rounding", False))
     if master == "bf16":
         tag = "SR" if sr else "RNE"
-        return f"bf16 ({tag}, {opt_state})" if opt_state != "fp32" else f"bf16 ({tag})"
+        if opt_state != "fp32":
+            st_tag = f"{opt_state}+mSR" if opt_sr else opt_state
+            return f"bf16 ({tag}, {st_tag})"
+        return f"bf16 ({tag})"
     return master
 
 

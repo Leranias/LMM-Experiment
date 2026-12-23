@@ -77,6 +77,7 @@ def _build_optimizer(model: nn.Module, cfg: TrainExperimentConfig) -> torch.opti
             stochastic_rounding=cfg.precision.stochastic_rounding,
             state_dtype=cfg.precision.optimizer_state_dtype,  # type: ignore[arg-type]
             state_block_size=cfg.precision.optimizer_state_block_size,
+            state_stochastic_rounding=cfg.precision.optimizer_state_stochastic_rounding,
         )
 
     if opt_name == "adamw":
@@ -325,7 +326,8 @@ def train_streaming(
         )
         opt_label = (
             f"BF16MasterAdamW(sr={cfg.precision.stochastic_rounding}, "
-            f"state={cfg.precision.optimizer_state_dtype}, bs={cfg.precision.optimizer_state_block_size})"
+            f"state={cfg.precision.optimizer_state_dtype}, bs={cfg.precision.optimizer_state_block_size}, "
+            f"m_sr={cfg.precision.optimizer_state_stochastic_rounding})"
             if cfg.precision.master_dtype == "bf16"
             else cfg.training.optimizer
         )

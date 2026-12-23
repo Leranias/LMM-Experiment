@@ -47,6 +47,7 @@ class PrecisionConfig:
     stochastic_rounding: bool = False
     optimizer_state_dtype: str = "fp32"
     optimizer_state_block_size: int = 256
+    optimizer_state_stochastic_rounding: bool = False
 
     def torch_master_dtype(self) -> torch.dtype:
         return ALLOWED_MASTER_DTYPES[self.master_dtype]
@@ -258,6 +259,9 @@ def _parse_precision(raw: dict[str, Any]) -> PrecisionConfig:
     stochastic_rounding = bool(p_raw.get("stochastic_rounding", False))
     optimizer_state_dtype = str(p_raw.get("optimizer_state_dtype", "fp32"))
     optimizer_state_block_size = int(p_raw.get("optimizer_state_block_size", 256))
+    optimizer_state_stochastic_rounding = bool(
+        p_raw.get("optimizer_state_stochastic_rounding", False)
+    )
 
     if master_dtype not in ALLOWED_MASTER_DTYPES:
         raise ConfigValidationError(
@@ -289,6 +293,12 @@ def _parse_precision(raw: dict[str, Any]) -> PrecisionConfig:
             f"Invalid config: precision.optimizer_state_dtype='{optimizer_state_dtype}' requires "
             f"precision.master_dtype='bf16', got master_dtype='{master_dtype}'."
         )
+    if optimizer_state_stochastic_rounding and optimizer_state_dtype not in ("int8", "bf16"):
+        raise ConfigValidationError(
+            "Invalid config: precision.optimizer_state_stochastic_rounding=true requires "
+            f"precision.optimizer_state_dtype in ('int8', 'bf16'), got '{optimizer_state_dtype}'. "
+            "Refusing silent no-op per AGENTS.md."
+        )
     return PrecisionConfig(
         master_dtype=master_dtype,
         autocast_dtype=autocast_dtype,
@@ -296,6 +306,7 @@ def _parse_precision(raw: dict[str, Any]) -> PrecisionConfig:
         stochastic_rounding=stochastic_rounding,
         optimizer_state_dtype=optimizer_state_dtype,
         optimizer_state_block_size=optimizer_state_block_size,
+        optimizer_state_stochastic_rounding=optimizer_state_stochastic_rounding,
     )
 
 
