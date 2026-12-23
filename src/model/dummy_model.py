@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 import math
+from typing import Any
+import warnings
 
 import torch
 import torch.nn as nn
@@ -229,6 +231,17 @@ class HybridTransformerBlock(nn.Module):
         return x
 
 
+def _try_build_liger_ce(ignore_index: int = -100) -> Any | None:
+    """Return a LigerFusedLinearCrossEntropyLoss instance if liger_kernel is installed, else None."""
+    try:
+        from liger_kernel.transformers import (  # type: ignore[import-not-found]
+            LigerFusedLinearCrossEntropyLoss,
+        )
+    except ImportError:
+        return None
+    return LigerFusedLinearCrossEntropyLoss(ignore_index=ignore_index, reduction="mean")
+
+
 class DummyQwenHybridModel(nn.Module):
     """Standalone Hybrid Transformer integrating LowRankBitLinear/BitLinear + Engram + Mamba."""
 
@@ -236,6 +249,11 @@ class DummyQwenHybridModel(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.gradient_checkpointing = False
+        self.use_liger_cross_entropy = False
+        self._has_custom_liger_fn = False
+        self._custom_liger_factory: Any = None
+        # Kept as a plain dict (no trainable params) so state_dict keys never change
+        self._liger_ce_fns: dict[int, Any] = {}
         self.embed_dim = cfg.embed_dim if cfg.embed_dim is not None else cfg.hidden_size
         self.uses_factorized_embeddings = self.embed_dim != cfg.hidden_size
 
@@ -287,6 +305,76 @@ class DummyQwenHybridModel(nn.Module):
 
     def set_gradient_checkpointing(self, enabled: bool) -> None:
         self.gradient_checkpointing = bool(enabled)
+
+    def set_liger_cross_entropy(
+        self,
+        enabled: bool,
+        custom_factory: Any | None = None,
+    ) -> bool:
+        """Enable LigerFusedLinearCrossEntropyLoss if available; warn and fall back cleanly if missing."""
+        self._liger_ce_fns.clear()
+        self._has_custom_liger_fn = False
+        self._custom_liger_factory = None
+
+        if not enabled:
+            self.use_liger_cross_entropy = False
+            return False
+
+        if custom_factory is not None:
+            self._custom_liger_factory = custom_factory
+            self._has_custom_liger_fn = True
+            self._liger_ce_fns[-100] = custom_factory(-100)
+            self.use_liger_cross_entropy = True
+            return True
+
+        ce_fn = _try_build_liger_ce(-100)
+        if ce_fn is None:
+            msg = (
+                "training.use_liger_cross_entropy=True requested, but 'liger_kernel' is not "
+                "installed in this environment. Falling back to standard PyTorch cross_entropy."
+            )
+            warnings.warn(msg, RuntimeWarning, stacklevel=2)
+            print(f"[Warning] {msg}", flush=True)
+            self.use_liger_cross_entropy = False
+            return False
+
+        self._liger_ce_fns[-100] = ce_fn
+        self.use_liger_cross_entropy = True
+        return True
+
+    @torch.compiler.disable
+    def _compute_liger_fused_ce(
+        self,
+        shift_hidden_2d: torch.Tensor,
+        shift_labels_1d: torch.Tensor,
+        ignore_index: int = -100,
+    ) -> torch.Tensor:
+        """Run LigerFusedLinearCrossEntropyLoss without allocating [B, T, V] logits in VRAM."""
+        ce_fn = self._liger_ce_fns.get(ignore_index)
+        if ce_fn is None:
+            if self._custom_liger_factory is not None:
+                ce_fn = self._custom_liger_factory(ignore_index)
+            else:
+                ce_fn = _try_build_liger_ce(ignore_index)
+            if ce_fn is None:
+                raise RuntimeError("liger_kernel is unavailable for requested ignore_index.")
+            self._liger_ce_fns[ignore_index] = ce_fn
+
+        if torch.is_autocast_enabled():
+            compute_dtype = torch.get_autocast_dtype(shift_hidden_2d.device.type)
+        else:
+            compute_dtype = shift_hidden_2d.dtype
+
+        lin_w = self.lm_head.weight.to(compute_dtype)
+        lin_b = self.lm_head.bias.to(compute_dtype) if self.lm_head.bias is not None else None
+        inp = shift_hidden_2d.to(compute_dtype).contiguous()
+        tgt = shift_labels_1d.to(torch.long).contiguous()
+
+        if lin_b is not None:
+            loss = ce_fn(lin_w, inp, tgt, lin_b)
+        else:
+            loss = ce_fn(lin_w, inp, tgt)
+        return loss.float()
 
     def _embed_ids(self, token_ids: torch.Tensor) -> torch.Tensor:
         emb = self.embed_tokens(token_ids)
@@ -419,8 +507,10 @@ class DummyQwenHybridModel(nn.Module):
         input_ids: torch.Tensor,
         context_ids: torch.Tensor | None = None,
         labels: torch.Tensor | None = None,
+        ignore_index: int = -100,
+        return_logits: bool | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Forward pass returning logits, optional next-token CE loss, and optional aux loss."""
+        """Forward pass returning optional logits, optional next-token CE loss, and optional aux loss."""
         tok_embeds = self._embed_ids(input_ids)
 
         if self.mamba_adapter is not None:
@@ -458,15 +548,38 @@ class DummyQwenHybridModel(nn.Module):
                 hidden = layer(hidden, cos, sin, input_ids=input_ids, mem_len=mem_len)
 
         hidden = self.norm(hidden)
+        # Window masking: strip Mamba context-memory prefix so loss aligns 1:1 with target input_ids
         target_hidden = hidden[:, mem_len:, :] if mem_len > 0 else hidden
         if self.embed_out_proj is not None:
             target_hidden = self.embed_out_proj(target_hidden)
-        logits = self.lm_head(target_hidden)
 
-        out: dict[str, torch.Tensor] = {"logits": logits}
+        out: dict[str, torch.Tensor] = {}
         aux_loss = self.collect_auxiliary_loss()
         if aux_loss is not None:
             out["aux_loss"] = aux_loss
+
+        use_fused_ce = (
+            labels is not None
+            and self.use_liger_cross_entropy
+            and (target_hidden.is_cuda or self._has_custom_liger_fn)
+        )
+
+        if use_fused_ce:
+            assert labels is not None
+            shift_hidden = target_hidden[:, :-1, :].contiguous().view(-1, self.embed_dim)
+            shift_labels = labels[:, 1:].contiguous().view(-1)
+            out["loss"] = self._compute_liger_fused_ce(
+                shift_hidden,
+                shift_labels,
+                ignore_index=ignore_index,
+            )
+            if return_logits is True:
+                out["logits"] = self.lm_head(target_hidden)
+            return out
+
+        logits = self.lm_head(target_hidden)
+        if return_logits is not False:
+            out["logits"] = logits
 
         if labels is not None:
             shift_logits = logits[:, :-1, :].contiguous()
@@ -474,6 +587,7 @@ class DummyQwenHybridModel(nn.Module):
             loss = F.cross_entropy(
                 shift_logits.view(-1, self.cfg.vocab_size).float(),
                 shift_labels.view(-1),
+                ignore_index=ignore_index,
             )
             out["loss"] = loss
         return out

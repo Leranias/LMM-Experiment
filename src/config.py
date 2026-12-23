@@ -20,7 +20,7 @@ ALLOWED_AUTOCAST_DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32"
 ALLOWED_BITLINEAR_MODES = {"1.58bit", "1bit", "lowrank_bitlinear", "codebook", "none"}
 ALLOWED_EDGE_QUANT_MODES = {"bitlinear", "1.58bit", "1bit"}
 ALLOWED_MAMBA_BACKENDS = {"pytorch_ssm", "mamba_ssm"}
-ALLOWED_OPTIMIZERS = {"adamw", "adamw8bit"}
+ALLOWED_OPTIMIZERS = {"adamw", "adamw8bit", "adamw_fused"}
 ALLOWED_LR_SCHEDULES = {"cosine", "constant"}
 MAX_SAVE_TOTAL_LIMIT = 2
 
@@ -175,6 +175,8 @@ class TrainLoopConfig:
     warmup_steps: int
     lr_schedule: str
     gradient_checkpointing: bool = False
+    use_liger_cross_entropy: bool = False
+    torch_compile: bool = False
 
 
 @dataclass(frozen=True)
@@ -549,6 +551,8 @@ def parse_train_config(raw: dict[str, Any]) -> TrainExperimentConfig:
         warmup_steps=warmup_steps,
         lr_schedule=lr_schedule,
         gradient_checkpointing=bool(t_raw.get("gradient_checkpointing", False)),
+        use_liger_cross_entropy=bool(t_raw.get("use_liger_cross_entropy", False)),
+        torch_compile=bool(t_raw.get("torch_compile", False)),
     )
 
     checkpoint = _parse_checkpoint(raw, require_cleanup_flag=False)

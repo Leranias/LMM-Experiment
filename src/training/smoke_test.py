@@ -50,6 +50,20 @@ def _build_optimizer(model: nn.Module, cfg: ExperimentConfig) -> torch.optim.Opt
             betas=cfg.training.betas,
             weight_decay=cfg.training.weight_decay,
         )
+    if opt_name == "adamw_fused":
+        first_param = next(model.parameters(), None)
+        if first_param is None or not first_param.is_cuda:
+            raise RuntimeError(
+                "Config requested training.optimizer='adamw_fused', which requires CUDA tensors. "
+                "Refusing silent fallback per project rules."
+            )
+        return torch.optim.AdamW(
+            model.parameters(),
+            lr=cfg.training.learning_rate,
+            betas=cfg.training.betas,
+            weight_decay=cfg.training.weight_decay,
+            fused=True,
+        )
     if opt_name == "adamw8bit":
         try:
             import bitsandbytes as bnb  # type: ignore[import-not-found]

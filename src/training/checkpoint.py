@@ -19,6 +19,22 @@ import torch
 from src.config import MAX_SAVE_TOTAL_LIMIT
 
 _CKPT_PATTERN = re.compile(r"^step_(\d+)$")
+_COMPILED_PREFIX = "_orig_mod."
+
+
+def unwrap_model(model: torch.nn.Module) -> torch.nn.Module:
+    """Return the underlying uncompiled base nn.Module if wrapped by torch.compile."""
+    raw = model
+    while hasattr(raw, "_orig_mod"):
+        raw = getattr(raw, "_orig_mod")
+    return raw
+
+
+def _strip_compiled_prefix(state_dict: dict[str, Any]) -> dict[str, Any]:
+    """Strip leading '_orig_mod.' from keys if a checkpoint was ever saved from a compiled wrapper."""
+    if state_dict and all(k.startswith(_COMPILED_PREFIX) for k in state_dict):
+        return {k[len(_COMPILED_PREFIX) :]: v for k, v in state_dict.items()}
+    return state_dict
 
 
 class CheckpointManager:
@@ -78,9 +94,10 @@ class CheckpointManager:
             shutil.rmtree(tmp_dir)
         tmp_dir.mkdir(parents=True, exist_ok=True)
 
+        raw_model = unwrap_model(model)
         payload: dict[str, Any] = {
             "step": step,
-            "model_state_dict": model.state_dict(),
+            "model_state_dict": raw_model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
             "extra_state": extra_state or {},
             "rng_state": {
@@ -121,7 +138,8 @@ class CheckpointManager:
 
         ckpt_file = ckpt_dir / "checkpoint.pt"
         payload = torch.load(ckpt_file, map_location=map_location, weights_only=False)
-        model.load_state_dict(payload["model_state_dict"])
+        raw_model = unwrap_model(model)
+        raw_model.load_state_dict(_strip_compiled_prefix(payload["model_state_dict"]))
         if optimizer is not None and "optimizer_state_dict" in payload:
             optimizer.load_state_dict(payload["optimizer_state_dict"])
         if scheduler is not None and "scheduler_state_dict" in payload:

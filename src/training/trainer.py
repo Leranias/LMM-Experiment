@@ -29,7 +29,7 @@ from src.data.streaming import (
     open_streaming_text_source,
 )
 from src.model.dummy_model import DummyQwenHybridModel
-from src.training.checkpoint import CheckpointManager
+from src.training.checkpoint import CheckpointManager, unwrap_model
 from src.training.metrics import BaselineMetricsLogger, StepMetrics
 
 
@@ -69,6 +69,20 @@ def _build_optimizer(model: nn.Module, cfg: TrainExperimentConfig) -> torch.opti
             lr=cfg.training.learning_rate,
             betas=cfg.training.betas,
             weight_decay=cfg.training.weight_decay,
+        )
+    if opt_name == "adamw_fused":
+        first_param = next(model.parameters(), None)
+        if first_param is None or not first_param.is_cuda:
+            raise RuntimeError(
+                "Config requested training.optimizer='adamw_fused', which requires CUDA tensors. "
+                "Refusing silent fallback per AGENTS.md."
+            )
+        return torch.optim.AdamW(
+            model.parameters(),
+            lr=cfg.training.learning_rate,
+            betas=cfg.training.betas,
+            weight_decay=cfg.training.weight_decay,
+            fused=True,
         )
     if opt_name == "adamw8bit":
         try:
@@ -160,17 +174,21 @@ def train_streaming(
     if device.type == "cuda":
         torch.cuda.manual_seed_all(cfg.seed)
         torch.cuda.reset_peak_memory_stats(device)
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
 
     expected_master = cfg.precision.torch_master_dtype()
-    model = DummyQwenHybridModel(cfg.model).to(device=device, dtype=expected_master)
-    model.set_gradient_checkpointing(cfg.training.gradient_checkpointing)
-    for name, param in model.named_parameters():
+    raw_model = DummyQwenHybridModel(cfg.model).to(device=device, dtype=expected_master)
+    raw_model.set_gradient_checkpointing(cfg.training.gradient_checkpointing)
+    liger_active = raw_model.set_liger_cross_entropy(cfg.training.use_liger_cross_entropy)
+    for name, param in raw_model.named_parameters():
         if param.dtype != expected_master:
             raise AssertionError(
                 f"Master weight dtype violation on '{name}': {param.dtype} != {expected_master}"
             )
 
-    optimizer = _build_optimizer(model, cfg)
+    optimizer = _build_optimizer(raw_model, cfg)
     scheduler = _build_scheduler(optimizer, cfg)
     ckpt_mgr = CheckpointManager(
         checkpoint_dir=cfg.checkpoint.dir,
@@ -186,7 +204,7 @@ def train_streaming(
         latest = ckpt_mgr.latest_checkpoint()
         if latest is not None:
             payload = ckpt_mgr.load(
-                model=model,
+                model=raw_model,
                 optimizer=optimizer,
                 scheduler=scheduler,
                 checkpoint_path=latest,
@@ -204,6 +222,13 @@ def train_streaming(
                 )
         elif verbose:
             print(f"[Resume] No checkpoint found in {cfg.checkpoint.dir}; starting fresh at step 0.")
+
+    if cfg.training.torch_compile:
+        model: nn.Module = torch.compile(raw_model, fullgraph=False)  # type: ignore[assignment]
+        compile_active = True
+    else:
+        model = raw_model
+        compile_active = False
 
     # Load tokenizer & streaming source (injectable for offline unit tests)
     tokenizer = (
@@ -249,8 +274,8 @@ def train_streaming(
         append=(start_step > 0),
     )
 
-    param_counts = model.parameter_breakdown()
-    init_q_stats = model.quantization_stats()
+    param_counts = raw_model.parameter_breakdown()
+    init_q_stats = raw_model.quantization_stats()
     if verbose:
         print(
             f"[Model] Device={device_name} | Total Params={param_counts['total']:,} "
@@ -263,6 +288,11 @@ def train_streaming(
             f"| VirtualTotal={init_q_stats['virtual_total_params']:,} "
             f"| GradCkpt={cfg.training.gradient_checkpointing} "
             f"| Engram={'ON' if cfg.model.engram.enabled else 'OFF'}"
+        )
+        print(
+            f"[Speed] Opt={cfg.training.optimizer} | LigerCE={liger_active} "
+            f"(req={cfg.training.use_liger_cross_entropy}) | Compile={compile_active} | "
+            f"MatmulPrec={torch.get_float32_matmul_precision()}"
         )
         print(
             f"[Data] Dataset={cfg.data.dataset_name} (streaming={cfg.data.streaming}) | "
@@ -323,14 +353,14 @@ def train_streaming(
                 val = float(aux_loss.detach().item()) / float(cfg.training.grad_accum_steps)
                 accum_aux_loss = val if accum_aux_loss is None else accum_aux_loss + val
 
-        grad_norms = _diagnose_and_measure_grads(model)
-        torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.training.grad_clip_norm)
+        grad_norms = _diagnose_and_measure_grads(raw_model)
+        torch.nn.utils.clip_grad_norm_(raw_model.parameters(), cfg.training.grad_clip_norm)
         current_lr = float(optimizer.param_groups[0]["lr"])
         optimizer.step()
         scheduler.step()
 
         # Verify FP32 master-weight invariant after optimizer update
-        for name, param in model.named_parameters():
+        for name, param in raw_model.named_parameters():
             if param.dtype != expected_master:
                 raise AssertionError(
                     f"Post-step master weight dtype drift on '{name}': {param.dtype} != {expected_master}"
@@ -353,7 +383,7 @@ def train_streaming(
         step_tps.append(tps)
 
         if step == 1 or step % cfg.logging.log_every_steps == 0 or step == effective_end_step:
-            q_stats = model.quantization_stats()
+            q_stats = raw_model.quantization_stats()
             metrics = StepMetrics(
                 step=step,
                 loss=round(accum_loss, 6),
@@ -433,7 +463,7 @@ def train_streaming(
         decode_fn = getattr(tokenizer, "decode", None)
         amp_dtype = autocast_dtype if use_amp else None
 
-        greedy_ids = model.generate(
+        greedy_ids = unwrap_model(model).generate(
             prompt_ids=prompt_tensor,
             max_new_tokens=g_cfg.max_new_tokens,
             temperature=0.0,
@@ -441,7 +471,7 @@ def train_streaming(
             eos_token_id=tokenizer.eos_token_id,
             autocast_dtype=amp_dtype,
         )[0].tolist()
-        sampled_ids = model.generate(
+        sampled_ids = unwrap_model(model).generate(
             prompt_ids=prompt_tensor,
             max_new_tokens=g_cfg.max_new_tokens,
             temperature=g_cfg.temperature,
@@ -477,7 +507,7 @@ def train_streaming(
         param_counts=param_counts,
         total_tokens_seen=total_tokens_seen,
         peak_vram_mb=round(peak_vram_mb, 2),
-        quantization_stats=model.quantization_stats(),
+        quantization_stats=raw_model.quantization_stats(),
         generated_samples=generated_samples,
     )
 

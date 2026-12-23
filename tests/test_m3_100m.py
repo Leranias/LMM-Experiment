@@ -377,7 +377,22 @@ def test_edge1bit_mid05bit_colab_config_parity_and_effbits() -> None:
     assert edge050.model.bitlinear.mode == "lowrank_bitlinear"
     assert edge050.model.bitlinear.target_bits == 0.50
     assert edge050.model.bitlinear.edge_blocks_quant_mode == "bitlinear"
-    assert edge050.training == replace(edge025.training, gradient_checkpointing=False)
+    assert edge050.training.gradient_checkpointing is False
+    assert edge050.training.optimizer == "adamw_fused"
+    assert edge050.training.use_liger_cross_entropy is True
+    assert edge050.training.torch_compile is True
+    assert edge050.training.batch_size == 16
+    assert edge050.training.grad_accum_steps == 2
+    assert (
+        edge050.training.batch_size * edge050.training.grad_accum_steps
+        == edge025.training.batch_size * edge025.training.grad_accum_steps
+        == 32
+    )
+    assert edge050.training.max_steps == edge025.training.max_steps == 5000
+    assert edge050.training.learning_rate == edge025.training.learning_rate
+    assert edge050.training.min_learning_rate == edge025.training.min_learning_rate
+    assert edge050.training.warmup_steps == edge025.training.warmup_steps
+    assert edge050.training.lr_schedule == edge025.training.lr_schedule
     assert edge050.checkpoint.save_total_limit == 2
     assert edge050.checkpoint.dir == "/content/drive/MyDrive/LMM_Experiment/checkpoints/m3_100m_edge1bit_mid05bit"
     assert edge050.logging.output_dir == "/content/drive/MyDrive/LMM_Experiment/runs"

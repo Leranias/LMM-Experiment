@@ -61,16 +61,18 @@ data:
 
 training:
   device: "cuda"
-  optimizer: "adamw8bit"    # Explicit 8-bit optimizer via bitsandbytes (hard-fails if missing)
+  optimizer: "adamw_fused"  # Native fused CUDA AdamW (single-kernel multi-tensor update)
   gradient_checkpointing: false
+  use_liger_cross_entropy: true  # Fused chunked LM-head + CE (eliminates [B, T, 152k] logits spike)
+  torch_compile: true            # TorchInductor compilation (fullgraph=False for mamba_ssm kernels)
   learning_rate: 6.0e-4
   min_learning_rate: 6.0e-5
   weight_decay: 0.05
   betas: [0.9, 0.95]
   grad_clip_norm: 1.0
-  max_steps: 5000           # ~122.9M tokens at batch=8 x accum=4 x (256+512)
-  batch_size: 8
-  grad_accum_steps: 4
+  max_steps: 5000           # ~122.9M tokens at effective batch=32 (batch=16 x accum=2) x (256+512)
+  batch_size: 16
+  grad_accum_steps: 2
   warmup_steps: 200
   lr_schedule: "cosine"
 
