@@ -17,7 +17,7 @@ import yaml
 
 ALLOWED_MASTER_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}
 ALLOWED_AUTOCAST_DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
-ALLOWED_OPTIMIZER_STATE_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16}
+ALLOWED_OPTIMIZER_STATE_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16, "int8": torch.int8}
 ALLOWED_BITLINEAR_MODES = {"1.58bit", "1bit", "lowrank_bitlinear", "codebook", "none"}
 ALLOWED_EDGE_QUANT_MODES = {"bitlinear", "1.58bit", "1bit"}
 ALLOWED_MAMBA_BACKENDS = {"pytorch_ssm", "mamba_ssm"}
@@ -46,6 +46,7 @@ class PrecisionConfig:
     use_autocast: bool
     stochastic_rounding: bool = False
     optimizer_state_dtype: str = "fp32"
+    optimizer_state_block_size: int = 256
 
     def torch_master_dtype(self) -> torch.dtype:
         return ALLOWED_MASTER_DTYPES[self.master_dtype]
@@ -256,6 +257,7 @@ def _parse_precision(raw: dict[str, Any]) -> PrecisionConfig:
     use_autocast = bool(_require(p_raw, "use_autocast", "precision"))
     stochastic_rounding = bool(p_raw.get("stochastic_rounding", False))
     optimizer_state_dtype = str(p_raw.get("optimizer_state_dtype", "fp32"))
+    optimizer_state_block_size = int(p_raw.get("optimizer_state_block_size", 256))
 
     if master_dtype not in ALLOWED_MASTER_DTYPES:
         raise ConfigValidationError(
@@ -269,6 +271,13 @@ def _parse_precision(raw: dict[str, Any]) -> PrecisionConfig:
         raise ConfigValidationError(
             f"Invalid precision.optimizer_state_dtype='{optimizer_state_dtype}'. "
             f"Allowed: {sorted(ALLOWED_OPTIMIZER_STATE_DTYPES)}"
+        )
+    if optimizer_state_block_size < 16 or (
+        optimizer_state_block_size & (optimizer_state_block_size - 1)
+    ) != 0:
+        raise ConfigValidationError(
+            f"Invalid precision.optimizer_state_block_size={optimizer_state_block_size}. "
+            "Must be a power of 2 >= 16 (e.g. 256, 512, 2048)."
         )
     if stochastic_rounding and master_dtype != "bf16":
         raise ConfigValidationError(
@@ -286,6 +295,7 @@ def _parse_precision(raw: dict[str, Any]) -> PrecisionConfig:
         use_autocast=use_autocast,
         stochastic_rounding=stochastic_rounding,
         optimizer_state_dtype=optimizer_state_dtype,
+        optimizer_state_block_size=optimizer_state_block_size,
     )
 
 

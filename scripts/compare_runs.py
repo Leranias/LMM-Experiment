@@ -42,7 +42,7 @@ def _extract_master_precision(summary: dict[str, Any]) -> str:
     opt_state = str(p_cfg.get("optimizer_state_dtype", "fp32"))
     if master == "bf16":
         tag = "SR" if sr else "RNE"
-        return f"bf16 ({tag}, s={opt_state})" if opt_state != "fp32" else f"bf16 ({tag})"
+        return f"bf16 ({tag}, {opt_state})" if opt_state != "fp32" else f"bf16 ({tag})"
     return master
 
 
@@ -86,22 +86,28 @@ def load_run_rows(
     runs_dir: str | Path,
     baseline_name: str = "m2_local_158bit_baseline",
     prefix: str | None = None,
+    run_names: list[str] | None = None,
 ) -> list[RunRow]:
-    """Load all summary.json files in runs_dir (optionally filtered by prefix) and compute delta vs. baseline."""
+    """Load summary.json files in runs_dir (optionally filtered by prefix or explicit run_names)."""
     root = Path(runs_dir)
     if not root.exists():
         raise FileNotFoundError(f"Runs directory not found: {root}")
 
+    allowed_names = set(run_names) if run_names else None
     summaries: list[dict[str, Any]] = []
     for path in sorted(root.glob("*/summary.json")):
         data = json.loads(path.read_text(encoding="utf-8"))
-        if prefix and not str(data.get("run_name", "")).startswith(prefix):
+        name = str(data.get("run_name", ""))
+        if allowed_names is not None and name not in allowed_names:
+            continue
+        if prefix and not name.startswith(prefix):
             continue
         summaries.append(data)
 
     if not summaries:
         raise FileNotFoundError(
-            f"No matching */summary.json files found under {root} (prefix={prefix!r})"
+            f"No matching */summary.json files found under {root} "
+            f"(prefix={prefix!r}, run_names={run_names!r})"
         )
 
     baseline_loss: float | None = None
@@ -267,6 +273,13 @@ def main() -> int:
         default=None,
         help="Optional run_name prefix filter (e.g. 'm2c_').",
     )
+    parser.add_argument(
+        "--runs",
+        type=str,
+        nargs="+",
+        default=None,
+        help="Optional explicit list of run names to compare.",
+    )
     parser.add_argument("--markdown", action="store_true", help="Emit GitHub-flavored Markdown table.")
     parser.add_argument(
         "--show-samples",
@@ -275,7 +288,12 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    rows = load_run_rows(args.runs_dir, baseline_name=args.baseline, prefix=args.prefix)
+    rows = load_run_rows(
+        args.runs_dir,
+        baseline_name=args.baseline,
+        prefix=args.prefix,
+        run_names=args.runs,
+    )
     print(format_table(rows, markdown=args.markdown, show_samples=args.show_samples))
     return 0
 

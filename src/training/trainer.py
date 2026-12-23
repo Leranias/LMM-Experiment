@@ -76,6 +76,7 @@ def _build_optimizer(model: nn.Module, cfg: TrainExperimentConfig) -> torch.opti
             weight_decay=cfg.training.weight_decay,
             stochastic_rounding=cfg.precision.stochastic_rounding,
             state_dtype=cfg.precision.optimizer_state_dtype,  # type: ignore[arg-type]
+            state_block_size=cfg.precision.optimizer_state_block_size,
         )
 
     if opt_name == "adamw":
@@ -320,15 +321,17 @@ def train_streaming(
             master_dtype=cfg.precision.master_dtype,
             optimizer=cfg.training.optimizer,
             optimizer_state_dtype=cfg.precision.optimizer_state_dtype,
+            optimizer_state_block_size=cfg.precision.optimizer_state_block_size,
         )
         opt_label = (
-            f"BF16MasterAdamW(sr={cfg.precision.stochastic_rounding}, state={cfg.precision.optimizer_state_dtype})"
+            f"BF16MasterAdamW(sr={cfg.precision.stochastic_rounding}, "
+            f"state={cfg.precision.optimizer_state_dtype}, bs={cfg.precision.optimizer_state_block_size})"
             if cfg.precision.master_dtype == "bf16"
             else cfg.training.optimizer
         )
         print(
             f"[Speed] Arch={cfg.model.backend} | Master={cfg.precision.master_dtype} "
-            f"(SR={cfg.precision.stochastic_rounding}, {static_bpp:.1f} B/param static) | "
+            f"(SR={cfg.precision.stochastic_rounding}, {static_bpp:.2f} B/param static) | "
             f"Opt={opt_label} | LigerCE={liger_active} (req={cfg.training.use_liger_cross_entropy}) | "
             f"Compile={compile_active} ({compile_mode_desc}) | "
             f"MatmulPrec={torch.get_float32_matmul_precision()}"

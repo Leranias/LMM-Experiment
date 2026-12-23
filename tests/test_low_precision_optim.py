@@ -13,7 +13,11 @@ from src.model import HybridBitMambaEngramModel
 from src.training.checkpoint import CheckpointManager
 from src.training.low_precision_optim import (
     BF16MasterAdamW,
+    dequantize_first_moment_int8,
+    dequantize_second_moment_sqrt_uint8,
     estimate_static_bytes_per_param,
+    quantize_first_moment_int8,
+    quantize_second_moment_sqrt_uint8,
     stochastic_round_fp32_to_bf16,
 )
 from src.training.trainer import train_streaming
@@ -22,6 +26,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 P1_RUN_A = ROOT_DIR / "configs" / "p1_40m_fp32_baseline.yaml"
 P1_RUN_B = ROOT_DIR / "configs" / "p1_40m_bf16_naive.yaml"
 P1_RUN_C = ROOT_DIR / "configs" / "p1_40m_bf16_sr.yaml"
+P2_RUN_8BIT = ROOT_DIR / "configs" / "p2_40m_bf16_sr_8bit_opt.yaml"
 
 
 class _DummyTokenizer:
@@ -244,3 +249,177 @@ def test_bf16_sr_trainer_end_to_end_and_checkpoint_resume(tmp_path: Path) -> Non
     assert payload["model_state_dict"]["layers.1.mlp.gate_proj.weight_a"].dtype == torch.bfloat16
     first_opt_state = next(iter(payload["optimizer_state_dict"]["state"].values()))
     assert first_opt_state["exp_avg"].dtype == torch.float32
+
+
+@pytest.mark.parametrize("device_str", ["cpu", "cuda"])
+def test_blockwise_8bit_moment_quantizers_accuracy_and_1lsb_floor(device_str: str) -> None:
+    """Verify int8 m_t and uint8 sqrt(v_t) accuracy, padding safety, and 1-LSB positive floor."""
+    if device_str == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    device = torch.device(device_str)
+    torch.manual_seed(99)
+
+    # 1. Symmetric int8 first moment on non-multiple-of-256 length (300 elements)
+    m_fp32 = torch.randn(300, device=device, dtype=torch.float32) * 0.05
+    q_m, sc_m = quantize_first_moment_int8(m_fp32, block_size=256)
+    assert q_m.dtype == torch.int8 and q_m.shape == (512,)
+    assert sc_m.dtype == torch.float32 and sc_m.shape == (2,)
+    m_rec = dequantize_first_moment_int8(q_m, sc_m, block_size=256)[:300]
+    assert (m_rec - m_fp32).abs().max().item() < 1.5e-3
+
+    # 2. Second moment sqrt(v_t) uint8 with 10,000:1 + 10^10:1 outlier inside the same 256-block
+    v_fp32 = torch.full((256,), 1e-4, device=device, dtype=torch.float32)
+    v_fp32[0] = 1.0        # 10,000x larger than 1e-4 (100x in sqrt)
+    v_fp32[1] = 1e-10      # tiny active variance -> must trigger 1-LSB floor (q >= 1, NOT 0!)
+    v_fp32[2] = 0.0        # truly inactive slot -> must remain exact q == 0
+    q_v, sc_v = quantize_second_moment_sqrt_uint8(v_fp32, block_size=256)
+    assert q_v.dtype == torch.uint8 and sc_v.dtype == torch.float32
+    assert int(q_v[0].item()) == 255
+    assert int(q_v[1].item()) == 1    # 1-LSB safeguard prevents 1/eps explosion!
+    assert int(q_v[2].item()) == 0    # exact zero stays zero
+    v_rec = dequantize_second_moment_sqrt_uint8(q_v, sc_v, block_size=256)
+    # Normal 1e-4 entry (10,000x below max!) stays accurate instead of collapsing to 0
+    assert abs(v_rec[10].item() - 1e-4) / 1e-4 < 0.4
+
+
+def test_bf16_sr_int8_states_convergence_bucketed_and_memory_budget() -> None:
+    """Verify BF16+SR+int8 converges alongside FP32 across bucketed & chunked shapes (~6.03 B/p)."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    init_val = 1.0
+    target_val = 0.96
+    lr = 2e-4
+
+    # Mix small non-multiple (128), medium (512), and large chunked (8192 > bucket_max_elems=4096) tensors
+    shapes = [(128,), (512,), (8192,)]
+    params_fp32 = [
+        torch.nn.Parameter(torch.full(s, init_val, device=device, dtype=torch.float32))
+        for s in shapes
+    ]
+    params_int8 = [
+        torch.nn.Parameter(torch.full(s, init_val, device=device, dtype=torch.bfloat16))
+        for s in shapes
+    ]
+
+    opt_fp32 = torch.optim.AdamW(params_fp32, lr=lr, weight_decay=0.0)
+    opt_int8 = BF16MasterAdamW(
+        params_int8,
+        lr=lr,
+        weight_decay=0.0,
+        stochastic_rounding=True,
+        state_dtype="int8",
+        state_block_size=256,
+        bucket_max_elems=4096,
+        sr_seed=123,
+    )
+
+    for _ in range(450):
+        for plist, opt in ((params_fp32, opt_fp32), (params_int8, opt_int8)):
+            opt.zero_grad(set_to_none=True)
+            loss = sum(((p.float() - target_val) ** 2).sum() for p in plist)
+            loss.backward()
+            opt.step()
+
+    for p32, p16 in zip(params_fp32, params_int8):
+        assert p16.dtype == torch.bfloat16
+        st = opt_int8.state[p16]
+        assert st["exp_avg_q"].dtype == torch.int8
+        assert st["exp_avg_sq_q"].dtype == torch.uint8
+        assert st["exp_avg_scale"].dtype == torch.float32
+        assert st["exp_avg_sq_scale"].dtype == torch.float32
+        assert abs(p16.float().mean().item() - target_val) < 4e-3
+        assert abs(p16.float().mean().item() - p32.mean().item()) < 4e-3
+
+    assert (
+        estimate_static_bytes_per_param(
+            master_dtype="bf16",
+            optimizer="adamw_fused",
+            optimizer_state_dtype="int8",
+            optimizer_state_block_size=256,
+        )
+        == 6.03125
+    )
+
+
+def test_phase2_config_parity_validation_and_resume_preserves_int8_dtypes(tmp_path: Path) -> None:
+    """Verify p2_40m_bf16_sr_8bit_opt.yaml parity and lossless int8/uint8/fp32-scale --resume."""
+    cfg_p1 = load_train_config(P1_RUN_C)
+    cfg_p2 = load_train_config(P2_RUN_8BIT)
+
+    assert cfg_p2.seed == cfg_p1.seed
+    assert cfg_p2.model == cfg_p1.model
+    assert cfg_p2.data == cfg_p1.data
+    assert cfg_p2.training == cfg_p1.training
+    assert cfg_p2.generation == cfg_p1.generation
+    assert cfg_p2.checkpoint.save_total_limit == 2
+    assert cfg_p2.precision.master_dtype == "bf16"
+    assert cfg_p2.precision.stochastic_rounding is True
+    assert cfg_p2.precision.optimizer_state_dtype == "int8"
+    assert cfg_p2.precision.optimizer_state_block_size == 256
+
+    # Reject non-power-of-2 block size loudly
+    bad_bs = yaml.safe_load(P2_RUN_8BIT.read_text(encoding="utf-8"))
+    bad_bs["precision"]["optimizer_state_block_size"] = 100
+    with pytest.raises(ConfigValidationError, match="power of 2"):
+        parse_train_config(bad_bs)
+
+    # Full 2-phase trainer + checkpoint resume round-trip with int8 states
+    raw = yaml.safe_load(P2_RUN_8BIT.read_text(encoding="utf-8"))
+    raw["precision"]["use_autocast"] = False
+    raw["model"]["vocab_size"] = 256
+    raw["model"]["embed_dim"] = 32
+    raw["model"]["hidden_size"] = 64
+    raw["model"]["num_layers"] = 4
+    raw["model"]["num_heads"] = 4
+    raw["model"]["num_kv_heads"] = 4
+    raw["model"]["intermediate_size"] = 128
+    raw["model"]["max_seq_len"] = 64
+    raw["model"]["mla"] = {
+        "num_heads": 4,
+        "kv_lora_rank": 16,
+        "q_lora_rank": 32,
+        "qk_nope_head_dim": 12,
+        "qk_rope_head_dim": 4,
+        "v_head_dim": 16,
+    }
+    raw["model"]["engram"]["layer_indices"] = [1, 3]
+    raw["model"]["engram"]["table_size"] = 64
+    raw["model"]["engram"]["head_dim"] = 8
+    raw["data"]["context_len"] = 8
+    raw["data"]["target_len"] = 16
+    raw["training"]["device"] = "cpu"
+    raw["training"]["optimizer"] = "adamw"
+    raw["training"]["max_steps"] = 4
+    raw["training"]["batch_size"] = 2
+    raw["training"]["warmup_steps"] = 1
+    raw["checkpoint"]["dir"] = str(tmp_path / "ckpts_p2")
+    raw["checkpoint"]["save_every_steps"] = 2
+    raw["checkpoint"]["resume_from_checkpoint"] = False
+    raw["logging"]["output_dir"] = str(tmp_path / "runs_p2")
+    raw["logging"]["log_every_steps"] = 1
+    raw["generation"] = None
+
+    records = [{"text": "The quick brown fox jumps over the lazy dog. " * 25} for _ in range(12)]
+    tok = _DummyTokenizer()
+
+    res1 = train_streaming(
+        parse_train_config(raw), tokenizer_override=tok, records_override=records, stop_at_step=2, verbose=False
+    )
+    assert res1.end_step == 2
+
+    raw["checkpoint"]["resume_from_checkpoint"] = True
+    res2 = train_streaming(
+        parse_train_config(raw), tokenizer_override=tok, records_override=records, verbose=False
+    )
+    assert res2.start_step == 2
+    assert res2.end_step == 4
+
+    mgr = CheckpointManager(tmp_path / "ckpts_p2", save_total_limit=2)
+    latest = mgr.latest_checkpoint()
+    assert latest is not None
+    payload = torch.load(latest / "checkpoint.pt", map_location="cpu", weights_only=False)
+    assert payload["model_state_dict"]["embed_tokens.weight"].dtype == torch.bfloat16
+    first_st = next(iter(payload["optimizer_state_dict"]["state"].values()))
+    assert first_st["exp_avg_q"].dtype == torch.int8
+    assert first_st["exp_avg_sq_q"].dtype == torch.uint8
+    assert first_st["exp_avg_scale"].dtype == torch.float32
+    assert first_st["exp_avg_sq_scale"].dtype == torch.float32
