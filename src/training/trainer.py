@@ -30,6 +30,7 @@ from src.data.streaming import (
 )
 from src.model.dummy_model import DummyQwenHybridModel, QUANTIZED_LINEAR_PROJ_NAMES
 from src.training.checkpoint import CheckpointManager, unwrap_model
+from src.training.low_precision_optim import BF16MasterAdamW, estimate_static_bytes_per_param
 from src.training.metrics import BaselineMetricsLogger, StepMetrics
 
 
@@ -63,6 +64,20 @@ def _resolve_device(requested_device: str) -> tuple[torch.device, str]:
 
 def _build_optimizer(model: nn.Module, cfg: TrainExperimentConfig) -> torch.optim.Optimizer:
     opt_name = cfg.training.optimizer
+    if cfg.precision.master_dtype == "bf16":
+        if opt_name not in ("adamw", "adamw_fused"):
+            raise RuntimeError(
+                f"BF16 master weights require optimizer 'adamw' or 'adamw_fused', got '{opt_name}'."
+            )
+        return BF16MasterAdamW(
+            model.parameters(),
+            lr=cfg.training.learning_rate,
+            betas=cfg.training.betas,
+            weight_decay=cfg.training.weight_decay,
+            stochastic_rounding=cfg.precision.stochastic_rounding,
+            state_dtype=cfg.precision.optimizer_state_dtype,  # type: ignore[arg-type]
+        )
+
     if opt_name == "adamw":
         return torch.optim.AdamW(
             model.parameters(),
@@ -176,7 +191,12 @@ def train_streaming(
         torch.backends.cudnn.allow_tf32 = True
 
     expected_master = cfg.precision.torch_master_dtype()
-    raw_model = DummyQwenHybridModel(cfg.model).to(device=device, dtype=expected_master)
+    raw_model = DummyQwenHybridModel(cfg.model).to(device=device)
+    if expected_master != torch.float32:
+        # Cast trainable master weights to expected_master while preserving int64 hash tables,
+        # FP32 RoPE tables, FP32 EMA accumulators, and tied embedding/LM-head parameter identity.
+        for param in raw_model.parameters():
+            param.data = param.data.to(dtype=expected_master)
     raw_model.set_gradient_checkpointing(cfg.training.gradient_checkpointing)
     liger_active = raw_model.set_liger_cross_entropy(cfg.training.use_liger_cross_entropy)
     for name, param in raw_model.named_parameters():
@@ -296,9 +316,20 @@ def train_streaming(
             f"| GradCkpt={cfg.training.gradient_checkpointing} "
             f"| Engram={'ON' if cfg.model.engram.enabled else 'OFF'}"
         )
+        static_bpp = estimate_static_bytes_per_param(
+            master_dtype=cfg.precision.master_dtype,
+            optimizer=cfg.training.optimizer,
+            optimizer_state_dtype=cfg.precision.optimizer_state_dtype,
+        )
+        opt_label = (
+            f"BF16MasterAdamW(sr={cfg.precision.stochastic_rounding}, state={cfg.precision.optimizer_state_dtype})"
+            if cfg.precision.master_dtype == "bf16"
+            else cfg.training.optimizer
+        )
         print(
-            f"[Speed] Arch={cfg.model.backend} | Opt={cfg.training.optimizer} | "
-            f"LigerCE={liger_active} (req={cfg.training.use_liger_cross_entropy}) | "
+            f"[Speed] Arch={cfg.model.backend} | Master={cfg.precision.master_dtype} "
+            f"(SR={cfg.precision.stochastic_rounding}, {static_bpp:.1f} B/param static) | "
+            f"Opt={opt_label} | LigerCE={liger_active} (req={cfg.training.use_liger_cross_entropy}) | "
             f"Compile={compile_active} ({compile_mode_desc}) | "
             f"MatmulPrec={torch.get_float32_matmul_precision()}"
         )

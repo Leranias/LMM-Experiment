@@ -1,0 +1,172 @@
+{
+  "run_name": "p1_40m_bf16_sr",
+  "timestamp_utc": "2026-12-23T19:53:56.754686+00:00",
+  "git_commit": "a63f341",
+  "device_name": "NVIDIA GeForce RTX 3060",
+  "steps_logged": 201,
+  "last_step": 2000,
+  "initial_loss": 11.934,
+  "final_loss": 6.846189,
+  "min_loss": 5.121499,
+  "mean_loss_last_10": 6.7076684,
+  "mean_tokens_per_sec": 3764.21055,
+  "peak_vram_mb": 5169.75,
+  "total_tokens_seen": 4096000,
+  "param_counts": {
+    "total": 39813294,
+    "bitlinear": 14861486,
+    "engram": 5257216,
+    "mamba_adapter": 0,
+    "embeddings_and_head": 19578880,
+    "other": 115712
+  },
+  "quantization_stats": {
+    "architecture_backend": "mla",
+    "mode": "lowrank_bitlinear+edge_bitlinear",
+    "edge_blocks_quant_mode": "bitlinear",
+    "bitlinear_layers": 16,
+    "lowrank_layers": 80,
+    "mla_kv_cache_reduction_pct": 85.94,
+    "virtual_linear_params": 36765696,
+    "virtual_total_params": 61717504,
+    "effective_bits_per_param": 0.6381,
+    "amortized_bits_per_param": 0.6381,
+    "codebook_layers": 0,
+    "codebook_size": null,
+    "codebook_block_size": null,
+    "codebook_active_mean": null,
+    "codebook_utilization_pct": null,
+    "codebook_perplexity_mean": null,
+    "codebook_step_dead_resets": null,
+    "codebook_total_dead_resets": null
+  },
+  "generated_samples": {
+    "prompt": "The history of science shows that",
+    "max_new_tokens": 60,
+    "temperature": 0.8,
+    "top_k": 40,
+    "greedy": "The history of science shows that the same time, and the same way to be a important of the world. The first is the first of the 1990, 1990, 1990, 1911, 1911, 1911, ",
+    "sampled": "The history of science shows that they have the good about that also, they are one of the number of the other and a year have to get it.\n- What are a other, one of the way to be the number of the brain is only the most time in the first 60,000, they used"
+  },
+  "config": {
+    "seed": 42,
+    "precision": {
+      "master_dtype": "bf16",
+      "autocast_dtype": "bf16",
+      "use_autocast": true,
+      "stochastic_rounding": true,
+      "optimizer_state_dtype": "fp32"
+    },
+    "model": {
+      "vocab_size": 151936,
+      "hidden_size": 512,
+      "num_layers": 12,
+      "num_heads": 8,
+      "num_kv_heads": 8,
+      "intermediate_size": 1536,
+      "max_seq_len": 512,
+      "rms_norm_eps": 1e-06,
+      "rope_theta": 10000.0,
+      "tie_word_embeddings": true,
+      "bitlinear": {
+        "enabled": true,
+        "mode": "lowrank_bitlinear",
+        "eps": 1e-05,
+        "target_bits": 0.45,
+        "codebook_size": null,
+        "block_size": null,
+        "ema_decay": null,
+        "dead_code_threshold": null,
+        "commitment_weight": null,
+        "edge_blocks_quant_mode": "bitlinear"
+      },
+      "engram": {
+        "enabled": true,
+        "layer_indices": [
+          2,
+          5,
+          8,
+          11
+        ],
+        "table_size": 4096,
+        "ngram_orders": [
+          2,
+          3
+        ],
+        "num_heads": 4,
+        "head_dim": 32,
+        "conv_kernel_size": 4
+      },
+      "mamba_adapter": {
+        "enabled": false,
+        "backend": "pytorch_ssm",
+        "num_layers": 1,
+        "d_state": 16,
+        "d_conv": 4,
+        "expand": 2,
+        "num_memory_tokens": 1
+      },
+      "embed_dim": 128,
+      "backend": "mla",
+      "mla": {
+        "kv_lora_rank": 128,
+        "q_lora_rank": 256,
+        "qk_nope_head_dim": 48,
+        "qk_rope_head_dim": 16,
+        "v_head_dim": 64,
+        "num_heads": 8
+      }
+    },
+    "data": {
+      "dataset_name": "HuggingFaceFW/fineweb-edu",
+      "dataset_config": "sample-10BT",
+      "split": "train",
+      "text_column": "text",
+      "tokenizer_name": "Qwen/Qwen2.5-0.5B",
+      "streaming": true,
+      "shuffle_buffer_size": 1000,
+      "context_len": 64,
+      "target_len": 192
+    },
+    "training": {
+      "device": "cuda",
+      "optimizer": "adamw_fused",
+      "learning_rate": 0.0008,
+      "min_learning_rate": 8e-05,
+      "weight_decay": 0.05,
+      "betas": [
+        0.9,
+        0.95
+      ],
+      "grad_clip_norm": 1.0,
+      "max_steps": 2000,
+      "batch_size": 8,
+      "grad_accum_steps": 1,
+      "warmup_steps": 100,
+      "lr_schedule": "cosine",
+      "gradient_checkpointing": false,
+      "use_liger_cross_entropy": false,
+      "torch_compile": false
+    },
+    "checkpoint": {
+      "dir": "checkpoints/p1_40m_bf16_sr",
+      "save_every_steps": 1000,
+      "save_total_limit": 2,
+      "resume_from_checkpoint": false,
+      "cleanup_after_smoke_test": false
+    },
+    "logging": {
+      "output_dir": "runs",
+      "run_name": "p1_40m_bf16_sr",
+      "log_every_steps": 10,
+      "write_csv": true,
+      "write_jsonl": true
+    },
+    "generation": {
+      "prompt": "The history of science shows that",
+      "max_new_tokens": 60,
+      "temperature": 0.8,
+      "top_k": 40
+    }
+  }
+}

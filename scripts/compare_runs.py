@@ -22,6 +22,7 @@ TERNARY_BITS = math.log2(3.0)
 class RunRow:
     run_name: str
     mode: str
+    master_precision_str: str
     effective_bits: float
     amortized_bits: float
     engram_enabled: bool
@@ -32,6 +33,17 @@ class RunRow:
     tokens_per_sec: float
     peak_vram_mb: float
     generated_samples: dict[str, Any] | None = None
+
+
+def _extract_master_precision(summary: dict[str, Any]) -> str:
+    p_cfg = summary.get("config", {}).get("precision", {})
+    master = str(p_cfg.get("master_dtype", "fp32"))
+    sr = bool(p_cfg.get("stochastic_rounding", False))
+    opt_state = str(p_cfg.get("optimizer_state_dtype", "fp32"))
+    if master == "bf16":
+        tag = "SR" if sr else "RNE"
+        return f"bf16 ({tag}, s={opt_state})" if opt_state != "fp32" else f"bf16 ({tag})"
+    return master
 
 
 def _extract_bits(summary: dict[str, Any]) -> tuple[str, float, float]:
@@ -98,7 +110,8 @@ def load_run_rows(
             baseline_loss = float(s["mean_loss_last_10"])
             break
 
-    # If filtering by prefix excluded the default baseline, pick the first 1.58bit Engram-ON run in scope
+    # If filtering by prefix excluded the default baseline, pick the first 1.58bit Engram-ON run,
+    # or else the first fp32-master run in scope (e.g. Phase-1 A/B/C precision benchmarks).
     if baseline_loss is None:
         for s in summaries:
             mode, _, _ = _extract_bits(s)
@@ -106,6 +119,14 @@ def load_run_rows(
                 s.get("config", {}).get("model", {}).get("engram", {}).get("enabled", False)
             )
             if mode == "1.58bit" and engram_on and s.get("mean_loss_last_10") is not None:
+                baseline_loss = float(s["mean_loss_last_10"])
+                break
+    if baseline_loss is None:
+        for s in summaries:
+            if (
+                str(s.get("config", {}).get("precision", {}).get("master_dtype", "fp32")) == "fp32"
+                and s.get("mean_loss_last_10") is not None
+            ):
                 baseline_loss = float(s["mean_loss_last_10"])
                 break
 
@@ -120,6 +141,7 @@ def load_run_rows(
             RunRow(
                 run_name=str(s["run_name"]),
                 mode=mode,
+                master_precision_str=_extract_master_precision(s),
                 effective_bits=eff_bits,
                 amortized_bits=amort_bits,
                 engram_enabled=engram_on,
@@ -143,10 +165,11 @@ def format_table(rows: list[RunRow], markdown: bool = False, show_samples: bool 
     headers = [
         "Run-Name",
         "Modus",
+        "Master / SR",
         "Eff. Bit/Param",
         "Engram",
         "Mean Loss (L10)",
-        "Delta vs 1.58b",
+        "Delta vs Ref",
         "Codebook Util",
         "tok/s",
         "Peak VRAM (MiB)",
@@ -163,6 +186,7 @@ def format_table(rows: list[RunRow], markdown: bool = False, show_samples: bool 
             [
                 r.run_name,
                 r.mode,
+                r.master_precision_str,
                 f"{r.effective_bits:.2f}",
                 "AN" if r.engram_enabled else "AUS",
                 f"{r.mean_loss_last_10:.4f}",

@@ -14,11 +14,11 @@ Diese Regeln sind **NICHT VERHANDELBAR** und gelten verbindlich für jede Sessio
 - Keine unbegrenzten lokalen Caches oder Zwischen-Checkpoints.
 - Trainings-Datasets werden gestreamt (`streaming=True` in HuggingFace `datasets`), statt hunderte Gigabyte lokal herunterzuladen.
 
-## 4. Precision- & Trainings-Standard
-- Master-Weights (insbesondere in `BitLinear`-Layern) bleiben während des Trainings in **`fp32`**, kombiniert mit **`bf16` Autocast** (Mixed Precision) für Forward/Backward, damit kleine STE-Updates nicht weggerundet werden.
-- Lokaler PC (`RTX 3060 12 GB`): ausschließlich für kleine Smoke-Tests (~10M Dummy-Modell) und Entwicklung.
-- Colab-Training: A100 / G4 / H100 mit automatischer Checkpoint-Sicherung (`save_total_limit = 2`) und `resume_from_checkpoint=True`.
-- Colab-Secrets: In allen zukünftigen Colab-Notebooks/Setup-Zellen immer `GITHUB_TOKEN` (privates Repo) und `HF_TOKEN` (für schnelleres, authentifiziertes HuggingFace-Streaming) per `google.colab.userdata.get(...)` laden und als `HF_TOKEN` / `HUGGINGFACE_HUB_TOKEN` in `os.environ` exportieren (niemals im Klartext ins Repo schreiben).
+## 4. Precision- & Trainings-Standard (Low-Precision-Doktrin)
+- **Master-Weights & Stochastic Rounding**: Explizit per YAML konfigurierbar über `precision.master_dtype` (`fp32` oder `bf16`), `precision.stochastic_rounding` (`true`/`false`) und `precision.optimizer_state_dtype` (`fp32`/`bf16`), kombiniert mit **`bf16` Autocast**. Bestehende `fp32`-Baseline-/Colab-Configs bleiben unverändert rückwärtskompatibel; `bf16`-Master-Weights nutzen den dedizierten `BF16MasterAdamW` ohne stille Fallbacks (Phase 1: Elimination der `fp32`-Master-Weights via Stochastic Rounding; Phase 2: 8-Bit-Optimizer-States -> Ziel 6 Bytes/Parameter).
+- **Lokaler PC (`RTX 3060 12 GB`, Ampere)**: Primäre Forschungs- und Benchmark-GPU für Low-Precision-Training-Experimente (~30M–50M Proxy-Modelle, A/B/C-Vergleiche) sowie Entwicklung und Tests.
+- **Colab-Training** (optional für Skalierungsläufe): A100 / L4 / G4 / H100 / Blackwell mit automatischer Checkpoint-Sicherung (`save_total_limit = 2`) und `resume_from_checkpoint=True`.
+- **Colab-Secrets**: In allen Colab-Notebooks/Setup-Zellen immer `GITHUB_TOKEN` (privates Repo) und `HF_TOKEN` (für schnelleres, authentifiziertes HuggingFace-Streaming) per `google.colab.userdata.get(...)` laden und als `HF_TOKEN` / `HUGGINGFACE_HUB_TOKEN` in `os.environ` exportieren (niemals im Klartext ins Repo schreiben).
 
 ## 5. Git-Disziplin & Modell-Auswahl
 - Nach jedem lauffähigen Meilenstein wird sauber committed, damit kaputte Experimente sofort zurückgerollt werden können.

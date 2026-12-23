@@ -1,0 +1,246 @@
+"""Unit & integration tests for Phase 1 Low-Precision Training (BF16 Master Weights + Stochastic Rounding)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import torch
+import yaml
+
+from src.config import ConfigValidationError, load_train_config, parse_train_config
+from src.model import HybridBitMambaEngramModel
+from src.training.checkpoint import CheckpointManager
+from src.training.low_precision_optim import (
+    BF16MasterAdamW,
+    estimate_static_bytes_per_param,
+    stochastic_round_fp32_to_bf16,
+)
+from src.training.trainer import train_streaming
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+P1_RUN_A = ROOT_DIR / "configs" / "p1_40m_fp32_baseline.yaml"
+P1_RUN_B = ROOT_DIR / "configs" / "p1_40m_bf16_naive.yaml"
+P1_RUN_C = ROOT_DIR / "configs" / "p1_40m_bf16_sr.yaml"
+
+
+class _DummyTokenizer:
+    eos_token_id = 1
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        return [((ord(ch) * 31 + idx * 7) % 250) + 2 for idx, ch in enumerate(text)]
+
+    def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+        return " ".join(str(i) for i in ids[:12])
+
+
+@pytest.mark.parametrize("device_str", ["cpu", "cuda"])
+def test_stochastic_round_fp32_to_bf16_unbiased_and_grid_exact(device_str: str) -> None:
+    if device_str == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    device = torch.device(device_str)
+    gen = torch.Generator(device=device).manual_seed(12345)
+
+    # 1. Exact BF16 grid points & special values (+/-0, +/-Inf) must have ZERO rounding perturbation
+    exact_vals = torch.tensor(
+        [0.0, -0.0, 1.0, -1.0, 0.5, -0.25, 2.0, 128.0, float("inf"), float("-inf")],
+        device=device,
+        dtype=torch.bfloat16,
+    ).float()
+    for _ in range(20):
+        out = stochastic_round_fp32_to_bf16(exact_vals, generator=gen)
+        assert out.dtype == torch.bfloat16
+        assert torch.equal(out.float(), exact_vals)
+
+    # 2. Repeated sub-ULP updates across +/- signs and power-of-2 boundaries converge unbiasedly,
+    #    whereas deterministic RNE freezes completely at the starting value.
+    for init_val, delta in [(1.0, -1e-4), (1.0, 1e-4), (-1.0, -1e-4), (-1.0, 1e-4), (0.05, -3e-6)]:
+        w_sr = torch.full((4096,), init_val, device=device, dtype=torch.bfloat16)
+        w_rne = torch.full((4096,), init_val, device=device, dtype=torch.bfloat16)
+        for _ in range(400):
+            w_sr = stochastic_round_fp32_to_bf16(w_sr.float() + delta, generator=gen)
+            w_rne = (w_rne.float() + delta).to(torch.bfloat16)
+        target = init_val + 400 * delta
+        assert abs(w_sr.float().mean().item() - target) < 2.5e-3
+        assert abs(w_rne.float().mean().item() - init_val) < 1e-4  # RNE completely frozen
+
+
+def test_bf16_master_adamw_sr_rescues_sub_ulp_convergence() -> None:
+    """Verify BF16MasterAdamW(sr=False) stalls on sub-ULP updates while sr=True tracks FP32 AdamW."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    n = 2048
+    init_val = 1.0
+    target_val = 0.96
+    lr = 2e-4  # 2e-4 is ~20x smaller than 0.5 * ulp_bf16(1.0) = 0.00390625!
+
+    w_fp32 = torch.nn.Parameter(torch.full((n,), init_val, device=device, dtype=torch.float32))
+    w_rne = torch.nn.Parameter(torch.full((n,), init_val, device=device, dtype=torch.bfloat16))
+    w_sr = torch.nn.Parameter(torch.full((n,), init_val, device=device, dtype=torch.bfloat16))
+
+    opt_fp32 = torch.optim.AdamW([w_fp32], lr=lr, weight_decay=0.0)
+    opt_rne = BF16MasterAdamW(
+        [w_rne], lr=lr, weight_decay=0.0, stochastic_rounding=False, state_dtype="fp32"
+    )
+    opt_sr = BF16MasterAdamW(
+        [w_sr], lr=lr, weight_decay=0.0, stochastic_rounding=True, state_dtype="fp32", sr_seed=77
+    )
+
+    for _ in range(450):
+        for w, opt in ((w_fp32, opt_fp32), (w_rne, opt_rne), (w_sr, opt_sr)):
+            opt.zero_grad(set_to_none=True)
+            loss = ((w.float() - target_val) ** 2).sum()
+            loss.backward()
+            opt.step()
+
+    assert w_rne.dtype == torch.bfloat16 and w_sr.dtype == torch.bfloat16
+    assert opt_sr.state[w_sr]["exp_avg"].dtype == torch.float32
+    assert opt_sr.state[w_sr]["exp_avg_sq"].dtype == torch.float32
+
+    err_fp32 = abs(w_fp32.mean().item() - target_val)
+    err_rne = abs(w_rne.float().mean().item() - target_val)
+    err_sr = abs(w_sr.float().mean().item() - target_val)
+
+    assert err_fp32 < 2e-3
+    assert err_rne > 0.035  # Stalled at 1.0 (distance ~0.04)
+    assert err_sr < 3e-3    # Converged right alongside FP32!
+    assert abs(w_sr.float().mean().item() - w_fp32.mean().item()) < 2e-3
+
+
+def test_bf16_master_adamw_rejects_fp32_params_and_supports_bf16_states() -> None:
+    p32 = torch.nn.Parameter(torch.ones(16, dtype=torch.float32))
+    p32.grad = torch.ones_like(p32)
+    opt = BF16MasterAdamW([p32], lr=1e-3, stochastic_rounding=True)
+    with pytest.raises(TypeError, match="requires torch.bfloat16"):
+        opt.step()
+
+    # Also verify optional state_dtype='bf16' (8 B/param static mode)
+    p16 = torch.nn.Parameter(torch.ones(64, dtype=torch.bfloat16))
+    opt_bf16_state = BF16MasterAdamW(
+        [p16], lr=1e-3, stochastic_rounding=True, state_dtype="bf16", sr_seed=9
+    )
+    p16.grad = torch.ones_like(p16)
+    opt_bf16_state.step()
+    assert opt_bf16_state.state[p16]["exp_avg"].dtype == torch.bfloat16
+    assert opt_bf16_state.state[p16]["exp_avg_sq"].dtype == torch.bfloat16
+    assert estimate_static_bytes_per_param(master_dtype="fp32", optimizer="adamw_fused") == 16.0
+    assert (
+        estimate_static_bytes_per_param(
+            master_dtype="bf16", optimizer="adamw_fused", optimizer_state_dtype="fp32"
+        )
+        == 12.0
+    )
+    assert (
+        estimate_static_bytes_per_param(
+            master_dtype="bf16", optimizer="adamw_fused", optimizer_state_dtype="bf16"
+        )
+        == 8.0
+    )
+
+
+def test_phase1_configs_parity_budget_and_strict_validation() -> None:
+    cfg_a = load_train_config(P1_RUN_A)
+    cfg_b = load_train_config(P1_RUN_B)
+    cfg_c = load_train_config(P1_RUN_C)
+
+    # Exact 1:1 parity across all non-precision fields
+    for other in (cfg_b, cfg_c):
+        assert other.seed == cfg_a.seed
+        assert other.model == cfg_a.model
+        assert other.data == cfg_a.data
+        assert other.training == cfg_a.training
+        assert other.generation == cfg_a.generation
+        assert other.checkpoint.save_total_limit == 2
+
+    assert cfg_a.precision.master_dtype == "fp32" and not cfg_a.precision.stochastic_rounding
+    assert cfg_b.precision.master_dtype == "bf16" and not cfg_b.precision.stochastic_rounding
+    assert cfg_c.precision.master_dtype == "bf16" and cfg_c.precision.stochastic_rounding
+    assert cfg_b.precision.optimizer_state_dtype == "fp32"
+    assert cfg_c.precision.optimizer_state_dtype == "fp32"
+
+    # Model budget & EffBits check (~39.8M stored, ~61.7M virtual, EffBits ~0.638)
+    model = HybridBitMambaEngramModel(cfg_a.model)
+    counts = model.parameter_breakdown()
+    q_stats = model.quantization_stats()
+    assert 35_000_000 <= counts["total"] <= 45_000_000
+    assert 0.62 <= float(q_stats["effective_bits_per_param"]) <= 0.65
+
+    # Reject invalid precision combinations loudly (no silent fallbacks per AGENTS.md)
+    bad_sr_fp32 = yaml.safe_load(P1_RUN_A.read_text(encoding="utf-8"))
+    bad_sr_fp32["precision"]["stochastic_rounding"] = True
+    with pytest.raises(ConfigValidationError, match="requires precision.master_dtype='bf16'"):
+        parse_train_config(bad_sr_fp32)
+
+    bad_8bit_bf16 = yaml.safe_load(P1_RUN_C.read_text(encoding="utf-8"))
+    bad_8bit_bf16["training"]["optimizer"] = "adamw8bit"
+    with pytest.raises(ConfigValidationError, match="Phase 2"):
+        parse_train_config(bad_8bit_bf16)
+
+    # Accept master_weights_dtype alias cleanly
+    alias_raw = yaml.safe_load(P1_RUN_C.read_text(encoding="utf-8"))
+    del alias_raw["precision"]["master_dtype"]
+    alias_raw["precision"]["master_weights_dtype"] = "bf16"
+    assert parse_train_config(alias_raw).precision.master_dtype == "bf16"
+
+
+def test_bf16_sr_trainer_end_to_end_and_checkpoint_resume(tmp_path: Path) -> None:
+    """Verify full trainer loop with BF16 master weights + SR, tied weights, and --resume round-trip."""
+    raw = yaml.safe_load(P1_RUN_C.read_text(encoding="utf-8"))
+    raw["precision"]["use_autocast"] = False
+    raw["model"]["vocab_size"] = 256
+    raw["model"]["embed_dim"] = 32
+    raw["model"]["hidden_size"] = 64
+    raw["model"]["num_layers"] = 4
+    raw["model"]["num_heads"] = 4
+    raw["model"]["num_kv_heads"] = 4
+    raw["model"]["intermediate_size"] = 128
+    raw["model"]["max_seq_len"] = 64
+    raw["model"]["mla"] = {
+        "num_heads": 4,
+        "kv_lora_rank": 16,
+        "q_lora_rank": 32,
+        "qk_nope_head_dim": 12,
+        "qk_rope_head_dim": 4,
+        "v_head_dim": 16,
+    }
+    raw["model"]["engram"]["layer_indices"] = [1, 3]
+    raw["model"]["engram"]["table_size"] = 64
+    raw["model"]["engram"]["head_dim"] = 8
+    raw["data"]["context_len"] = 8
+    raw["data"]["target_len"] = 16
+    raw["training"]["device"] = "cpu"
+    raw["training"]["optimizer"] = "adamw"
+    raw["training"]["max_steps"] = 4
+    raw["training"]["batch_size"] = 2
+    raw["training"]["warmup_steps"] = 1
+    raw["checkpoint"]["dir"] = str(tmp_path / "ckpts")
+    raw["checkpoint"]["save_every_steps"] = 2
+    raw["checkpoint"]["resume_from_checkpoint"] = False
+    raw["logging"]["output_dir"] = str(tmp_path / "runs")
+    raw["logging"]["log_every_steps"] = 1
+    raw["generation"] = None
+
+    records = [{"text": "The quick brown fox jumps over the lazy dog. " * 25} for _ in range(12)]
+    tok = _DummyTokenizer()
+
+    cfg1 = parse_train_config(raw)
+    res1 = train_streaming(
+        cfg1, tokenizer_override=tok, records_override=records, stop_at_step=2, verbose=False
+    )
+    assert res1.end_step == 2
+    assert res1.max_checkpoints_on_disk <= 2
+
+    # Resume from step 2 -> 4 and verify BF16 weights + FP32 optimizer states round-trip cleanly
+    raw["checkpoint"]["resume_from_checkpoint"] = True
+    cfg2 = parse_train_config(raw)
+    res2 = train_streaming(cfg2, tokenizer_override=tok, records_override=records, verbose=False)
+    assert res2.start_step == 2
+    assert res2.end_step == 4
+
+    mgr = CheckpointManager(tmp_path / "ckpts", save_total_limit=2)
+    latest = mgr.latest_checkpoint()
+    assert latest is not None
+    payload = torch.load(latest / "checkpoint.pt", map_location="cpu", weights_only=False)
+    assert payload["model_state_dict"]["embed_tokens.weight"].dtype == torch.bfloat16
+    assert payload["model_state_dict"]["layers.1.mlp.gate_proj.weight_a"].dtype == torch.bfloat16
+    first_opt_state = next(iter(payload["optimizer_state_dict"]["state"].values()))
+    assert first_opt_state["exp_avg"].dtype == torch.float32

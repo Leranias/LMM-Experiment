@@ -84,11 +84,12 @@ def main() -> int:
 
         print(f"[Config] Loaded {config_path}")
         print(
-            f"[Config] Precision: master={cfg.precision.master_dtype}, "
+            f"[Config] Precision: master={cfg.precision.master_dtype} "
+            f"(SR={cfg.precision.stochastic_rounding}, opt_state={cfg.precision.optimizer_state_dtype}), "
             f"autocast={cfg.precision.autocast_dtype} (enabled={cfg.precision.use_autocast})"
         )
         print(
-            f"[Config] Backend={cfg.model.mamba_adapter.backend} | "
+            f"[Config] Arch={cfg.model.backend} | Mamba={cfg.model.mamba_adapter.backend} | "
             f"Optimizer={cfg.training.optimizer} | BitLinear={cfg.model.bitlinear.mode} | "
             f"Engram={cfg.model.engram.enabled} | GradCkpt={cfg.training.gradient_checkpointing} | "
             f"Resume={cfg.checkpoint.resume_from_checkpoint} | save_total_limit={cfg.checkpoint.save_total_limit}"

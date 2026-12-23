@@ -1,0 +1,106 @@
+# Phase 1 Low-Precision Benchmark - Run C (Candidate): BF16 Master Weights WITH Stochastic Rounding
+# Proxy model (~39.8M stored / ~61.7M virtual, MLA + 0.638-Bit + Engram) on local RTX 3060 (12 GB)
+# RULE: Never modify hyperparameters, precision, architecture, or backend silently.
+
+seed: 42
+
+precision:
+  master_dtype: bf16              # Run C Candidate: BF16 Master Weights + SR (12 B/param static)
+  autocast_dtype: bf16            # Forward/Backward autocast precision (native on RTX 3060 Ampere)
+  use_autocast: true
+  stochastic_rounding: true       # Unbiased IEEE-754 FP32->BF16 Stochastic Rounding on parameter update
+  optimizer_state_dtype: fp32     # Phase 1 keeps AdamW states in FP32 to isolate master-weight precision
+
+model:
+  backend: "mla"                  # DeepSeek-Style Multi-Head Latent Attention
+  vocab_size: 151936              # Qwen2.5 vocabulary (factorized tied embeddings)
+  embed_dim: 128                  # Factorized tied embeddings (128 <-> 512) -> 19.6M Emb vs 20.2M Body
+  hidden_size: 512
+  num_layers: 12
+  num_heads: 8
+  num_kv_heads: 8
+  intermediate_size: 1536
+  max_seq_len: 512
+  rms_norm_eps: 1.0e-6
+  rope_theta: 10000.0
+  tie_word_embeddings: true
+
+  mla:
+    num_heads: 8
+    kv_lora_rank: 128             # 128 + 16 = 144 vs 1024 full MHA (85.94% KV-cache savings)
+    q_lora_rank: 256
+    qk_nope_head_dim: 48          # 48 + 16 = 64 native FlashAttention-2 head dim
+    qk_rope_head_dim: 16          # Shared unquantized k_rope preserves RoPE frequencies
+    v_head_dim: 64
+
+  bitlinear:
+    enabled: true
+    mode: "lowrank_bitlinear"
+    target_bits: 0.45                   # Inner blocks (1..10): 0.45-Bit LowRankBitLinear
+    edge_blocks_quant_mode: "bitlinear" # Edge blocks (0 & 11): 1.58-Bit BitLinear -> EffBits ~0.638
+    eps: 1.0e-5
+
+  engram:
+    enabled: true
+    layer_indices: [2, 5, 8, 11]
+    table_size: 4096
+    ngram_orders: [2, 3]
+    num_heads: 4
+    head_dim: 32
+    conv_kernel_size: 4
+
+  mamba_adapter:
+    enabled: false
+    backend: "pytorch_ssm"
+    num_layers: 1
+    d_state: 16
+    d_conv: 4
+    expand: 2
+    num_memory_tokens: 1
+
+data:
+  dataset_name: "HuggingFaceFW/fineweb-edu"
+  dataset_config: "sample-10BT"
+  split: "train"
+  text_column: "text"
+  tokenizer_name: "Qwen/Qwen2.5-0.5B"
+  streaming: true                 # HARD RULE: Must always remain true
+  shuffle_buffer_size: 1000
+  context_len: 64
+  target_len: 192
+
+training:
+  device: "cuda"
+  optimizer: "adamw_fused"
+  gradient_checkpointing: false
+  use_liger_cross_entropy: false
+  torch_compile: false
+  learning_rate: 8.0e-4
+  min_learning_rate: 8.0e-5
+  weight_decay: 0.05
+  betas: [0.9, 0.95]
+  grad_clip_norm: 1.0
+  max_steps: 2000                 # ~4.1M tokens in ~10 min on RTX 3060
+  batch_size: 8
+  grad_accum_steps: 1
+  warmup_steps: 100
+  lr_schedule: "cosine"
+
+checkpoint:
+  dir: "checkpoints/p1_40m_bf16_sr"
+  save_every_steps: 1000
+  save_total_limit: 2             # HARD RULE: Must never exceed 2
+  resume_from_checkpoint: false
+
+logging:
+  output_dir: "runs"
+  run_name: "p1_40m_bf16_sr"
+  log_every_steps: 10
+  write_csv: true
+  write_jsonl: true
+
+generation:
+  prompt: "The history of science shows that"
+  max_new_tokens: 60
+  temperature: 0.8
+  top_k: 40

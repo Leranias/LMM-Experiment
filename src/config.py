@@ -17,6 +17,7 @@ import yaml
 
 ALLOWED_MASTER_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}
 ALLOWED_AUTOCAST_DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
+ALLOWED_OPTIMIZER_STATE_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16}
 ALLOWED_BITLINEAR_MODES = {"1.58bit", "1bit", "lowrank_bitlinear", "codebook", "none"}
 ALLOWED_EDGE_QUANT_MODES = {"bitlinear", "1.58bit", "1bit"}
 ALLOWED_MAMBA_BACKENDS = {"pytorch_ssm", "mamba_ssm"}
@@ -43,12 +44,17 @@ class PrecisionConfig:
     master_dtype: str
     autocast_dtype: str
     use_autocast: bool
+    stochastic_rounding: bool = False
+    optimizer_state_dtype: str = "fp32"
 
     def torch_master_dtype(self) -> torch.dtype:
         return ALLOWED_MASTER_DTYPES[self.master_dtype]
 
     def torch_autocast_dtype(self) -> torch.dtype:
         return ALLOWED_AUTOCAST_DTYPES[self.autocast_dtype]
+
+    def torch_optimizer_state_dtype(self) -> torch.dtype:
+        return ALLOWED_OPTIMIZER_STATE_DTYPES[self.optimizer_state_dtype]
 
 
 @dataclass(frozen=True)
@@ -234,9 +240,23 @@ class TrainExperimentConfig:
 
 def _parse_precision(raw: dict[str, Any]) -> PrecisionConfig:
     p_raw = _require(raw, "precision", "root")
-    master_dtype = str(_require(p_raw, "master_dtype", "precision"))
+    if "master_dtype" in p_raw and "master_weights_dtype" in p_raw:
+        if str(p_raw["master_dtype"]) != str(p_raw["master_weights_dtype"]):
+            raise ConfigValidationError(
+                f"Conflicting precision.master_dtype='{p_raw['master_dtype']}' and "
+                f"precision.master_weights_dtype='{p_raw['master_weights_dtype']}'."
+            )
+        master_dtype = str(p_raw["master_dtype"])
+    elif "master_weights_dtype" in p_raw:
+        master_dtype = str(p_raw["master_weights_dtype"])
+    else:
+        master_dtype = str(_require(p_raw, "master_dtype", "precision"))
+
     autocast_dtype = str(_require(p_raw, "autocast_dtype", "precision"))
     use_autocast = bool(_require(p_raw, "use_autocast", "precision"))
+    stochastic_rounding = bool(p_raw.get("stochastic_rounding", False))
+    optimizer_state_dtype = str(p_raw.get("optimizer_state_dtype", "fp32"))
+
     if master_dtype not in ALLOWED_MASTER_DTYPES:
         raise ConfigValidationError(
             f"Invalid precision.master_dtype='{master_dtype}'. Allowed: {sorted(ALLOWED_MASTER_DTYPES)}"
@@ -245,10 +265,27 @@ def _parse_precision(raw: dict[str, Any]) -> PrecisionConfig:
         raise ConfigValidationError(
             f"Invalid precision.autocast_dtype='{autocast_dtype}'. Allowed: {sorted(ALLOWED_AUTOCAST_DTYPES)}"
         )
+    if optimizer_state_dtype not in ALLOWED_OPTIMIZER_STATE_DTYPES:
+        raise ConfigValidationError(
+            f"Invalid precision.optimizer_state_dtype='{optimizer_state_dtype}'. "
+            f"Allowed: {sorted(ALLOWED_OPTIMIZER_STATE_DTYPES)}"
+        )
+    if stochastic_rounding and master_dtype != "bf16":
+        raise ConfigValidationError(
+            f"Invalid config: precision.stochastic_rounding=true requires precision.master_dtype='bf16', "
+            f"got master_dtype='{master_dtype}'. Refusing silent no-op per AGENTS.md."
+        )
+    if optimizer_state_dtype != "fp32" and master_dtype != "bf16":
+        raise ConfigValidationError(
+            f"Invalid config: precision.optimizer_state_dtype='{optimizer_state_dtype}' requires "
+            f"precision.master_dtype='bf16', got master_dtype='{master_dtype}'."
+        )
     return PrecisionConfig(
         master_dtype=master_dtype,
         autocast_dtype=autocast_dtype,
         use_autocast=use_autocast,
+        stochastic_rounding=stochastic_rounding,
+        optimizer_state_dtype=optimizer_state_dtype,
     )
 
 
@@ -505,6 +542,11 @@ def parse_config(raw: dict[str, Any]) -> ExperimentConfig:
         raise ConfigValidationError(
             f"Invalid training.optimizer='{optimizer}'. Allowed: {sorted(ALLOWED_OPTIMIZERS)}"
         )
+    if precision.master_dtype == "bf16" and optimizer == "adamw8bit":
+        raise ConfigValidationError(
+            "Invalid config: precision.master_dtype='bf16' with training.optimizer='adamw8bit' "
+            "is not supported yet (8-bit optimizer states + SR are scheduled for Phase 2)."
+        )
     betas_raw = _require(t_raw, "betas", "training")
     if not isinstance(betas_raw, (list, tuple)) or len(betas_raw) != 2:
         raise ConfigValidationError("training.betas must be a 2-element list [beta1, beta2].")
@@ -597,6 +639,11 @@ def parse_train_config(raw: dict[str, Any]) -> TrainExperimentConfig:
     if optimizer not in ALLOWED_OPTIMIZERS:
         raise ConfigValidationError(
             f"Invalid training.optimizer='{optimizer}'. Allowed: {sorted(ALLOWED_OPTIMIZERS)}"
+        )
+    if precision.master_dtype == "bf16" and optimizer == "adamw8bit":
+        raise ConfigValidationError(
+            "Invalid config: precision.master_dtype='bf16' with training.optimizer='adamw8bit' "
+            "is not supported yet (8-bit optimizer states + SR are scheduled for Phase 2)."
         )
     lr_schedule = str(_require(t_raw, "lr_schedule", "training"))
     if lr_schedule not in ALLOWED_LR_SCHEDULES:
