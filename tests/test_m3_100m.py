@@ -360,3 +360,37 @@ def test_edge_blocks_quant_mode_layer_assignment_effbits_and_forward_backward() 
         wb = small_model.layers[idx].attn.q_proj.weight_b
         assert wa.grad is not None and torch.isfinite(wa.grad).all() and wa.grad.abs().sum().item() > 0.0
         assert wb.grad is not None and torch.isfinite(wb.grad).all() and wb.grad.abs().sum().item() > 0.0
+
+
+def test_edge1bit_mid05bit_colab_config_parity_and_effbits() -> None:
+    from dataclasses import replace
+
+    edge025 = load_train_config(ROOT_DIR / "configs" / "m3_100m_edge1bit_colab.yaml")
+    edge050 = load_train_config(ROOT_DIR / "configs" / "m3_100m_edge1bit_mid05bit_colab.yaml")
+
+    assert edge050.seed == edge025.seed
+    assert edge050.precision == edge025.precision
+    assert edge050.data == edge025.data
+    assert edge050.generation == edge025.generation
+    assert edge050.model.engram == edge025.model.engram
+    assert edge050.model.mamba_adapter == edge025.model.mamba_adapter
+    assert edge050.model.bitlinear.mode == "lowrank_bitlinear"
+    assert edge050.model.bitlinear.target_bits == 0.50
+    assert edge050.model.bitlinear.edge_blocks_quant_mode == "bitlinear"
+    assert edge050.training == replace(edge025.training, gradient_checkpointing=False)
+    assert edge050.checkpoint.save_total_limit == 2
+    assert edge050.checkpoint.dir == "/content/drive/MyDrive/LMM_Experiment/checkpoints/m3_100m_edge1bit_mid05bit"
+    assert edge050.logging.output_dir == "/content/drive/MyDrive/LMM_Experiment/runs"
+    assert edge050.logging.run_name == "m3_100m_edge1bit_mid05bit"
+
+    dry_model_cfg = replace(
+        edge050.model,
+        mamba_adapter=replace(edge050.model.mamba_adapter, backend="pytorch_ssm"),
+    )
+    model = HybridBitMambaEngramModel(dry_model_cfg)
+    q_stats = model.quantization_stats()
+    assert q_stats["mode"] == "lowrank_bitlinear+edge_bitlinear"
+    assert q_stats["bitlinear_layers"] == 14
+    assert q_stats["lowrank_layers"] == 98
+    assert 0.63 <= float(q_stats["effective_bits_per_param"]) <= 0.64
+    assert q_stats["effective_bits_per_param"] == q_stats["amortized_bits_per_param"]
