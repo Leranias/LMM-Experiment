@@ -53,9 +53,12 @@ def inspect_config(config_path: str, local_ssm_dryrun: bool = False) -> None:
 
     print(f"\n=== Dry-Run Inspection: {config_path} ===")
     print(f"Run Name:                {cfg.logging.run_name}")
+    print(f"Architecture Backend:    {model_cfg.backend}")
     print(f"Linear Mode:             {q_stats['mode']} (bitlinear.enabled={model_cfg.bitlinear.enabled})")
     print(f"Engram Enabled:          {model_cfg.engram.enabled}")
     print(f"Mamba Enabled:           {model_cfg.mamba_adapter.enabled} (config backend={cfg.model.mamba_adapter.backend})")
+    if q_stats.get("mla_kv_cache_reduction_pct") is not None:
+        print(f"MLA KV-Cache Savings:    {q_stats['mla_kv_cache_reduction_pct']:.2f}% vs. full MHA")
     print(f"Grad Checkpointing:      {cfg.training.gradient_checkpointing}")
     print(f"Total Stored Params:     {total_params:,} ({total_params / 1e6:.3f}M)")
     print(f"  - Embeddings & Head:   {counts['embeddings_and_head']:,} ({counts['embeddings_and_head'] / 1e6:.3f}M)")

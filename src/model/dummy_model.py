@@ -23,7 +23,23 @@ from src.config import ModelConfig
 from .bitlinear import BitLinear, RMSNorm
 from .engram import EngramTable
 from .mamba_adapter import MambaContextAdapter
+from .mla import MLAKVCache, MultiHeadLatentAttention
 from .sub1bit import TERNARY_BITS, CodebookLinear, LowRankBitLinear
+
+QUANTIZED_LINEAR_PROJ_NAMES = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "w_dq",
+    "w_uq",
+    "w_dkv",
+    "w_ukv",
+    "w_o",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+)
 
 
 def _build_linear(
@@ -181,17 +197,34 @@ class SwiGLUMLP(nn.Module):
 
 
 class HybridTransformerBlock(nn.Module):
-    """Single Transformer block with optional gated EngramTable injection."""
+    """Single Transformer block supporting either GQA or DeepSeek-style MLA + optional EngramTable."""
 
     def __init__(self, cfg: ModelConfig, layer_idx: int) -> None:
         super().__init__()
         self.layer_idx = layer_idx
+        self.is_mla = cfg.backend == "mla"
         is_edge_block = (layer_idx == 0) or (layer_idx == cfg.num_layers - 1)
         block_mode_override = (
             cfg.bitlinear.edge_blocks_quant_mode if is_edge_block else None
         )
         self.input_norm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
-        self.attn = GroupedQueryAttention(cfg, mode_override=block_mode_override)
+        if self.is_mla:
+            assert cfg.mla is not None
+            self.attn: nn.Module = MultiHeadLatentAttention(
+                hidden_size=cfg.hidden_size,
+                num_heads=cfg.mla.num_heads,
+                kv_lora_rank=cfg.mla.kv_lora_rank,
+                q_lora_rank=cfg.mla.q_lora_rank,
+                qk_nope_head_dim=cfg.mla.qk_nope_head_dim,
+                qk_rope_head_dim=cfg.mla.qk_rope_head_dim,
+                v_head_dim=cfg.mla.v_head_dim,
+                rms_norm_eps=cfg.rms_norm_eps,
+                linear_builder=lambda in_f, out_f: _build_linear(
+                    in_f, out_f, cfg, mode_override=block_mode_override
+                ),
+            )
+        else:
+            self.attn = GroupedQueryAttention(cfg, mode_override=block_mode_override)
         self.post_attn_norm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
         self.mlp = SwiGLUMLP(cfg, mode_override=block_mode_override)
 
@@ -216,7 +249,11 @@ class HybridTransformerBlock(nn.Module):
         input_ids: torch.Tensor,
         mem_len: int,
     ) -> torch.Tensor:
-        x = x + self.attn(self.input_norm(x), cos, sin)
+        if self.is_mla:
+            attn_out, _ = self.attn(self.input_norm(x), cos, sin, past_kv=None, use_cache=False)
+            x = x + attn_out
+        else:
+            x = x + self.attn(self.input_norm(x), cos, sin)
 
         if self.engram is not None:
             if mem_len > 0:
@@ -229,6 +266,34 @@ class HybridTransformerBlock(nn.Module):
 
         x = x + self.mlp(self.post_attn_norm(x))
         return x
+
+    def forward_cached(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        full_input_ids: torch.Tensor,
+        past_kv: MLAKVCache | None,
+        past_engram_conv: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, MLAKVCache, torch.Tensor | None]:
+        """Incremental MLA forward storing ONLY compressed (c_kv, k_rope) + Engram conv tail."""
+        if not self.is_mla:
+            raise RuntimeError("forward_cached is only supported for backend='mla' blocks.")
+        attn_out, present_kv = self.attn(
+            self.input_norm(x), cos, sin, past_kv=past_kv, use_cache=True
+        )
+        assert present_kv is not None
+        x = x + attn_out
+
+        new_engram_conv: torch.Tensor | None = None
+        if self.engram is not None:
+            eng_delta, new_engram_conv = self.engram.forward_with_cache(
+                x, full_input_ids=full_input_ids, past_conv_state=past_engram_conv
+            )
+            x = x + eng_delta
+
+        x = x + self.mlp(self.post_attn_norm(x))
+        return x, present_kv, new_engram_conv
 
 
 def _try_build_liger_ce(ignore_index: int = -100) -> Any | None:
@@ -273,13 +338,18 @@ class DummyQwenHybridModel(nn.Module):
             self.embed_in_proj = None
             self.embed_out_proj = None
 
+        rope_head_dim = (
+            cfg.mla.qk_rope_head_dim
+            if (cfg.backend == "mla" and cfg.mla is not None)
+            else (cfg.hidden_size // cfg.num_heads)
+        )
         self.rotary = RotaryEmbedding(
-            head_dim=cfg.hidden_size // cfg.num_heads,
+            head_dim=rope_head_dim,
             max_seq_len=cfg.max_seq_len,
             theta=cfg.rope_theta,
         )
 
-        if cfg.mamba_adapter.enabled:
+        if cfg.backend != "mla" and cfg.mamba_adapter.enabled:
             self.mamba_adapter: MambaContextAdapter | None = MambaContextAdapter(
                 hidden_size=cfg.hidden_size,
                 num_layers=cfg.mamba_adapter.num_layers,
@@ -426,7 +496,7 @@ class DummyQwenHybridModel(nn.Module):
                 counts["engram"] += n
             elif "mamba_adapter" in name:
                 counts["mamba_adapter"] += n
-            elif any(k in name for k in ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")):
+            elif any(k in name for k in QUANTIZED_LINEAR_PROJ_NAMES):
                 counts["bitlinear"] += n
             elif name.startswith(("embed_tokens", "lm_head", "embed_in_proj", "embed_out_proj")):
                 counts["embeddings_and_head"] += n
@@ -481,11 +551,20 @@ class DummyQwenHybridModel(nn.Module):
             else:
                 mode_label = self.cfg.bitlinear.mode
 
+        mla_modules = [m for m in self.modules() if isinstance(m, MultiHeadLatentAttention)]
+        mla_kv_reduction_pct = (
+            round(mla_modules[0].kv_cache_reduction_ratio() * 100.0, 2)
+            if mla_modules
+            else None
+        )
+
         stats: dict[str, float | int | str | None] = {
+            "architecture_backend": self.cfg.backend,
             "mode": mode_label,
             "edge_blocks_quant_mode": self.cfg.bitlinear.edge_blocks_quant_mode,
             "bitlinear_layers": bitlinear_layer_count,
             "lowrank_layers": lowrank_layer_count,
+            "mla_kv_cache_reduction_pct": mla_kv_reduction_pct,
             "virtual_linear_params": total_virtual,
             "virtual_total_params": virtual_total,
             "effective_bits_per_param": round(eff_bits, 4),
@@ -534,20 +613,31 @@ class DummyQwenHybridModel(nn.Module):
         return_logits: bool | None = None,
     ) -> dict[str, torch.Tensor]:
         """Forward pass returning optional logits, optional next-token CE loss, and optional aux loss."""
-        tok_embeds = self._embed_ids(input_ids)
-
-        if self.mamba_adapter is not None:
-            if context_ids is None:
-                raise ValueError(
-                    "mamba_adapter is enabled in config, so context_ids must be provided."
-                )
-            ctx_embeds = self._embed_ids(context_ids)
-            mem_prefix = self.mamba_adapter(ctx_embeds)
-            mem_len = mem_prefix.shape[1]
-            hidden = torch.cat([mem_prefix, tok_embeds], dim=1)
+        if self.cfg.backend == "mla":
+            if context_ids is not None:
+                prefix_len = context_ids.shape[1]
+                block_input_ids = torch.cat([context_ids, input_ids], dim=1)
+            else:
+                prefix_len = 0
+                block_input_ids = input_ids
+            hidden = self._embed_ids(block_input_ids)
+            block_mem_len = 0
         else:
-            mem_len = 0
-            hidden = tok_embeds
+            tok_embeds = self._embed_ids(input_ids)
+            if self.mamba_adapter is not None:
+                if context_ids is None:
+                    raise ValueError(
+                        "mamba_adapter is enabled in config, so context_ids must be provided."
+                    )
+                ctx_embeds = self._embed_ids(context_ids)
+                mem_prefix = self.mamba_adapter(ctx_embeds)
+                prefix_len = mem_prefix.shape[1]
+                hidden = torch.cat([mem_prefix, tok_embeds], dim=1)
+            else:
+                prefix_len = 0
+                hidden = tok_embeds
+            block_input_ids = input_ids
+            block_mem_len = prefix_len
 
         total_len = hidden.shape[1]
         if total_len > self.cfg.max_seq_len:
@@ -563,16 +653,18 @@ class DummyQwenHybridModel(nn.Module):
                     hidden,
                     cos,
                     sin,
-                    input_ids,
-                    mem_len,
+                    block_input_ids,
+                    block_mem_len,
                     use_reentrant=False,
                 )
             else:
-                hidden = layer(hidden, cos, sin, input_ids=input_ids, mem_len=mem_len)
+                hidden = layer(
+                    hidden, cos, sin, input_ids=block_input_ids, mem_len=block_mem_len
+                )
 
         hidden = self.norm(hidden)
-        # Window masking: strip Mamba context-memory prefix so loss aligns 1:1 with target input_ids
-        target_hidden = hidden[:, mem_len:, :] if mem_len > 0 else hidden
+        # Window masking: strip Mamba memory prefix or MLA context prefix so loss aligns 1:1 with target input_ids
+        target_hidden = hidden[:, prefix_len:, :] if prefix_len > 0 else hidden
         if self.embed_out_proj is not None:
             target_hidden = self.embed_out_proj(target_hidden)
 
@@ -615,6 +707,51 @@ class DummyQwenHybridModel(nn.Module):
             out["loss"] = loss
         return out
 
+    def forward_with_kv_cache(
+        self,
+        step_input_ids: torch.Tensor,
+        full_input_ids: torch.Tensor,
+        kv_caches: list[MLAKVCache | None] | None = None,
+        engram_caches: list[torch.Tensor | None] | None = None,
+    ) -> tuple[torch.Tensor, list[MLAKVCache], list[torch.Tensor | None]]:
+        """Run one MLA prefill or single-token decode step storing ONLY compressed (c_kv, k_rope) caches."""
+        if self.cfg.backend != "mla":
+            raise ValueError("forward_with_kv_cache requires model.backend == 'mla'.")
+
+        num_layers = len(self.layers)
+        past_kvs = kv_caches if kv_caches is not None else [None] * num_layers
+        past_engrams = engram_caches if engram_caches is not None else [None] * num_layers
+
+        past_len = past_kvs[0][0].shape[1] if past_kvs[0] is not None else 0
+        total_len = past_len + step_input_ids.shape[1]
+        if total_len > self.cfg.max_seq_len:
+            raise ValueError(
+                f"Cached sequence length ({total_len}) exceeds model.max_seq_len ({self.cfg.max_seq_len})."
+            )
+
+        hidden = self._embed_ids(step_input_ids)
+        cos, sin = self.rotary(total_len, dtype=hidden.dtype)
+
+        new_kvs: list[MLAKVCache] = []
+        new_engrams: list[torch.Tensor | None] = []
+        for idx, layer in enumerate(self.layers):
+            hidden, present_kv, new_eng = layer.forward_cached(
+                hidden,
+                cos,
+                sin,
+                full_input_ids=full_input_ids,
+                past_kv=past_kvs[idx],
+                past_engram_conv=past_engrams[idx],
+            )
+            new_kvs.append(present_kv)
+            new_engrams.append(new_eng)
+
+        hidden = self.norm(hidden)
+        if self.embed_out_proj is not None:
+            hidden = self.embed_out_proj(hidden)
+        logits = self.lm_head(hidden)
+        return logits, new_kvs, new_engrams
+
     @torch.no_grad()
     def generate(
         self,
@@ -625,12 +762,19 @@ class DummyQwenHybridModel(nn.Module):
         eos_token_id: int | None = None,
         autocast_dtype: torch.dtype | None = None,
         seed: int | None = None,
+        use_cache: bool | None = None,
     ) -> torch.Tensor:
         """Autoregressively generate up to max_new_tokens from prompt_ids of shape (1, P)."""
         if prompt_ids.ndim != 2 or prompt_ids.shape[0] != 1:
             raise ValueError(f"Expected prompt_ids of shape (1, P), got {tuple(prompt_ids.shape)}")
         if max_new_tokens < 1:
             return prompt_ids.clone()
+
+        effective_use_cache = (
+            (self.cfg.backend == "mla") if use_cache is None else bool(use_cache)
+        )
+        if effective_use_cache and self.cfg.backend != "mla":
+            raise ValueError("KV-cache generation is only supported when model.backend == 'mla'.")
 
         was_training = self.training
         self.eval()
@@ -647,36 +791,61 @@ class DummyQwenHybridModel(nn.Module):
         set_stance = getattr(torch.compiler, "set_stance", None)
         stance_ctx = set_stance("force_eager") if callable(set_stance) else nullcontext()
 
+        def _sample_next_token(next_logits_fp32: torch.Tensor) -> torch.Tensor:
+            if temperature <= 0.0:
+                return next_logits_fp32.argmax(dim=-1, keepdim=True)
+            scaled = next_logits_fp32 / temperature
+            if top_k > 0 and top_k < scaled.shape[-1]:
+                top_vals, _ = torch.topk(scaled, top_k, dim=-1)
+                scaled = scaled.masked_fill(scaled < top_vals[:, -1:], float("-inf"))
+            probs = F.softmax(scaled, dim=-1)
+            return torch.multinomial(probs, num_samples=1, generator=gen)
+
         try:
             with stance_ctx:
-                for _ in range(max_new_tokens):
-                    cur_input = (
-                        generated[:, -max_tok_window:]
-                        if generated.shape[1] > max_tok_window
-                        else generated
-                    )
-                    amp_ctx = (
-                        torch.amp.autocast(device_type=device.type, dtype=autocast_dtype)
-                        if autocast_dtype is not None
-                        else nullcontext()
-                    )
-                    with amp_ctx:
-                        out = self.forward(input_ids=cur_input, context_ids=ctx_ids)
+                if effective_use_cache and (prompt_ids.shape[1] + max_new_tokens <= self.cfg.max_seq_len):
+                    kv_caches: list[MLAKVCache | None] | None = None
+                    engram_caches: list[torch.Tensor | None] | None = None
+                    step_ids = generated
 
-                    next_logits = out["logits"][:, -1, :].float()
-                    if temperature <= 0.0:
-                        next_token = next_logits.argmax(dim=-1, keepdim=True)
-                    else:
-                        scaled = next_logits / temperature
-                        if top_k > 0 and top_k < scaled.shape[-1]:
-                            top_vals, _ = torch.topk(scaled, top_k, dim=-1)
-                            scaled = scaled.masked_fill(scaled < top_vals[:, -1:], float("-inf"))
-                        probs = F.softmax(scaled, dim=-1)
-                        next_token = torch.multinomial(probs, num_samples=1, generator=gen)
+                    for _ in range(max_new_tokens):
+                        amp_ctx = (
+                            torch.amp.autocast(device_type=device.type, dtype=autocast_dtype)
+                            if autocast_dtype is not None
+                            else nullcontext()
+                        )
+                        with amp_ctx:
+                            step_logits, kv_caches_out, engram_caches = self.forward_with_kv_cache(
+                                step_input_ids=step_ids,
+                                full_input_ids=generated,
+                                kv_caches=kv_caches,
+                                engram_caches=engram_caches,
+                            )
+                        kv_caches = list(kv_caches_out)
+                        next_token = _sample_next_token(step_logits[:, -1, :].float())
+                        generated = torch.cat([generated, next_token], dim=1)
+                        step_ids = next_token
+                        if eos_token_id is not None and int(next_token.item()) == eos_token_id:
+                            break
+                else:
+                    for _ in range(max_new_tokens):
+                        cur_input = (
+                            generated[:, -max_tok_window:]
+                            if generated.shape[1] > max_tok_window
+                            else generated
+                        )
+                        amp_ctx = (
+                            torch.amp.autocast(device_type=device.type, dtype=autocast_dtype)
+                            if autocast_dtype is not None
+                            else nullcontext()
+                        )
+                        with amp_ctx:
+                            out = self.forward(input_ids=cur_input, context_ids=ctx_ids)
 
-                    generated = torch.cat([generated, next_token], dim=1)
-                    if eos_token_id is not None and int(next_token.item()) == eos_token_id:
-                        break
+                        next_token = _sample_next_token(out["logits"][:, -1, :].float())
+                        generated = torch.cat([generated, next_token], dim=1)
+                        if eos_token_id is not None and int(next_token.item()) == eos_token_id:
+                            break
         finally:
             self.train(was_training)
 

@@ -146,12 +146,12 @@ class EngramTable(nn.Module):
 
         return torch.stack(all_indices, dim=-1).to(device)
 
-    def forward(self, hidden_states: torch.Tensor, input_ids: torch.Tensor) -> torch.Tensor:
-        """Return gated Engram residual update of shape (B, T, hidden_size)."""
+    def _compute_gated_values(
+        self,
+        hidden_states: torch.Tensor,
+        indices: torch.Tensor,
+    ) -> torch.Tensor:
         bsz, seq_len, _ = hidden_states.shape
-        indices = self.compute_hash_indices(input_ids)  # (B, T, num_tables)
-
-        # Lookup and concatenate multi-head N-gram embeddings
         emb = self.embeddings(indices).reshape(bsz, seq_len, self.engram_dim)
         if not torch.is_autocast_enabled() and emb.dtype != hidden_states.dtype:
             emb = emb.to(hidden_states.dtype)
@@ -165,7 +165,12 @@ class EngramTable(nn.Module):
         # Context-aware scalar gate alpha in (0, 1) computed in FP32 for numerical stability
         dot = (q_norm.float() * k_norm.float()).sum(dim=-1, keepdim=True)
         gate = torch.sigmoid(dot / math.sqrt(self.hidden_size)).to(v.dtype)
-        gated_v = gate * v
+        return gate * v
+
+    def forward(self, hidden_states: torch.Tensor, input_ids: torch.Tensor) -> torch.Tensor:
+        """Return gated Engram residual update of shape (B, T, hidden_size)."""
+        indices = self.compute_hash_indices(input_ids)  # (B, T, num_tables)
+        gated_v = self._compute_gated_values(hidden_states, indices)
 
         # Strictly causal left-padded depthwise Conv1d refinement
         conv_in = self.conv_norm(gated_v).transpose(1, 2)  # (B, D, T)
@@ -173,3 +178,51 @@ class EngramTable(nn.Module):
         conv_out = F.silu(self.conv(conv_in)).transpose(1, 2)  # (B, T, D)
 
         return gated_v + conv_out
+
+    def forward_with_cache(
+        self,
+        hidden_states: torch.Tensor,
+        full_input_ids: torch.Tensor,
+        past_conv_state: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Causal cached step matching uncached forward() 1:1 during autoregressive generation.
+
+        Args:
+            hidden_states: (B, P, D) on prefill or (B, 1, D) on single-token decode.
+            full_input_ids: All token IDs generated so far (B, L_so_far), used to extract exact N-gram hashes.
+            past_conv_state: Previous (B, D, conv_kernel_size - 1) conv input tail, or None on prefill.
+        """
+        step_len = hidden_states.shape[1]
+        max_order = max(self.ngram_orders)
+        pad_len = self.conv_kernel_size - 1
+
+        if past_conv_state is None:
+            indices = self.compute_hash_indices(full_input_ids)
+            gated_v = self._compute_gated_values(hidden_states, indices)
+            conv_raw = self.conv_norm(gated_v).transpose(1, 2)  # (B, D, P)
+            conv_in = F.pad(conv_raw, (pad_len, 0))
+            new_state = (
+                conv_in[:, :, -pad_len:].detach()
+                if pad_len > 0
+                else conv_in[:, :, :0].detach()
+            )
+            conv_out = F.silu(self.conv(conv_in)).transpose(1, 2)
+            return gated_v + conv_out, new_state
+
+        # Incremental decode step(s): slice minimum tail of full_input_ids needed for exact N-gram hashing
+        keep_tokens = step_len + max_order - 1
+        if full_input_ids.shape[1] > keep_tokens:
+            recent_ids = full_input_ids[:, -keep_tokens:]
+        else:
+            recent_ids = full_input_ids
+        indices = self.compute_hash_indices(recent_ids)[:, -step_len:, :]
+        gated_v = self._compute_gated_values(hidden_states, indices)
+        conv_raw = self.conv_norm(gated_v).transpose(1, 2)  # (B, D, step_len)
+        if pad_len > 0:
+            conv_in = torch.cat([past_conv_state.to(conv_raw.dtype), conv_raw], dim=2)
+            new_state = conv_in[:, :, -pad_len:].detach()
+        else:
+            conv_in = conv_raw
+            new_state = conv_raw[:, :, :0].detach()
+        conv_out = F.silu(self.conv(conv_in)).transpose(1, 2)
+        return gated_v + conv_out, new_state

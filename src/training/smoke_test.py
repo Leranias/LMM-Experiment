@@ -21,7 +21,7 @@ import torch
 import torch.nn as nn
 
 from src.config import ExperimentConfig
-from src.model.dummy_model import DummyQwenHybridModel
+from src.model.dummy_model import DummyQwenHybridModel, QUANTIZED_LINEAR_PROJ_NAMES
 from src.training.checkpoint import CheckpointManager
 
 
@@ -95,10 +95,7 @@ def _classify_param(name: str) -> str:
         return "engram"
     if "mamba_adapter" in name:
         return "mamba_adapter"
-    if any(
-        k in name
-        for k in ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
-    ):
+    if any(k in name for k in QUANTIZED_LINEAR_PROJ_NAMES):
         return "bitlinear"
     return "backbone_other"
 

@@ -28,7 +28,7 @@ from src.data.streaming import (
     load_qwen_tokenizer,
     open_streaming_text_source,
 )
-from src.model.dummy_model import DummyQwenHybridModel
+from src.model.dummy_model import DummyQwenHybridModel, QUANTIZED_LINEAR_PROJ_NAMES
 from src.training.checkpoint import CheckpointManager, unwrap_model
 from src.training.metrics import BaselineMetricsLogger, StepMetrics
 
@@ -126,10 +126,7 @@ def _classify_param(name: str) -> str:
         return "engram"
     if "mamba_adapter" in name:
         return "mamba_adapter"
-    if any(
-        k in name
-        for k in ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
-    ):
+    if any(k in name for k in QUANTIZED_LINEAR_PROJ_NAMES):
         return "bitlinear"
     return "other"
 
@@ -224,12 +221,21 @@ def train_streaming(
             print(f"[Resume] No checkpoint found in {cfg.checkpoint.dir}; starting fresh at step 0.")
 
     compiled_submodules = 0
+    compile_mode_desc = "off"
     if cfg.training.torch_compile:
-        compiled_submodules = raw_model.compile_quantized_modules(dynamic=False)
-        compile_active = compiled_submodules > 0
+        if cfg.model.backend == "mla":
+            # MLA has zero mamba_ssm custom C++ kernel graph breaks, so full-model static compile works cleanly
+            model: nn.Module = torch.compile(raw_model, fullgraph=False, dynamic=False)  # type: ignore[assignment]
+            compile_active = True
+            compile_mode_desc = "full_model_mla, dynamic=False"
+        else:
+            compiled_submodules = raw_model.compile_quantized_modules(dynamic=False)
+            compile_active = compiled_submodules > 0
+            compile_mode_desc = f"submodules={compiled_submodules}, dynamic=False"
+            model = raw_model
     else:
         compile_active = False
-    model: nn.Module = raw_model
+        model = raw_model
 
     # Load tokenizer & streaming source (injectable for offline unit tests)
     tokenizer = (
@@ -291,9 +297,9 @@ def train_streaming(
             f"| Engram={'ON' if cfg.model.engram.enabled else 'OFF'}"
         )
         print(
-            f"[Speed] Opt={cfg.training.optimizer} | LigerCE={liger_active} "
-            f"(req={cfg.training.use_liger_cross_entropy}) | "
-            f"Compile={compile_active} (submodules={compiled_submodules}, dynamic=False) | "
+            f"[Speed] Arch={cfg.model.backend} | Opt={cfg.training.optimizer} | "
+            f"LigerCE={liger_active} (req={cfg.training.use_liger_cross_entropy}) | "
+            f"Compile={compile_active} ({compile_mode_desc}) | "
             f"MatmulPrec={torch.get_float32_matmul_precision()}"
         )
         print(
@@ -328,9 +334,14 @@ def train_streaming(
                 else nullcontext()
             )
             with amp_ctx:
+                use_ctx = (
+                    context_ids
+                    if (cfg.model.backend == "mla" or cfg.model.mamba_adapter.enabled)
+                    else None
+                )
                 out = model(
                     input_ids=target_ids,
-                    context_ids=context_ids if cfg.model.mamba_adapter.enabled else None,
+                    context_ids=use_ctx,
                     labels=target_ids,
                 )
                 raw_loss = out["loss"]

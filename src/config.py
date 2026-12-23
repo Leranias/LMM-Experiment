@@ -20,6 +20,7 @@ ALLOWED_AUTOCAST_DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32"
 ALLOWED_BITLINEAR_MODES = {"1.58bit", "1bit", "lowrank_bitlinear", "codebook", "none"}
 ALLOWED_EDGE_QUANT_MODES = {"bitlinear", "1.58bit", "1bit"}
 ALLOWED_MAMBA_BACKENDS = {"pytorch_ssm", "mamba_ssm"}
+ALLOWED_MODEL_BACKENDS = {"hybrid_mamba", "mla"}
 ALLOWED_OPTIMIZERS = {"adamw", "adamw8bit", "adamw_fused"}
 ALLOWED_LR_SCHEDULES = {"cosine", "constant"}
 MAX_SAVE_TOTAL_LIMIT = 2
@@ -88,6 +89,18 @@ class MambaAdapterConfig:
 
 
 @dataclass(frozen=True)
+class MLAConfig:
+    """DeepSeek-style Multi-Head Latent Attention configuration (M4 branch)."""
+
+    kv_lora_rank: int
+    q_lora_rank: int
+    qk_nope_head_dim: int
+    qk_rope_head_dim: int
+    v_head_dim: int
+    num_heads: int
+
+
+@dataclass(frozen=True)
 class ModelConfig:
     vocab_size: int
     hidden_size: int
@@ -103,6 +116,8 @@ class ModelConfig:
     engram: EngramConfig
     mamba_adapter: MambaAdapterConfig
     embed_dim: int | None = None
+    backend: str = "hybrid_mamba"
+    mla: MLAConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -239,11 +254,20 @@ def _parse_precision(raw: dict[str, Any]) -> PrecisionConfig:
 
 def _parse_model(raw: dict[str, Any]) -> ModelConfig:
     m_raw = _require(raw, "model", "root")
+    model_backend = str(m_raw.get("backend", "hybrid_mamba"))
+    if model_backend not in ALLOWED_MODEL_BACKENDS:
+        raise ConfigValidationError(
+            f"Invalid model.backend='{model_backend}'. Allowed: {sorted(ALLOWED_MODEL_BACKENDS)}"
+        )
+
     vocab_size = int(_require(m_raw, "vocab_size", "model"))
     hidden_size = int(_require(m_raw, "hidden_size", "model"))
     num_layers = int(_require(m_raw, "num_layers", "model"))
     num_heads = int(_require(m_raw, "num_heads", "model"))
-    num_kv_heads = int(_require(m_raw, "num_kv_heads", "model"))
+    if model_backend == "mla" and "num_kv_heads" not in m_raw:
+        num_kv_heads = num_heads
+    else:
+        num_kv_heads = int(_require(m_raw, "num_kv_heads", "model"))
     intermediate_size = int(_require(m_raw, "intermediate_size", "model"))
     max_seq_len = int(_require(m_raw, "max_seq_len", "model"))
     rms_norm_eps = float(_require(m_raw, "rms_norm_eps", "model"))
@@ -254,17 +278,47 @@ def _parse_model(raw: dict[str, Any]) -> ModelConfig:
     if embed_dim is not None and embed_dim < 1:
         raise ConfigValidationError(f"model.embed_dim ({embed_dim}) must be >= 1.")
 
-    if hidden_size % num_heads != 0:
-        raise ConfigValidationError(
-            f"model.hidden_size ({hidden_size}) must be divisible by model.num_heads ({num_heads})."
+    mla_cfg: MLAConfig | None = None
+    if model_backend == "hybrid_mamba":
+        if hidden_size % num_heads != 0:
+            raise ConfigValidationError(
+                f"model.hidden_size ({hidden_size}) must be divisible by model.num_heads ({num_heads})."
+            )
+        if num_heads % num_kv_heads != 0:
+            raise ConfigValidationError(
+                f"model.num_heads ({num_heads}) must be divisible by model.num_kv_heads ({num_kv_heads})."
+            )
+        head_dim = hidden_size // num_heads
+        if head_dim % 2 != 0:
+            raise ConfigValidationError(f"Attention head_dim ({head_dim}) must be even for RoPE.")
+    else:
+        mla_raw = _require(m_raw, "mla", "model")
+        mla_num_heads = int(mla_raw.get("num_heads", num_heads))
+        if mla_num_heads != num_heads or mla_num_heads < 1:
+            raise ConfigValidationError(
+                f"model.mla.num_heads ({mla_num_heads}) must match model.num_heads ({num_heads}) and be >= 1."
+            )
+        kv_lora_rank = int(_require(mla_raw, "kv_lora_rank", "model.mla"))
+        q_lora_rank = int(_require(mla_raw, "q_lora_rank", "model.mla"))
+        qk_nope_head_dim = int(_require(mla_raw, "qk_nope_head_dim", "model.mla"))
+        qk_rope_head_dim = int(_require(mla_raw, "qk_rope_head_dim", "model.mla"))
+        v_head_dim = int(_require(mla_raw, "v_head_dim", "model.mla"))
+        if kv_lora_rank < 1 or q_lora_rank < 1 or qk_nope_head_dim < 1 or v_head_dim < 1:
+            raise ConfigValidationError(
+                "MLA ranks and head dims (kv_lora_rank, q_lora_rank, qk_nope_head_dim, v_head_dim) must be >= 1."
+            )
+        if qk_rope_head_dim < 2 or qk_rope_head_dim % 2 != 0:
+            raise ConfigValidationError(
+                f"model.mla.qk_rope_head_dim ({qk_rope_head_dim}) must be an even integer >= 2 for RoPE."
+            )
+        mla_cfg = MLAConfig(
+            kv_lora_rank=kv_lora_rank,
+            q_lora_rank=q_lora_rank,
+            qk_nope_head_dim=qk_nope_head_dim,
+            qk_rope_head_dim=qk_rope_head_dim,
+            v_head_dim=v_head_dim,
+            num_heads=mla_num_heads,
         )
-    if num_heads % num_kv_heads != 0:
-        raise ConfigValidationError(
-            f"model.num_heads ({num_heads}) must be divisible by model.num_kv_heads ({num_kv_heads})."
-        )
-    head_dim = hidden_size // num_heads
-    if head_dim % 2 != 0:
-        raise ConfigValidationError(f"Attention head_dim ({head_dim}) must be even for RoPE.")
 
     bl_raw = _require(m_raw, "bitlinear", "model")
     bl_enabled = bool(_require(bl_raw, "enabled", "model.bitlinear"))
@@ -361,23 +415,38 @@ def _parse_model(raw: dict[str, Any]) -> ModelConfig:
     if engram.table_size < 16 or engram.num_heads < 1 or engram.head_dim < 1:
         raise ConfigValidationError("Invalid Engram table_size / num_heads / head_dim.")
 
-    mb_raw = _require(m_raw, "mamba_adapter", "model")
-    mb_backend = str(_require(mb_raw, "backend", "model.mamba_adapter"))
-    if mb_backend not in ALLOWED_MAMBA_BACKENDS:
-        raise ConfigValidationError(
-            f"Invalid model.mamba_adapter.backend='{mb_backend}'. Allowed: {sorted(ALLOWED_MAMBA_BACKENDS)}"
+    if model_backend == "mla" and "mamba_adapter" not in m_raw:
+        mamba_adapter = MambaAdapterConfig(
+            enabled=False,
+            backend="pytorch_ssm",
+            num_layers=1,
+            d_state=16,
+            d_conv=4,
+            expand=2,
+            num_memory_tokens=1,
         )
-    mamba_adapter = MambaAdapterConfig(
-        enabled=bool(_require(mb_raw, "enabled", "model.mamba_adapter")),
-        backend=mb_backend,
-        num_layers=int(_require(mb_raw, "num_layers", "model.mamba_adapter")),
-        d_state=int(_require(mb_raw, "d_state", "model.mamba_adapter")),
-        d_conv=int(_require(mb_raw, "d_conv", "model.mamba_adapter")),
-        expand=int(_require(mb_raw, "expand", "model.mamba_adapter")),
-        num_memory_tokens=int(_require(mb_raw, "num_memory_tokens", "model.mamba_adapter")),
-    )
-    if mamba_adapter.num_layers < 1 or mamba_adapter.num_memory_tokens < 1:
-        raise ConfigValidationError("Invalid MambaAdapter num_layers / num_memory_tokens.")
+    else:
+        mb_raw = _require(m_raw, "mamba_adapter", "model")
+        mb_backend = str(_require(mb_raw, "backend", "model.mamba_adapter"))
+        if mb_backend not in ALLOWED_MAMBA_BACKENDS:
+            raise ConfigValidationError(
+                f"Invalid model.mamba_adapter.backend='{mb_backend}'. Allowed: {sorted(ALLOWED_MAMBA_BACKENDS)}"
+            )
+        mamba_adapter = MambaAdapterConfig(
+            enabled=bool(_require(mb_raw, "enabled", "model.mamba_adapter")),
+            backend=mb_backend,
+            num_layers=int(_require(mb_raw, "num_layers", "model.mamba_adapter")),
+            d_state=int(_require(mb_raw, "d_state", "model.mamba_adapter")),
+            d_conv=int(_require(mb_raw, "d_conv", "model.mamba_adapter")),
+            expand=int(_require(mb_raw, "expand", "model.mamba_adapter")),
+            num_memory_tokens=int(_require(mb_raw, "num_memory_tokens", "model.mamba_adapter")),
+        )
+        if mamba_adapter.num_layers < 1 or mamba_adapter.num_memory_tokens < 1:
+            raise ConfigValidationError("Invalid MambaAdapter num_layers / num_memory_tokens.")
+        if model_backend == "mla" and mamba_adapter.enabled:
+            raise ConfigValidationError(
+                "model.backend='mla' replaces mamba_adapter; model.mamba_adapter.enabled must be false."
+            )
 
     return ModelConfig(
         vocab_size=vocab_size,
@@ -394,6 +463,8 @@ def _parse_model(raw: dict[str, Any]) -> ModelConfig:
         engram=engram,
         mamba_adapter=mamba_adapter,
         embed_dim=embed_dim,
+        backend=model_backend,
+        mla=mla_cfg,
     )
 
 
@@ -451,12 +522,15 @@ def parse_config(raw: dict[str, Any]) -> ExperimentConfig:
         overfit_min_loss_drop=float(_require(t_raw, "overfit_min_loss_drop", "training")),
         vram_leak_tolerance_mb=float(_require(t_raw, "vram_leak_tolerance_mb", "training")),
     )
-    total_seq_needed = training.target_len + (
-        model.mamba_adapter.num_memory_tokens if model.mamba_adapter.enabled else 0
-    )
+    if model.backend == "mla":
+        total_seq_needed = training.context_len + training.target_len
+    else:
+        total_seq_needed = training.target_len + (
+            model.mamba_adapter.num_memory_tokens if model.mamba_adapter.enabled else 0
+        )
     if total_seq_needed > model.max_seq_len:
         raise ConfigValidationError(
-            f"target_len + num_memory_tokens ({total_seq_needed}) exceeds model.max_seq_len ({model.max_seq_len})."
+            f"Required sequence length ({total_seq_needed}) exceeds model.max_seq_len ({model.max_seq_len})."
         )
 
     checkpoint = _parse_checkpoint(raw, require_cleanup_flag=True)
@@ -506,12 +580,15 @@ def parse_train_config(raw: dict[str, Any]) -> TrainExperimentConfig:
         target_len=target_len,
     )
 
-    total_seq_needed = data.target_len + (
-        model.mamba_adapter.num_memory_tokens if model.mamba_adapter.enabled else 0
-    )
+    if model.backend == "mla":
+        total_seq_needed = data.context_len + data.target_len
+    else:
+        total_seq_needed = data.target_len + (
+            model.mamba_adapter.num_memory_tokens if model.mamba_adapter.enabled else 0
+        )
     if total_seq_needed > model.max_seq_len:
         raise ConfigValidationError(
-            f"data.target_len + num_memory_tokens ({total_seq_needed}) exceeds model.max_seq_len ({model.max_seq_len})."
+            f"Required sequence length ({total_seq_needed}) exceeds model.max_seq_len ({model.max_seq_len})."
         )
 
     # Training

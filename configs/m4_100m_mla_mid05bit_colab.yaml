@@ -1,0 +1,110 @@
+# Milestone 4: DeepSeek-Style Multi-Head Latent Attention (MLA) replacing mamba_ssm
+# Fair 1:1 A/B comparison against configs/m3_100m_edge1bit_mid05bit_colab.yaml:
+# - Edge Blocks (Layer 0 & 15): full-rank 1.58-Bit BitLinear
+# - Inner Blocks (Layers 1..14): 0.50-Bit LowRankBitLinear (EffBits ~0.634)
+# - Decoupled shared k_rope kept in FP32/BF16 (unquantized) to preserve RoPE frequencies
+# - Compressed latent KV-Cache (c_kv + k_rope: ~90.6% KV-cache reduction)
+# - Full-model static torch.compile(fullgraph=False, dynamic=False) + LigerFusedLinearCrossEntropyLoss + fused AdamW
+# Launch: python scripts/train.py --config configs/m4_100m_mla_mid05bit_colab.yaml --resume
+# RULE: Never modify hyperparameters, precision, architecture, or backend silently.
+
+seed: 42
+
+precision:
+  master_dtype: fp32        # Master weights stay in FP32 to preserve small STE updates
+  autocast_dtype: bf16      # Forward/Backward autocast precision
+  use_autocast: true
+
+model:
+  backend: "mla"            # DeepSeek-V2/V3 Multi-Head Latent Attention (replaces mamba_ssm)
+  vocab_size: 151936        # Qwen2.5 vocabulary (factorized tied embeddings)
+  embed_dim: 256            # Factorized tied embeddings (256 <-> 768)
+  hidden_size: 768
+  num_layers: 16
+  num_heads: 12
+  num_kv_heads: 12
+  intermediate_size: 2560
+  max_seq_len: 1024
+  rms_norm_eps: 1.0e-6
+  rope_theta: 10000.0
+  tie_word_embeddings: true
+
+  mla:
+    num_heads: 12
+    kv_lora_rank: 256       # Low-rank KV latent c_kv (256 + 32 = 288 vs 3072 full MHA = 90.6% KV-cache savings)
+    q_lora_rank: 576        # Low-rank Q latent c_q (matches M3 ~127M real / ~216M virtual capacity)
+    qk_nope_head_dim: 96    # Content head dim (96 + 32 = 128 native FlashAttention-2 head dim)
+    qk_rope_head_dim: 32    # Decoupled RoPE head dim (k_rope shared across heads in BF16/FP32)
+    v_head_dim: 128         # Value head dim (128 matches qk_head_dim for fastest native FlashAttention-2)
+
+  bitlinear:
+    enabled: true
+    mode: "lowrank_bitlinear"
+    target_bits: 0.50                  # Inner blocks (1..14): 0.50-Bit LowRankBitLinear
+    edge_blocks_quant_mode: "bitlinear" # Edge blocks (0 & 15): full-rank 1.58-Bit BitLinear
+    eps: 1.0e-5
+
+  engram:
+    enabled: true
+    layer_indices: [3, 7, 11, 15]
+    table_size: 16384
+    ngram_orders: [2, 3]    # Deterministic multi-head N-gram hashing (DeepSeek-Engram style)
+    num_heads: 4
+    head_dim: 48
+    conv_kernel_size: 4
+
+  mamba_adapter:
+    enabled: false          # Disabled in M4 (replaced cleanly by MLA across full 256+512 window)
+    backend: "pytorch_ssm"
+    num_layers: 3
+    d_state: 16
+    d_conv: 4
+    expand: 2
+    num_memory_tokens: 32
+
+data:
+  dataset_name: "HuggingFaceFW/fineweb-edu"
+  dataset_config: "sample-10BT"
+  split: "train"
+  text_column: "text"
+  tokenizer_name: "Qwen/Qwen2.5-0.5B"
+  streaming: true           # HARD RULE: Must always remain true
+  shuffle_buffer_size: 1000
+  context_len: 256
+  target_len: 512
+
+training:
+  device: "cuda"
+  optimizer: "adamw_fused"       # Native fused CUDA AdamW (single-kernel multi-tensor update)
+  gradient_checkpointing: false
+  use_liger_cross_entropy: true  # Fused chunked LM-head + CE (eliminates [B, T, 152k] logits spike)
+  torch_compile: true            # Full-model static torch.compile(fullgraph=False, dynamic=False)
+  learning_rate: 6.0e-4
+  min_learning_rate: 6.0e-5
+  weight_decay: 0.05
+  betas: [0.9, 0.95]
+  grad_clip_norm: 1.0
+  max_steps: 5000                # ~122.9M tokens at effective batch=32 (batch=16 x accum=2) x (256+512)
+  batch_size: 16
+  grad_accum_steps: 2
+  warmup_steps: 200
+  lr_schedule: "cosine"
+
+checkpoint:
+  dir: "/content/drive/MyDrive/LMM_Experiment/checkpoints/m4_100m_mla_mid05bit"
+  save_every_steps: 500
+  save_total_limit: 2            # HARD RULE: Must never exceed 2
+  resume_from_checkpoint: true
+
+logging:
+  output_dir: "/content/drive/MyDrive/LMM_Experiment/runs"
+  run_name: "m4_100m_mla_mid05bit"
+  log_every_steps: 10
+  write_csv: true
+  write_jsonl: true
+
+generation:
+  prompt: "The history of science shows that"
+  max_new_tokens: 80
+  temperature: 0.8
+  top_k: 40
