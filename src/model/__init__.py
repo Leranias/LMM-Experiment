@@ -6,6 +6,17 @@ from .dummy_model import DummyQwenHybridModel, HybridBitMambaEngramModel
 from .engram import EngramTable
 from .mamba_adapter import MambaContextAdapter
 from .mla import MLAKVCache, MultiHeadLatentAttention
+from .packed import (
+    PACKED_FORMAT_VERSION,
+    PackedBitLinear,
+    PackedEngramEmbedding,
+    PackedLowRankBitLinear,
+    load_packed_checkpoint,
+    pack_model_for_inference,
+    pack_ternary_2bit,
+    save_packed_checkpoint,
+    unpack_ternary_2bit,
+)
 from .sub1bit import CodebookLinear, LowRankBitLinear
 
 __all__ = [
@@ -16,6 +27,15 @@ __all__ = [
     "chunked_linear_cross_entropy",
     "CodebookLinear",
     "LowRankBitLinear",
+    "PACKED_FORMAT_VERSION",
+    "PackedBitLinear",
+    "PackedLowRankBitLinear",
+    "PackedEngramEmbedding",
+    "pack_ternary_2bit",
+    "unpack_ternary_2bit",
+    "pack_model_for_inference",
+    "save_packed_checkpoint",
+    "load_packed_checkpoint",
     "RMSNorm",
     "EngramTable",
     "MambaContextAdapter",

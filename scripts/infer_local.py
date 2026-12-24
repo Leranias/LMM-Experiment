@@ -33,6 +33,12 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.config import TrainExperimentConfig, load_train_config
 from src.model import HybridBitMambaEngramModel
 from src.model.dummy_model import build_mla_context_primer_ids
+from src.model.packed import (
+    PACKED_FORMAT_VERSION,
+    EngramDevice,
+    enable_packed_decode_graphs,
+    load_packed_checkpoint,
+)
 from src.training.checkpoint import _strip_compiled_prefix
 
 DEFAULT_CHECKPOINT = r"C:\Users\danie\Downloads\1b First 40k TrainingsRun.pt"
@@ -78,9 +84,10 @@ def _print_top5(label: str, tok: Any, logits_1d: torch.Tensor) -> None:
 
 def load_model_for_inference(
     checkpoint_path: str | Path,
-    config_path: str | Path,
+    config_path: str | Path | None,
     device: torch.device,
     weight_dtype: torch.dtype = torch.bfloat16,
+    engram_device_override: EngramDevice | None = None,
 ) -> tuple[HybridBitMambaEngramModel, TrainExperimentConfig, dict[str, Any]]:
     ckpt_file = Path(checkpoint_path)
     if ckpt_file.is_dir():
@@ -88,22 +95,55 @@ def load_model_for_inference(
     if not ckpt_file.is_file():
         raise FileNotFoundError(f"Checkpoint file not found: {ckpt_file}")
 
-    cfg = load_train_config(config_path)
     t0 = time.perf_counter()
+    file_size_mb = ckpt_file.stat().st_size / (1024.0**2)
+
+    # Fast path 1: packed .safetensors checkpoint
+    if ckpt_file.suffix.lower() == ".safetensors":
+        model, cfg, meta = load_packed_checkpoint(
+            ckpt_file,
+            device=device,
+            config_path=config_path,
+            engram_device_override=engram_device_override,
+        )
+        meta["load_sec"] = time.perf_counter() - t0
+        meta["file_size_mb"] = round(file_size_mb, 2)
+        return model, cfg, meta
+
+    payload = torch.load(ckpt_file, map_location="cpu", weights_only=False)
+
+    # Fast path 2: packed .pt checkpoint (lmm_packed_v1)
+    if payload.get("format") == PACKED_FORMAT_VERSION:
+        del payload
+        model, cfg, meta = load_packed_checkpoint(
+            ckpt_file,
+            device=device,
+            config_path=config_path,
+            engram_device_override=engram_device_override,
+        )
+        meta["load_sec"] = time.perf_counter() - t0
+        meta["file_size_mb"] = round(file_size_mb, 2)
+        return model, cfg, meta
+
+    # Standard unpacked training checkpoint (.pt)
+    if config_path is None:
+        raise ValueError("--config is required when loading an unpacked training checkpoint.")
+    cfg = load_train_config(config_path)
     model = HybridBitMambaEngramModel(cfg.model)
     for param in model.parameters():
         param.data = param.data.to(dtype=weight_dtype)
 
-    payload = torch.load(ckpt_file, map_location="cpu", weights_only=False)
     state_dict = _strip_compiled_prefix(payload["model_state_dict"])
     model.load_state_dict(state_dict, strict=True)
     del state_dict
     model = model.to(device).eval()
 
     meta = {
+        "packed": False,
         "step": payload.get("step"),
         "extra_state": payload.get("extra_state", {}),
         "load_sec": time.perf_counter() - t0,
+        "file_size_mb": round(file_size_mb, 2),
     }
     return model, cfg, meta
 
@@ -262,11 +302,26 @@ def main() -> int:
     parser.add_argument("--no-sanity-check", action="store_true", help="Skip initial Top-5 & KV-cache sanity check.")
     parser.add_argument("--interactive", action="store_true", help="Start interactive prompt loop after initial run.")
     parser.add_argument("--device", type=str, default="cuda", help="Inference device ('cuda' or 'cpu').")
+    parser.add_argument(
+        "--engram-device",
+        type=str,
+        choices=("auto", "cuda", "cpu"),
+        default="auto",
+        help="Override Engram table device for packed checkpoints (cpu = zero-VRAM offload).",
+    )
+    parser.add_argument(
+        "--no-cuda-graph",
+        action="store_true",
+        help="Disable single-token CUDA Graph capture for packed CUDA inference.",
+    )
     args = parser.parse_args()
 
     device = torch.device(args.device if (args.device == "cpu" or torch.cuda.is_available()) else "cpu")
     autocast_dtype = torch.bfloat16 if device.type == "cuda" else None
     weight_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    engram_override: EngramDevice | None = (
+        None if args.engram_device == "auto" else args.engram_device
+    )
 
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
@@ -275,16 +330,35 @@ def main() -> int:
         gpu_name = "cpu"
 
     print(f"[Load] Config: {args.config} | Checkpoint: {args.checkpoint}")
-    model, cfg, meta = load_model_for_inference(args.checkpoint, args.config, device, weight_dtype=weight_dtype)
+    model, cfg, meta = load_model_for_inference(
+        args.checkpoint,
+        args.config,
+        device,
+        weight_dtype=weight_dtype,
+        engram_device_override=engram_override,
+    )
+    if meta.get("packed") and device.type == "cuda" and not args.no_cuda_graph:
+        n_graphs = enable_packed_decode_graphs(model, device=device, dtype=torch.bfloat16)
+        meta["cuda_graphs"] = n_graphs
     tok = _load_tokenizer(cfg.data.tokenizer_name, expected_vocab=cfg.model.vocab_size)
     counts = model.parameter_breakdown()
     q_stats = model.quantization_stats()
     alloc_mb = torch.cuda.memory_allocated(device) / (1024.0**2) if device.type == "cuda" else 0.0
 
+    pack_str = ""
+    if meta.get("packed"):
+        pm = meta["pack_meta"]
+        pack_str = (
+            f" | PACKED 2-bit (engram={pm['engram_dtype']}@{pm['engram_device']}, "
+            f"file={meta['file_size_mb']:.1f} MiB)"
+        )
+    else:
+        pack_str = f" | UNPACKED (file={meta['file_size_mb']:.1f} MiB)"
+
     print(
         f"[Ready] Device={gpu_name} | Loaded step={meta['step']} in {meta['load_sec']:.1f}s | "
-        f"Params={counts['total']/1e6:.2f}M (Virt={q_stats['virtual_total_params']/1e6:.2f}M, "
-        f"EffBits={q_stats['effective_bits_per_param']:.4f}) | VRAM={alloc_mb:.0f} MiB"
+        f"Virt={q_stats['virtual_total_params']/1e6:.2f}M, "
+        f"EffBits={q_stats['effective_bits_per_param']:.4f} | VRAM={alloc_mb:.0f} MiB{pack_str}"
     )
     if meta["extra_state"]:
         ex = meta["extra_state"]

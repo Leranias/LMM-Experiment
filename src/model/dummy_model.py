@@ -655,14 +655,15 @@ class DummyQwenHybridModel(nn.Module):
         bitlinear_layer_count = 0
         lowrank_layer_count = 0
         for module in self.modules():
-            if isinstance(module, BitLinear):
+            cls_name = type(module).__name__
+            if isinstance(module, BitLinear) or cls_name == "PackedBitLinear":
                 n_virt = module.in_features * module.out_features
                 bits = TERNARY_BITS if module.mode == "1.58bit" else 1.0
                 total_virtual += n_virt
                 weighted_index_bits += n_virt * bits
                 weighted_amortized_bits += n_virt * bits
                 bitlinear_layer_count += 1
-            elif isinstance(module, LowRankBitLinear):
+            elif isinstance(module, LowRankBitLinear) or cls_name == "PackedLowRankBitLinear":
                 n_virt = module.virtual_weight_count
                 bits = module.effective_bits_per_param()
                 total_virtual += n_virt
