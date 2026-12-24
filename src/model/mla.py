@@ -136,6 +136,7 @@ class MultiHeadLatentAttention(nn.Module):
         sin: torch.Tensor,
         past_kv: MLAKVCache | None = None,
         use_cache: bool = False,
+        attn_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, MLAKVCache | None]:
         bsz, seq_len, _ = x.shape
         past_len = past_kv[0].shape[1] if past_kv is not None else 0
@@ -193,7 +194,10 @@ class MultiHeadLatentAttention(nn.Module):
 
         # 4. Scaled Dot-Product Attention
         if past_kv is None:
-            attn_out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            if attn_mask is not None:
+                attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+            else:
+                attn_out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
         elif seq_len == 1:
             # Single new query at position L_kv - 1 attends to all cached positions 0..L_kv - 1
             attn_out = F.scaled_dot_product_attention(q, k, v, is_causal=False)

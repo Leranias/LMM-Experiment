@@ -283,3 +283,45 @@ class PrefetchWindowStream:
                 break
         if self._thread.is_alive():
             self._thread.join(timeout=2.0)
+
+
+def build_packed_pretrain_labels(
+    full_ids: torch.Tensor,
+    eos_token_id: int,
+    *,
+    mask_doc_boundaries: bool = True,
+    ignore_index: int = -100,
+) -> torch.Tensor:
+    """Build full-sequence pretraining labels from packed EOS-delimited windows (0% padding).
+
+    When mask_doc_boundaries=True, masks the single shifted cross-document transition right after
+    EOS (where position t-1 == eos_token_id predicts token t of an unrelated next document) while
+    still supervising predicting EOS itself at the end of every document.
+    """
+    if not mask_doc_boundaries or full_ids.shape[1] < 2:
+        return full_ids
+    labels = full_ids.clone()
+    prev_is_eos = full_ids[:, :-1] == int(eos_token_id)
+    labels[:, 1:] = torch.where(prev_is_eos, ignore_index, labels[:, 1:])
+    return labels
+
+
+def build_doc_causal_attn_mask(
+    full_ids: torch.Tensor,
+    eos_token_id: int,
+) -> torch.Tensor:
+    """Build boolean (B, 1, T, T) intra-document causal attention mask resetting at every EOS boundary.
+
+    Token at position t belongs to document `cumsum(prev_is_eos)` (so EOS stays at the end of its
+    document and the token immediately following EOS begins a fresh document with zero cross-doc
+    attention leakage). Note: custom 4D masks disable FlashAttention-2's `is_causal=True` fast path.
+    """
+    bsz, seq_len = full_ids.shape
+    device = full_ids.device
+    prev_is_eos = torch.zeros((bsz, seq_len), dtype=torch.int32, device=device)
+    if seq_len > 1:
+        prev_is_eos[:, 1:] = (full_ids[:, :-1] == int(eos_token_id)).to(torch.int32)
+    doc_ids = prev_is_eos.cumsum(dim=1)  # (B, T)
+    same_doc = doc_ids.unsqueeze(2) == doc_ids.unsqueeze(1)  # (B, T, T)
+    causal = torch.ones((seq_len, seq_len), dtype=torch.bool, device=device).tril()
+    return (same_doc & causal.unsqueeze(0)).unsqueeze(1)  # (B, 1, T, T)

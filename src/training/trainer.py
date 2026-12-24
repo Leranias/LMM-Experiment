@@ -26,6 +26,8 @@ from src.data.streaming import (
     PackedWindowStream,
     PrefetchWindowStream,
     TokenizerLike,
+    build_doc_causal_attn_mask,
+    build_packed_pretrain_labels,
     load_qwen_tokenizer,
     open_streaming_text_source,
 )
@@ -404,13 +406,22 @@ def train_streaming(
         )
         print(
             f"[Data] Dataset={cfg.data.dataset_name} (streaming={cfg.data.streaming}) | "
-            f"Tokenizer={cfg.data.tokenizer_name} | window={cfg.data.context_len}+{cfg.data.target_len}"
+            f"Tokenizer={cfg.data.tokenizer_name} | window={cfg.data.context_len}+{cfg.data.target_len} | "
+            f"train_on_context={cfg.data.train_on_context} | "
+            f"mask_doc_boundaries={cfg.data.mask_doc_boundaries} | "
+            f"reset_attn_at_eos={cfg.data.reset_attention_at_eos}"
         )
 
     use_amp = cfg.precision.use_autocast
     autocast_dtype = cfg.precision.torch_autocast_dtype()
+    train_on_ctx = bool(cfg.data.train_on_context)
+    eos_id_int = int(tokenizer.eos_token_id) if tokenizer.eos_token_id is not None else -1
     tokens_per_micro_total = cfg.training.batch_size * (cfg.data.context_len + cfg.data.target_len)
-    tokens_per_micro_target = cfg.training.batch_size * (cfg.data.target_len - 1)
+    tokens_per_micro_target = cfg.training.batch_size * (
+        (cfg.data.context_len + cfg.data.target_len - 1)
+        if train_on_ctx
+        else (cfg.data.target_len - 1)
+    )
     tokens_per_step_total = tokens_per_micro_total * cfg.training.grad_accum_steps
     tokens_per_step_target = tokens_per_micro_target * cfg.training.grad_accum_steps
 
@@ -439,17 +450,37 @@ def train_streaming(
                     else nullcontext()
                 )
                 with amp_ctx:
-                    use_ctx = (
-                        context_ids
-                        if (cfg.model.backend == "mla" or cfg.model.mamba_adapter.enabled)
-                        else None
-                    )
-                    out = model(
-                        input_ids=target_ids,
-                        context_ids=use_ctx,
-                        labels=target_ids,
-                        return_logits=False,
-                    )
+                    if train_on_ctx:
+                        full_ids = torch.cat([context_ids, target_ids], dim=1)
+                        full_labels = build_packed_pretrain_labels(
+                            full_ids,
+                            eos_id_int,
+                            mask_doc_boundaries=cfg.data.mask_doc_boundaries,
+                        )
+                        doc_mask = (
+                            build_doc_causal_attn_mask(full_ids, eos_id_int)
+                            if cfg.data.reset_attention_at_eos
+                            else None
+                        )
+                        out = model(
+                            input_ids=full_ids,
+                            context_ids=None,
+                            labels=full_labels,
+                            return_logits=False,
+                            attn_mask=doc_mask,
+                        )
+                    else:
+                        use_ctx = (
+                            context_ids
+                            if (cfg.model.backend == "mla" or cfg.model.mamba_adapter.enabled)
+                            else None
+                        )
+                        out = model(
+                            input_ids=target_ids,
+                            context_ids=use_ctx,
+                            labels=target_ids,
+                            return_logits=False,
+                        )
                     raw_loss = out["loss"]
                     aux_loss = out.get("aux_loss")
 
@@ -597,6 +628,7 @@ def train_streaming(
         primer_ids: list[int] = []
         if (
             cfg.model.backend == "mla"
+            and not cfg.data.train_on_context
             and cfg.data.context_len >= 64
             and len(prompt_token_ids) < 24
             and cfg.data.context_len + len(prompt_token_ids) + g_cfg.max_new_tokens

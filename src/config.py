@@ -183,6 +183,9 @@ class DataConfig:
     shuffle_buffer_size: int
     context_len: int
     target_len: int
+    train_on_context: bool = False
+    mask_doc_boundaries: bool = False
+    reset_attention_at_eos: bool = False
 
 
 @dataclass(frozen=True)
@@ -655,6 +658,18 @@ def parse_train_config(raw: dict[str, Any]) -> TrainExperimentConfig:
     if context_len < 1 or target_len < 2:
         raise ConfigValidationError("data.context_len >= 1 and data.target_len >= 2 required.")
 
+    train_on_context = bool(d_raw.get("train_on_context", False))
+    mask_doc_boundaries = bool(d_raw.get("mask_doc_boundaries", False))
+    reset_attention_at_eos = bool(d_raw.get("reset_attention_at_eos", False))
+    if train_on_context and model.backend != "mla":
+        raise ConfigValidationError(
+            f"data.train_on_context=True requires model.backend='mla', got '{model.backend}'."
+        )
+    if reset_attention_at_eos and model.backend != "mla":
+        raise ConfigValidationError(
+            f"data.reset_attention_at_eos=True requires model.backend='mla', got '{model.backend}'."
+        )
+
     data = DataConfig(
         dataset_name=str(_require(d_raw, "dataset_name", "data")),
         dataset_config=dataset_config,
@@ -665,6 +680,9 @@ def parse_train_config(raw: dict[str, Any]) -> TrainExperimentConfig:
         shuffle_buffer_size=int(_require(d_raw, "shuffle_buffer_size", "data")),
         context_len=context_len,
         target_len=target_len,
+        train_on_context=train_on_context,
+        mask_doc_boundaries=mask_doc_boundaries,
+        reset_attention_at_eos=reset_attention_at_eos,
     )
 
     if model.backend == "mla":

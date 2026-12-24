@@ -274,9 +274,17 @@ class HybridTransformerBlock(nn.Module):
         input_ids: torch.Tensor,
         mem_len: int,
         engram_indices: torch.Tensor | None = None,
+        attn_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self.is_mla:
-            attn_out, _ = self.attn(self.input_norm(x), cos, sin, past_kv=None, use_cache=False)
+            attn_out, _ = self.attn(
+                self.input_norm(x),
+                cos,
+                sin,
+                past_kv=None,
+                use_cache=False,
+                attn_mask=attn_mask,
+            )
             x = x + attn_out
         else:
             x = x + self.attn(self.input_norm(x), cos, sin)
@@ -482,6 +490,7 @@ class DummyQwenHybridModel(nn.Module):
             input_ids: torch.Tensor,
             mem_len: int,
             engram_indices: torch.Tensor | None,
+            attn_mask: torch.Tensor | None,
         ) -> torch.Tensor:
             return ckpt_utils.checkpoint(  # type: ignore[return-value]
                 layer,
@@ -491,6 +500,7 @@ class DummyQwenHybridModel(nn.Module):
                 input_ids,
                 mem_len,
                 engram_indices,
+                attn_mask,
                 use_reentrant=False,
             )
 
@@ -502,6 +512,7 @@ class DummyQwenHybridModel(nn.Module):
             input_ids: torch.Tensor,
             mem_len: int,
             engram_indices: torch.Tensor | None,
+            attn_mask: torch.Tensor | None,
         ) -> torch.Tensor:
             return layer(
                 x,
@@ -510,6 +521,7 @@ class DummyQwenHybridModel(nn.Module):
                 input_ids=input_ids,
                 mem_len=mem_len,
                 engram_indices=engram_indices,
+                attn_mask=attn_mask,
             )
 
         self._compiled_ckpt_block = torch.compile(_run_ckpt_block, **compile_kwargs)
@@ -753,6 +765,7 @@ class DummyQwenHybridModel(nn.Module):
         labels: torch.Tensor | None = None,
         ignore_index: int = -100,
         return_logits: bool | None = None,
+        attn_mask: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Forward pass returning optional logits, optional next-token CE loss, and optional aux loss."""
         if self.cfg.backend == "mla":
@@ -816,6 +829,7 @@ class DummyQwenHybridModel(nn.Module):
                         block_input_ids,
                         block_mem_len,
                         engram_indices,
+                        attn_mask,
                     )
                 else:
                     assert self._compiled_plain_block is not None
@@ -827,6 +841,7 @@ class DummyQwenHybridModel(nn.Module):
                         block_input_ids,
                         block_mem_len,
                         engram_indices,
+                        attn_mask,
                     )
             elif use_ckpt:
                 hidden = ckpt_utils.checkpoint(
@@ -837,6 +852,7 @@ class DummyQwenHybridModel(nn.Module):
                     block_input_ids,
                     block_mem_len,
                     engram_indices,
+                    attn_mask,
                     use_reentrant=False,
                 )
             else:
@@ -847,6 +863,7 @@ class DummyQwenHybridModel(nn.Module):
                     input_ids=block_input_ids,
                     mem_len=block_mem_len,
                     engram_indices=engram_indices,
+                    attn_mask=attn_mask,
                 )
 
         hidden = self.norm(hidden)
