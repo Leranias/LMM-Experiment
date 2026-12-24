@@ -21,6 +21,7 @@ import torch.utils.checkpoint as ckpt_utils
 from src.config import ModelConfig
 
 from .bitlinear import BitLinear, RMSNorm
+from .chunked_ce import chunked_linear_cross_entropy
 from .engram import EngramTable
 from .mamba_adapter import MambaContextAdapter
 from .mla import MLAKVCache, MultiHeadLatentAttention
@@ -48,6 +49,7 @@ def _build_linear(
     cfg: ModelConfig,
     bias: bool = False,
     mode_override: str | None = None,
+    skip_input_norm: bool = False,
 ) -> nn.Module:
     if not cfg.bitlinear.enabled:
         return nn.Linear(in_features, out_features, bias=bias)
@@ -63,6 +65,8 @@ def _build_linear(
             bias=bias,
             mode=mode,  # type: ignore[arg-type]
             eps=cfg.bitlinear.eps,
+            skip_input_norm=skip_input_norm,
+            use_int8_mm=cfg.bitlinear.selective_int8_mm,
         )
     if mode == "lowrank_bitlinear":
         assert cfg.bitlinear.target_bits is not None
@@ -72,6 +76,9 @@ def _build_linear(
             target_bits=cfg.bitlinear.target_bits,
             bias=bias,
             eps=cfg.bitlinear.eps,
+            rank_align=cfg.bitlinear.rank_align,
+            skip_input_norm=skip_input_norm,
+            use_int8_mm=cfg.bitlinear.selective_int8_mm,
         )
     if mode == "codebook":
         assert cfg.bitlinear.codebook_size is not None
@@ -182,14 +189,27 @@ class SwiGLUMLP(nn.Module):
 
     def __init__(self, cfg: ModelConfig, mode_override: str | None = None) -> None:
         super().__init__()
+        skip_in = cfg.bitlinear.skip_redundant_double_norm
         self.gate_proj = _build_linear(
-            cfg.hidden_size, cfg.intermediate_size, cfg, mode_override=mode_override
+            cfg.hidden_size,
+            cfg.intermediate_size,
+            cfg,
+            mode_override=mode_override,
+            skip_input_norm=skip_in,
         )
         self.up_proj = _build_linear(
-            cfg.hidden_size, cfg.intermediate_size, cfg, mode_override=mode_override
+            cfg.hidden_size,
+            cfg.intermediate_size,
+            cfg,
+            mode_override=mode_override,
+            skip_input_norm=skip_in,
         )
         self.down_proj = _build_linear(
-            cfg.intermediate_size, cfg.hidden_size, cfg, mode_override=mode_override
+            cfg.intermediate_size,
+            cfg.hidden_size,
+            cfg,
+            mode_override=mode_override,
+            skip_input_norm=False,
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -219,9 +239,14 @@ class HybridTransformerBlock(nn.Module):
                 qk_rope_head_dim=cfg.mla.qk_rope_head_dim,
                 v_head_dim=cfg.mla.v_head_dim,
                 rms_norm_eps=cfg.rms_norm_eps,
-                linear_builder=lambda in_f, out_f: _build_linear(
-                    in_f, out_f, cfg, mode_override=block_mode_override
+                linear_builder=lambda in_f, out_f, skip_input_norm=False: _build_linear(
+                    in_f,
+                    out_f,
+                    cfg,
+                    mode_override=block_mode_override,
+                    skip_input_norm=skip_input_norm,
                 ),
+                skip_redundant_double_norm=cfg.bitlinear.skip_redundant_double_norm,
             )
         else:
             self.attn = GroupedQueryAttention(cfg, mode_override=block_mode_override)
@@ -248,6 +273,7 @@ class HybridTransformerBlock(nn.Module):
         sin: torch.Tensor,
         input_ids: torch.Tensor,
         mem_len: int,
+        engram_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self.is_mla:
             attn_out, _ = self.attn(self.input_norm(x), cos, sin, past_kv=None, use_cache=False)
@@ -259,10 +285,12 @@ class HybridTransformerBlock(nn.Module):
             if mem_len > 0:
                 mem_slice = x[:, :mem_len, :]
                 tok_slice = x[:, mem_len:, :]
-                tok_slice = tok_slice + self.engram(tok_slice, input_ids)
+                tok_slice = tok_slice + self.engram(
+                    tok_slice, input_ids, precomputed_indices=engram_indices
+                )
                 x = torch.cat([mem_slice, tok_slice], dim=1)
             else:
-                x = x + self.engram(x, input_ids)
+                x = x + self.engram(x, input_ids, precomputed_indices=engram_indices)
 
         x = x + self.mlp(self.post_attn_norm(x))
         return x
@@ -314,7 +342,14 @@ class DummyQwenHybridModel(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.gradient_checkpointing = False
+        self.gradient_checkpointing_ratio = 1.0
+        self._ckpt_layer_indices: set[int] | None = None
         self.use_liger_cross_entropy = False
+        self.use_chunked_cross_entropy = False
+        self.chunked_ce_chunk_size = 512
+        self.regional_compile_active = False
+        self._compiled_ckpt_block: Any | None = None
+        self._compiled_plain_block: Any | None = None
         self._has_custom_liger_fn = False
         self._custom_liger_factory: Any = None
         # Kept as a plain dict (no trainable params) so state_dict keys never change
@@ -366,6 +401,10 @@ class DummyQwenHybridModel(nn.Module):
         self.layers = nn.ModuleList(
             [HybridTransformerBlock(cfg, layer_idx=i) for i in range(cfg.num_layers)]
         )
+        self._first_engram_layer_idx: int | None = next(
+            (i for i, layer in enumerate(self.layers) if layer.engram is not None),
+            None,
+        )
         self.norm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
         self.lm_head = nn.Linear(self.embed_dim, cfg.vocab_size, bias=False)
         if cfg.tie_word_embeddings:
@@ -373,8 +412,110 @@ class DummyQwenHybridModel(nn.Module):
         else:
             nn.init.normal_(self.lm_head.weight, mean=0.0, std=0.02)
 
-    def set_gradient_checkpointing(self, enabled: bool) -> None:
+    def set_gradient_checkpointing(
+        self, enabled: bool, ratio: float = 1.0
+    ) -> set[int]:
+        """Configure full or Engram-priority selective gradient checkpointing."""
         self.gradient_checkpointing = bool(enabled)
+        self.gradient_checkpointing_ratio = float(ratio)
+        num_layers = len(self.layers)
+
+        if not self.gradient_checkpointing or num_layers == 0:
+            self._ckpt_layer_indices = set()
+            return set()
+
+        if not (0.0 < ratio <= 1.0):
+            raise ValueError(
+                f"gradient_checkpointing ratio must be in (0.0, 1.0], got {ratio}."
+            )
+
+        if ratio >= 1.0:
+            self._ckpt_layer_indices = set(range(num_layers))
+            return set(self._ckpt_layer_indices)
+
+        n_ckpt = max(1, min(num_layers, int(round(num_layers * ratio))))
+        engram_layers = [
+            i for i in self.cfg.engram.layer_indices
+            if 0 <= i < num_layers and self.layers[i].engram is not None
+        ]
+        selected: list[int] = list(engram_layers[:n_ckpt])
+        remaining = n_ckpt - len(selected)
+        if remaining > 0:
+            selected_set = set(selected)
+            non_engram = [i for i in range(num_layers) if i not in selected_set]
+            for k in range(remaining):
+                pos = int(((k + 0.5) * len(non_engram)) // remaining)
+                pos = min(len(non_engram) - 1, max(0, pos))
+                selected.append(non_engram[pos])
+
+        self._ckpt_layer_indices = set(selected)
+        return set(self._ckpt_layer_indices)
+
+    def set_chunked_cross_entropy(self, enabled: bool, chunk_size: int = 512) -> None:
+        """Enable 0-recompute pure-PyTorch chunked linear cross-entropy."""
+        if chunk_size < 16:
+            raise ValueError(f"chunked_ce chunk_size must be >= 16, got {chunk_size}.")
+        self.use_chunked_cross_entropy = bool(enabled)
+        self.chunked_ce_chunk_size = int(chunk_size)
+
+    def enable_regional_compile(
+        self,
+        *,
+        dynamic: bool = False,
+        backend: Any | None = None,
+    ) -> int:
+        """Compile shared per-block dispatchers (`compile(ckpt(layer))` & `compile(layer)`).
+
+        Compiles only the unique block topologies (4–5 graphs instead of 28 unrolled layers),
+        preserves recompute+backward fusion inside checkpointed blocks, keeps `state_dict()`
+        100% free of `_orig_mod.` prefixes, and leaves `eval()`/`generate()` cleanly eager.
+        """
+        compile_kwargs: dict[str, Any] = {"fullgraph": False, "dynamic": dynamic}
+        if backend is not None:
+            compile_kwargs["backend"] = backend
+
+        def _run_ckpt_block(
+            layer: nn.Module,
+            x: torch.Tensor,
+            cos: torch.Tensor,
+            sin: torch.Tensor,
+            input_ids: torch.Tensor,
+            mem_len: int,
+            engram_indices: torch.Tensor | None,
+        ) -> torch.Tensor:
+            return ckpt_utils.checkpoint(  # type: ignore[return-value]
+                layer,
+                x,
+                cos,
+                sin,
+                input_ids,
+                mem_len,
+                engram_indices,
+                use_reentrant=False,
+            )
+
+        def _run_plain_block(
+            layer: nn.Module,
+            x: torch.Tensor,
+            cos: torch.Tensor,
+            sin: torch.Tensor,
+            input_ids: torch.Tensor,
+            mem_len: int,
+            engram_indices: torch.Tensor | None,
+        ) -> torch.Tensor:
+            return layer(
+                x,
+                cos,
+                sin,
+                input_ids=input_ids,
+                mem_len=mem_len,
+                engram_indices=engram_indices,
+            )
+
+        self._compiled_ckpt_block = torch.compile(_run_ckpt_block, **compile_kwargs)
+        self._compiled_plain_block = torch.compile(_run_plain_block, **compile_kwargs)
+        self.regional_compile_active = len(self.layers) > 0
+        return len(self.layers)
 
     def compile_quantized_modules(
         self,
@@ -646,8 +787,47 @@ class DummyQwenHybridModel(nn.Module):
             )
 
         cos, sin = self.rotary(total_len, dtype=hidden.dtype)
-        for layer in self.layers:
-            if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
+
+        # Hoist deterministic Engram N-gram hashing once per micro-batch (shared by all Engram layers)
+        engram_indices: torch.Tensor | None = None
+        if self._first_engram_layer_idx is not None:
+            first_engram = self.layers[self._first_engram_layer_idx].engram
+            assert first_engram is not None
+            engram_indices = first_engram.compute_hash_indices(block_input_ids)
+
+        ckpt_enabled_global = (
+            self.gradient_checkpointing and self.training and torch.is_grad_enabled()
+        )
+        use_regional = self.regional_compile_active and self.training
+
+        for idx, layer in enumerate(self.layers):
+            use_ckpt = ckpt_enabled_global and (
+                self._ckpt_layer_indices is None or idx in self._ckpt_layer_indices
+            )
+            if use_regional:
+                if use_ckpt:
+                    assert self._compiled_ckpt_block is not None
+                    hidden = self._compiled_ckpt_block(
+                        layer,
+                        hidden,
+                        cos,
+                        sin,
+                        block_input_ids,
+                        block_mem_len,
+                        engram_indices,
+                    )
+                else:
+                    assert self._compiled_plain_block is not None
+                    hidden = self._compiled_plain_block(
+                        layer,
+                        hidden,
+                        cos,
+                        sin,
+                        block_input_ids,
+                        block_mem_len,
+                        engram_indices,
+                    )
+            elif use_ckpt:
                 hidden = ckpt_utils.checkpoint(
                     layer,
                     hidden,
@@ -655,11 +835,17 @@ class DummyQwenHybridModel(nn.Module):
                     sin,
                     block_input_ids,
                     block_mem_len,
+                    engram_indices,
                     use_reentrant=False,
                 )
             else:
                 hidden = layer(
-                    hidden, cos, sin, input_ids=block_input_ids, mem_len=block_mem_len
+                    hidden,
+                    cos,
+                    sin,
+                    input_ids=block_input_ids,
+                    mem_len=block_mem_len,
+                    engram_indices=engram_indices,
                 )
 
         hidden = self.norm(hidden)
@@ -690,6 +876,33 @@ class DummyQwenHybridModel(nn.Module):
             )
             if return_logits is True:
                 out["logits"] = self.lm_head(target_hidden)
+            return out
+
+        if labels is not None and self.use_chunked_cross_entropy:
+            shift_hidden = target_hidden[:, :-1, :]
+            shift_labels = labels[:, 1:]
+            out["loss"] = chunked_linear_cross_entropy(
+                shift_hidden,
+                self.lm_head.weight,
+                shift_labels,
+                chunk_size=self.chunked_ce_chunk_size,
+                ignore_index=ignore_index,
+                bias=self.lm_head.bias,
+            )
+            if return_logits is True:
+                out["logits"] = self.lm_head(target_hidden)
+            return out
+
+        if labels is not None and return_logits is False:
+            # Slice BEFORE lm_head so we avoid computing logits for the unused final token
+            shift_hidden = target_hidden[:, :-1, :].contiguous()
+            shift_logits = self.lm_head(shift_hidden)
+            shift_labels = labels[:, 1:].contiguous()
+            out["loss"] = F.cross_entropy(
+                shift_logits.view(-1, self.cfg.vocab_size).float(),
+                shift_labels.view(-1),
+                ignore_index=ignore_index,
+            )
             return out
 
         logits = self.lm_head(target_hidden)

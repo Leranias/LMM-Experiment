@@ -231,8 +231,15 @@ def train_streaming(
         # FP32 RoPE tables, FP32 EMA accumulators, and tied embedding/LM-head parameter identity.
         for param in raw_model.parameters():
             param.data = param.data.to(dtype=expected_master)
-    raw_model.set_gradient_checkpointing(cfg.training.gradient_checkpointing)
+    ckpt_layers = raw_model.set_gradient_checkpointing(
+        cfg.training.gradient_checkpointing,
+        ratio=cfg.training.gradient_checkpointing_ratio,
+    )
     liger_active = raw_model.set_liger_cross_entropy(cfg.training.use_liger_cross_entropy)
+    raw_model.set_chunked_cross_entropy(
+        cfg.training.use_chunked_cross_entropy,
+        chunk_size=cfg.training.chunked_ce_chunk_size,
+    )
     for name, param in raw_model.named_parameters():
         if param.dtype != expected_master:
             raise AssertionError(
@@ -277,9 +284,14 @@ def train_streaming(
     compiled_submodules = 0
     compile_mode_desc = "off"
     if cfg.training.torch_compile:
-        if cfg.model.backend == "mla":
+        if cfg.training.compile_mode == "regional":
+            compiled_blocks = raw_model.enable_regional_compile(dynamic=False)
+            compile_active = compiled_blocks > 0
+            compile_mode_desc = f"regional(blocks={compiled_blocks}), dynamic=False"
+            model: nn.Module = raw_model
+        elif cfg.model.backend == "mla":
             # MLA has zero mamba_ssm custom C++ kernel graph breaks, so full-model static compile works cleanly
-            model: nn.Module = torch.compile(raw_model, fullgraph=False, dynamic=False)  # type: ignore[assignment]
+            model = torch.compile(raw_model, fullgraph=False, dynamic=False)  # type: ignore[assignment]
             compile_active = True
             compile_mode_desc = "full_model_mla, dynamic=False"
         else:
@@ -380,7 +392,9 @@ def train_streaming(
             f"[Speed] Arch={cfg.model.backend} | Master={cfg.precision.master_dtype} "
             f"(SR={cfg.precision.stochastic_rounding}, {static_bpp:.2f} B/param static) | "
             f"Opt={opt_label} | LigerCE={liger_active} (req={cfg.training.use_liger_cross_entropy}) | "
-            f"Compile={compile_active} ({compile_mode_desc}) | "
+            f"ChunkedCE={cfg.training.use_chunked_cross_entropy}(csz={cfg.training.chunked_ce_chunk_size}) | "
+            f"CkptRatio={cfg.training.gradient_checkpointing_ratio:.2f}({len(ckpt_layers)}/{cfg.model.num_layers}) | "
+            f"Compile={compile_active} (CompileMode={cfg.training.compile_mode}, {compile_mode_desc}) | "
             f"Prefetch={prefetch_stream is not None} | "
             f"MatmulPrec={torch.get_float32_matmul_precision()}"
         )
@@ -409,8 +423,9 @@ def train_streaming(
                 step == 1 or step % cfg.logging.log_every_steps == 0 or step == effective_end_step
             )
             optimizer.zero_grad(set_to_none=True)
-            accum_loss = 0.0
-            accum_aux_loss: float | None = None
+            loss_accum_t = torch.zeros((), device=device, dtype=torch.float32)
+            aux_accum_t: torch.Tensor | None = None
+            inv_accum = 1.0 / float(cfg.training.grad_accum_steps)
 
             for _ in range(cfg.training.grad_accum_steps):
                 context_ids, target_ids = stream.next_batch(device)
@@ -429,28 +444,33 @@ def train_streaming(
                         input_ids=target_ids,
                         context_ids=use_ctx,
                         labels=target_ids,
+                        return_logits=False,
                     )
                     raw_loss = out["loss"]
                     aux_loss = out.get("aux_loss")
 
-                if not torch.isfinite(raw_loss):
-                    raise RuntimeError(
-                        f"Non-finite loss ({raw_loss.item()}) at step {step}. "
-                        "Aborting without modifying config per AGENTS.md."
-                    )
-                if aux_loss is not None and not torch.isfinite(aux_loss):
-                    raise RuntimeError(
-                        f"Non-finite auxiliary loss ({aux_loss.item()}) at step {step}. "
-                        "Aborting without modifying config per AGENTS.md."
-                    )
-
                 total_loss = raw_loss + aux_loss if aux_loss is not None else raw_loss
-                scaled_loss = total_loss / float(cfg.training.grad_accum_steps)
+                scaled_loss = total_loss * inv_accum
                 scaled_loss.backward()
-                accum_loss += float(raw_loss.detach().item()) / float(cfg.training.grad_accum_steps)
+                loss_accum_t = loss_accum_t + raw_loss.detach().float() * inv_accum
                 if aux_loss is not None:
-                    val = float(aux_loss.detach().item()) / float(cfg.training.grad_accum_steps)
-                    accum_aux_loss = val if accum_aux_loss is None else accum_aux_loss + val
+                    aux_term = aux_loss.detach().float() * inv_accum
+                    aux_accum_t = aux_term if aux_accum_t is None else aux_accum_t + aux_term
+
+            accum_loss = float(loss_accum_t.item())
+            if not math.isfinite(accum_loss):
+                raise RuntimeError(
+                    f"Non-finite loss ({accum_loss}) at step {step}. "
+                    "Aborting without modifying config per AGENTS.md."
+                )
+            accum_aux_loss: float | None = None
+            if aux_accum_t is not None:
+                accum_aux_loss = float(aux_accum_t.item())
+                if not math.isfinite(accum_aux_loss):
+                    raise RuntimeError(
+                        f"Non-finite auxiliary loss ({accum_aux_loss}) at step {step}. "
+                        "Aborting without modifying config per AGENTS.md."
+                    )
 
             grad_norms = _check_and_clip_grads(
                 raw_model,

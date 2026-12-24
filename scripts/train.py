@@ -92,8 +92,15 @@ def main() -> int:
         )
         print(
             f"[Config] Arch={cfg.model.backend} | Mamba={cfg.model.mamba_adapter.backend} | "
-            f"Optimizer={cfg.training.optimizer} | BitLinear={cfg.model.bitlinear.mode} | "
-            f"Engram={cfg.model.engram.enabled} | GradCkpt={cfg.training.gradient_checkpointing} | "
+            f"Optimizer={cfg.training.optimizer} | BitLinear={cfg.model.bitlinear.mode} "
+            f"(RankAlign={cfg.model.bitlinear.rank_align}, "
+            f"NoDoubleNorm={cfg.model.bitlinear.skip_redundant_double_norm}, "
+            f"Int8MM={cfg.model.bitlinear.selective_int8_mm}) | "
+            f"Engram={cfg.model.engram.enabled} | GradCkpt={cfg.training.gradient_checkpointing} "
+            f"(CkptRatio={cfg.training.gradient_checkpointing_ratio:.2f}) | "
+            f"ChunkedCE={cfg.training.use_chunked_cross_entropy} "
+            f"(csz={cfg.training.chunked_ce_chunk_size}) | "
+            f"CompileMode={cfg.training.compile_mode} | "
             f"Resume={cfg.checkpoint.resume_from_checkpoint} | save_total_limit={cfg.checkpoint.save_total_limit}"
         )
 

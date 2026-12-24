@@ -20,7 +20,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .bitlinear import RMSNorm
+from .bitlinear import Int8TernaryLinearFn, RMSNorm, should_use_int8_mm
 
 TERNARY_BITS = math.log2(3.0)  # ~1.5849625 bits per ternary weight
 
@@ -52,6 +52,9 @@ class LowRankBitLinear(nn.Module):
         target_bits: float = 0.5,
         bias: bool = False,
         eps: float = 1e-5,
+        rank_align: int | None = None,
+        skip_input_norm: bool = False,
+        use_int8_mm: bool = False,
     ) -> None:
         super().__init__()
         if target_bits <= 0.0 or target_bits >= TERNARY_BITS:
@@ -63,12 +66,26 @@ class LowRankBitLinear(nn.Module):
         self.out_features = out_features
         self.target_bits = target_bits
         self.eps = eps
+        self.rank_align = rank_align
+        self.skip_input_norm = bool(skip_input_norm)
 
         virtual_params = in_features * out_features
         exact_rank = (target_bits * virtual_params) / (TERNARY_BITS * (in_features + out_features))
-        self.rank = max(1, int(math.floor(exact_rank)))
+        if rank_align is None:
+            self.rank = max(1, int(math.floor(exact_rank)))
+        else:
+            if rank_align < 8 or rank_align % 8 != 0:
+                raise ValueError(
+                    f"LowRankBitLinear rank_align={rank_align} must be a positive multiple of 8 (>= 8)."
+                )
+            self.rank = max(rank_align, int(round(exact_rank / float(rank_align))) * rank_align)
 
-        self.in_norm = RMSNorm(in_features, eps=eps)
+        self.use_int8_mm_a = bool(use_int8_mm) and should_use_int8_mm(in_features, self.rank)
+        self.use_int8_mm_b = bool(use_int8_mm) and should_use_int8_mm(self.rank, out_features)
+
+        self.in_norm: RMSNorm | None = (
+            None if self.skip_input_norm else RMSNorm(in_features, eps=eps)
+        )
         self.mid_norm = RMSNorm(self.rank, eps=eps)
         self.weight_a = nn.Parameter(torch.empty((self.rank, in_features), dtype=torch.float32))
         self.weight_b = nn.Parameter(torch.empty((out_features, self.rank), dtype=torch.float32))
@@ -98,19 +115,30 @@ class LowRankBitLinear(nn.Module):
         return (self.stored_weight_count * TERNARY_BITS) / float(self.virtual_weight_count)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x_q = _ste_activations_8bit(self.in_norm(x), self.eps)
-        w_a = _ste_ternary_weights(self.weight_a, self.eps)
-        w_b = _ste_ternary_weights(self.weight_b, self.eps)
+        x_norm = x if self.in_norm is None else self.in_norm(x)
+        if self.use_int8_mm_a:
+            mid = Int8TernaryLinearFn.apply(x_norm, self.weight_a, None, self.eps, False)
+        else:
+            x_q = _ste_activations_8bit(x_norm, self.eps)
+            w_a = _ste_ternary_weights(self.weight_a, self.eps)
+            if not torch.is_autocast_enabled() and w_a.dtype != x_q.dtype:
+                w_a = w_a.to(x_q.dtype)
+            mid = F.linear(x_q, w_a)
 
-        if not torch.is_autocast_enabled() and w_a.dtype != x_q.dtype:
-            w_a = w_a.to(x_q.dtype)
-            w_b = w_b.to(x_q.dtype)
-            bias = self.bias.to(x_q.dtype) if self.bias is not None else None
+        mid_norm = self.mid_norm(mid)
+        if self.use_int8_mm_b:
+            return Int8TernaryLinearFn.apply(
+                mid_norm, self.weight_b, self.bias, self.eps, False
+            )
+
+        mid_q = _ste_activations_8bit(mid_norm, self.eps)
+        w_b = _ste_ternary_weights(self.weight_b, self.eps)
+        if not torch.is_autocast_enabled() and w_b.dtype != mid_q.dtype:
+            w_b = w_b.to(mid_q.dtype)
+            bias = self.bias.to(mid_q.dtype) if self.bias is not None else None
         else:
             bias = self.bias
 
-        mid = F.linear(x_q, w_a)
-        mid_q = _ste_activations_8bit(self.mid_norm(mid), self.eps)
         return F.linear(mid_q, w_b, bias)
 
     def extra_repr(self) -> str:

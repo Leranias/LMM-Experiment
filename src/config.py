@@ -24,6 +24,7 @@ ALLOWED_MAMBA_BACKENDS = {"pytorch_ssm", "mamba_ssm"}
 ALLOWED_MODEL_BACKENDS = {"hybrid_mamba", "mla"}
 ALLOWED_OPTIMIZERS = {"adamw", "adamw8bit", "adamw_fused"}
 ALLOWED_LR_SCHEDULES = {"cosine", "constant"}
+ALLOWED_COMPILE_MODES = {"default", "regional"}
 MAX_SAVE_TOTAL_LIMIT = 2
 
 
@@ -72,6 +73,9 @@ class BitLinearConfig:
     dead_code_threshold: float | None = None
     commitment_weight: float | None = None
     edge_blocks_quant_mode: str | None = None
+    rank_align: int | None = None
+    skip_redundant_double_norm: bool = False
+    selective_int8_mm: bool = False
 
 
 @dataclass(frozen=True)
@@ -198,8 +202,12 @@ class TrainLoopConfig:
     warmup_steps: int
     lr_schedule: str
     gradient_checkpointing: bool = False
+    gradient_checkpointing_ratio: float = 1.0
     use_liger_cross_entropy: bool = False
+    use_chunked_cross_entropy: bool = False
+    chunked_ce_chunk_size: int = 512
     torch_compile: bool = False
+    compile_mode: str = "default"
 
 
 @dataclass(frozen=True)
@@ -438,6 +446,19 @@ def _parse_model(raw: dict[str, Any]) -> ModelConfig:
                 f"Allowed: {sorted(ALLOWED_EDGE_QUANT_MODES)}"
             )
 
+    rank_align_raw = bl_raw.get("rank_align", None)
+    if isinstance(rank_align_raw, bool):
+        raise ConfigValidationError(
+            "Invalid model.bitlinear.rank_align: boolean values are not allowed; expected None or positive multiple of 8."
+        )
+    rank_align = None if rank_align_raw is None else int(rank_align_raw)
+    if rank_align is not None and (rank_align < 8 or rank_align % 8 != 0):
+        raise ConfigValidationError(
+            f"Invalid model.bitlinear.rank_align={rank_align}. Must be None or a positive multiple of 8 (>= 8)."
+        )
+    skip_redundant_double_norm = bool(bl_raw.get("skip_redundant_double_norm", False))
+    selective_int8_mm = bool(bl_raw.get("selective_int8_mm", False))
+
     bitlinear = BitLinearConfig(
         enabled=bl_enabled,
         mode=bl_mode,
@@ -449,6 +470,9 @@ def _parse_model(raw: dict[str, Any]) -> ModelConfig:
         dead_code_threshold=dead_code_threshold,
         commitment_weight=commitment_weight,
         edge_blocks_quant_mode=edge_blocks_quant_mode,
+        rank_align=rank_align,
+        skip_redundant_double_norm=skip_redundant_double_norm,
+        selective_int8_mm=selective_int8_mm,
     )
 
     eg_raw = _require(m_raw, "engram", "model")
@@ -682,6 +706,34 @@ def parse_train_config(raw: dict[str, Any]) -> TrainExperimentConfig:
     if max_steps < 1 or batch_size < 1 or grad_accum_steps < 1 or warmup_steps < 0:
         raise ConfigValidationError("Invalid max_steps / batch_size / grad_accum_steps / warmup_steps.")
 
+    gradient_checkpointing = bool(t_raw.get("gradient_checkpointing", False))
+    gradient_checkpointing_ratio = float(t_raw.get("gradient_checkpointing_ratio", 1.0))
+    if not (0.0 < gradient_checkpointing_ratio <= 1.0):
+        raise ConfigValidationError(
+            f"Invalid training.gradient_checkpointing_ratio={gradient_checkpointing_ratio}. "
+            "Must be in (0.0, 1.0]."
+        )
+
+    use_liger_cross_entropy = bool(t_raw.get("use_liger_cross_entropy", False))
+    use_chunked_cross_entropy = bool(t_raw.get("use_chunked_cross_entropy", False))
+    if use_liger_cross_entropy and use_chunked_cross_entropy:
+        raise ConfigValidationError(
+            "Invalid config: training.use_liger_cross_entropy=true and "
+            "training.use_chunked_cross_entropy=true cannot both be enabled simultaneously."
+        )
+
+    chunked_ce_chunk_size = int(t_raw.get("chunked_ce_chunk_size", 512))
+    if chunked_ce_chunk_size < 16:
+        raise ConfigValidationError(
+            f"Invalid training.chunked_ce_chunk_size={chunked_ce_chunk_size}. Must be >= 16."
+        )
+
+    compile_mode = str(t_raw.get("compile_mode", "default"))
+    if compile_mode not in ALLOWED_COMPILE_MODES:
+        raise ConfigValidationError(
+            f"Invalid training.compile_mode='{compile_mode}'. Allowed: {sorted(ALLOWED_COMPILE_MODES)}"
+        )
+
     training = TrainLoopConfig(
         device=str(_require(t_raw, "device", "training")),
         optimizer=optimizer,
@@ -695,9 +747,13 @@ def parse_train_config(raw: dict[str, Any]) -> TrainExperimentConfig:
         grad_accum_steps=grad_accum_steps,
         warmup_steps=warmup_steps,
         lr_schedule=lr_schedule,
-        gradient_checkpointing=bool(t_raw.get("gradient_checkpointing", False)),
-        use_liger_cross_entropy=bool(t_raw.get("use_liger_cross_entropy", False)),
+        gradient_checkpointing=gradient_checkpointing,
+        gradient_checkpointing_ratio=gradient_checkpointing_ratio,
+        use_liger_cross_entropy=use_liger_cross_entropy,
+        use_chunked_cross_entropy=use_chunked_cross_entropy,
+        chunked_ce_chunk_size=chunked_ce_chunk_size,
         torch_compile=bool(t_raw.get("torch_compile", False)),
+        compile_mode=compile_mode,
     )
 
     checkpoint = _parse_checkpoint(raw, require_cleanup_flag=False)

@@ -167,9 +167,18 @@ class EngramTable(nn.Module):
         gate = torch.sigmoid(dot / math.sqrt(self.hidden_size)).to(v.dtype)
         return gate * v
 
-    def forward(self, hidden_states: torch.Tensor, input_ids: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor,
+        precomputed_indices: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Return gated Engram residual update of shape (B, T, hidden_size)."""
-        indices = self.compute_hash_indices(input_ids)  # (B, T, num_tables)
+        indices = (
+            precomputed_indices
+            if precomputed_indices is not None
+            else self.compute_hash_indices(input_ids)
+        )  # (B, T, num_tables)
         gated_v = self._compute_gated_values(hidden_states, indices)
 
         # Strictly causal left-padded depthwise Conv1d refinement

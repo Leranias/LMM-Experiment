@@ -58,7 +58,8 @@ class MultiHeadLatentAttention(nn.Module):
         qk_rope_head_dim: int,
         v_head_dim: int,
         rms_norm_eps: float,
-        linear_builder: Callable[[int, int], nn.Module],
+        linear_builder: Callable[..., nn.Module],
+        skip_redundant_double_norm: bool = False,
     ) -> None:
         super().__init__()
         if qk_rope_head_dim < 2 or qk_rope_head_dim % 2 != 0:
@@ -76,24 +77,42 @@ class MultiHeadLatentAttention(nn.Module):
         self.qk_rope_head_dim = qk_rope_head_dim
         self.qk_head_dim = qk_nope_head_dim + qk_rope_head_dim
         self.v_head_dim = v_head_dim
+        self.skip_redundant_double_norm = bool(skip_redundant_double_norm)
+
+        def _build_proj(in_f: int, out_f: int, *, skip_in_norm: bool) -> nn.Module:
+            if skip_in_norm:
+                return linear_builder(in_f, out_f, skip_input_norm=True)
+            return linear_builder(in_f, out_f)
 
         # Low-rank Q compression & up-projection (quantized via model linear factory)
-        self.w_dq = linear_builder(hidden_size, q_lora_rank)
+        self.w_dq = _build_proj(
+            hidden_size, q_lora_rank, skip_in_norm=self.skip_redundant_double_norm
+        )
         self.q_norm = RMSNorm(q_lora_rank, eps=rms_norm_eps)
-        self.w_uq = linear_builder(q_lora_rank, num_heads * self.qk_head_dim)
+        self.w_uq = _build_proj(
+            q_lora_rank,
+            num_heads * self.qk_head_dim,
+            skip_in_norm=self.skip_redundant_double_norm,
+        )
 
         # Low-rank KV compression & up-projection (quantized via model linear factory)
-        self.w_dkv = linear_builder(hidden_size, kv_lora_rank)
+        self.w_dkv = _build_proj(
+            hidden_size, kv_lora_rank, skip_in_norm=self.skip_redundant_double_norm
+        )
         self.kv_norm = RMSNorm(kv_lora_rank, eps=rms_norm_eps)
-        self.w_ukv = linear_builder(kv_lora_rank, num_heads * (qk_nope_head_dim + v_head_dim))
+        self.w_ukv = _build_proj(
+            kv_lora_rank,
+            num_heads * (qk_nope_head_dim + v_head_dim),
+            skip_in_norm=self.skip_redundant_double_norm,
+        )
 
         # Decoupled shared single-head RoPE key projection kept in FP32/BF16 (unquantized)
         # so positional frequencies are never distorted by sub-1-bit quantization.
         self.w_kr = nn.Linear(hidden_size, qk_rope_head_dim, bias=False)
         nn.init.normal_(self.w_kr.weight, mean=0.0, std=0.02)
 
-        # Output projection (quantized via model linear factory)
-        self.w_o = linear_builder(num_heads * v_head_dim, hidden_size)
+        # Output projection (quantized via model linear factory; keeps input norm since SDPA precedes it)
+        self.w_o = _build_proj(num_heads * v_head_dim, hidden_size, skip_in_norm=False)
 
     def kv_cache_elements_per_token(self) -> int:
         """Floats stored per token in MLA compressed cache: kv_lora_rank + qk_rope_head_dim."""
