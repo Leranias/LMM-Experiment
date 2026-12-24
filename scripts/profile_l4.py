@@ -553,8 +553,8 @@ def run_dynamo_explain(
     cfg: TrainExperimentConfig,
     device: torch.device,
 ) -> dict[str, Any]:
-    """Run 1-shot torch._dynamo.explain on 1 microbatch and reset Dynamo state afterward."""
-    bsz = cfg.training.batch_size
+    """Run 1-shot torch._dynamo.explain at batch_size=1 under torch.no_grad() and reset Dynamo afterward."""
+    bsz = 1
     ctx = torch.randint(0, cfg.model.vocab_size, (bsz, cfg.data.context_len), device=device, dtype=torch.long)
     tgt = torch.randint(0, cfg.model.vocab_size, (bsz, cfg.data.target_len), device=device, dtype=torch.long)
     use_ctx = ctx if (cfg.model.backend == "mla" or cfg.model.mamba_adapter.enabled) else None
@@ -567,31 +567,42 @@ def run_dynamo_explain(
 
     raw_model.train()
     torch._dynamo.reset()
-    with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
-        explanation = torch._dynamo.explain(_call)(tgt, use_ctx)
+    try:
+        with torch.no_grad(), torch.amp.autocast(
+            device_type=device.type, dtype=amp_dtype, enabled=amp_enabled
+        ):
+            explanation = torch._dynamo.explain(_call)(tgt, use_ctx)
 
-    reasons: list[str] = []
-    seen: set[str] = set()
-    for br in explanation.break_reasons:
-        txt = f"{getattr(br, 'reason', str(br))}"
-        user_stack = getattr(br, "user_stack", None)
-        if user_stack:
-            top = user_stack[-1]
-            txt = f"{Path(top.filename).name}:{top.lineno} -> {txt}"
-        if txt not in seen:
-            seen.add(txt)
-            reasons.append(txt)
+        reasons: list[str] = []
+        seen: set[str] = set()
+        for br in explanation.break_reasons:
+            txt = f"{getattr(br, 'reason', str(br))}"
+            user_stack = getattr(br, "user_stack", None)
+            if user_stack:
+                top = user_stack[-1]
+                txt = f"{Path(top.filename).name}:{top.lineno} -> {txt}"
+            if txt not in seen:
+                seen.add(txt)
+                reasons.append(txt)
 
-    result = {
-        "graph_count": int(explanation.graph_count),
-        "graph_break_count": int(explanation.graph_break_count),
-        "op_count": int(explanation.op_count),
-        "break_reasons": reasons[:10],
-    }
-    torch._dynamo.reset()
-    del ctx, tgt
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
+        result: dict[str, Any] = {
+            "graph_count": int(explanation.graph_count),
+            "graph_break_count": int(explanation.graph_break_count),
+            "op_count": int(explanation.op_count),
+            "break_reasons": reasons[:10],
+        }
+    except torch.cuda.OutOfMemoryError as exc:
+        result = {
+            "graph_count": -1,
+            "graph_break_count": -1,
+            "op_count": -1,
+            "break_reasons": [f"skipped_oom (bsz=1, no_grad): {exc}"],
+        }
+    finally:
+        torch._dynamo.reset()
+        del ctx, tgt
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
     return result
 
 
