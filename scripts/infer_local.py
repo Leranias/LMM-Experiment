@@ -30,7 +30,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.config import TrainExperimentConfig, load_train_config
+from src.config import TrainExperimentConfig, load_train_config, parse_train_config
+from src.data.sft_streaming import format_chatml_prompt, resolve_chatml_stop_token_ids
 from src.model import HybridBitMambaEngramModel
 from src.model.dummy_model import build_mla_context_primer_ids
 from src.model.packed import (
@@ -82,6 +83,30 @@ def _print_top5(label: str, tok: Any, logits_1d: torch.Tensor) -> None:
         print(f"  #{rank}: {txt:<16s} (id={tid:6d}) | p={prob * 100:6.2f}%")
 
 
+def _load_any_config(config_path: str | Path) -> TrainExperimentConfig:
+    """Load either a standard pretraining YAML or an SFT YAML (configs/sft_1b.yaml) cleanly."""
+    import yaml
+
+    raw = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
+    if isinstance(raw, dict) and "data" not in raw and "sft" in raw:
+        sft = raw["sft"]
+        src0 = (sft.get("sources") or [{}])[0]
+        raw = dict(raw)
+        raw["data"] = {
+            "dataset_name": src0.get("dataset_name", "HuggingFaceTB/smoltalk2"),
+            "dataset_config": src0.get("dataset_config"),
+            "split": src0.get("split", "train"),
+            "text_column": "messages",
+            "tokenizer_name": sft["tokenizer_name"],
+            "streaming": True,
+            "shuffle_buffer_size": int(sft.get("shuffle_buffer_size", 1000)),
+            "context_len": 1,
+            "target_len": max(2, int(sft.get("seq_len", 1024)) - 1),
+        }
+        return parse_train_config(raw)
+    return load_train_config(config_path)
+
+
 def load_model_for_inference(
     checkpoint_path: str | Path,
     config_path: str | Path | None,
@@ -128,7 +153,7 @@ def load_model_for_inference(
     # Standard unpacked training checkpoint (.pt)
     if config_path is None:
         raise ValueError("--config is required when loading an unpacked training checkpoint.")
-    cfg = load_train_config(config_path)
+    cfg = _load_any_config(config_path)
     model = HybridBitMambaEngramModel(cfg.model)
     for param in model.parameters():
         param.data = param.data.to(dtype=weight_dtype)
@@ -279,6 +304,139 @@ def generate_text(
     return tok.decode(gen_only, skip_special_tokens=True), new_tok_count / dt, new_tok_count
 
 
+@torch.no_grad()
+def generate_chat_reply(
+    model: HybridBitMambaEngramModel,
+    cfg: TrainExperimentConfig,
+    tok: Any,
+    messages: list[dict[str, str]],
+    device: torch.device,
+    *,
+    max_new_tokens: int,
+    temperature: float,
+    top_k: int,
+    top_p: float,
+    repetition_penalty: float,
+    use_cache: bool,
+    autocast_dtype: torch.dtype | None,
+    primer_len: int = 0,
+    seed: int | None = None,
+) -> tuple[str, float, int]:
+    """Format `messages` with ChatML, stop cleanly at <|im_end|>, and return (reply, tok/s, n_tok)."""
+    stop_ids = resolve_chatml_stop_token_ids(tok)
+    primer_ids = _build_primer_ids(tok, primer_len) if primer_len > 0 else []
+
+    # Trim oldest non-system (user, assistant) turn pairs if prompt approaches max_seq_len
+    trimmed = list(messages)
+    budget = max(32, cfg.model.max_seq_len - max_new_tokens - len(primer_ids))
+    while True:
+        prompt_text = format_chatml_prompt(trimmed, add_generation_prompt=True)
+        prompt_ids = tok.encode(prompt_text, add_special_tokens=False)
+        if len(prompt_ids) <= budget or len(trimmed) <= 2:
+            if len(prompt_ids) > budget:
+                prompt_ids = prompt_ids[-budget:]
+            break
+        # Drop oldest non-system message pair (keep system prompt at index 0 if present)
+        drop_idx = 1 if (trimmed and trimmed[0].get("role") == "system") else 0
+        if drop_idx + 1 < len(trimmed) - 1:
+            trimmed.pop(drop_idx)
+            trimmed.pop(drop_idx)
+        else:
+            trimmed.pop(drop_idx)
+
+    full_ids = primer_ids + prompt_ids
+    inp = torch.tensor([full_ids], dtype=torch.long, device=device)
+
+    t0 = time.perf_counter()
+    out_ids = model.generate(
+        prompt_ids=inp,
+        max_new_tokens=max_new_tokens,
+        temperature=temperature,
+        top_k=top_k,
+        top_p=top_p,
+        repetition_penalty=repetition_penalty,
+        repetition_penalty_start_idx=len(primer_ids),
+        stop_token_ids=stop_ids,
+        autocast_dtype=autocast_dtype,
+        seed=seed,
+        use_cache=use_cache,
+    )[0].tolist()
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    dt = max(time.perf_counter() - t0, 1e-6)
+
+    reply_ids = out_ids[len(full_ids) :]
+    n_tok = len(reply_ids)
+    if reply_ids and reply_ids[-1] in stop_ids:
+        reply_ids = reply_ids[:-1]
+    reply = tok.decode(reply_ids, skip_special_tokens=True).strip()
+    return reply, n_tok / dt, n_tok
+
+
+def run_chat_loop(
+    *,
+    model: HybridBitMambaEngramModel,
+    cfg: TrainExperimentConfig,
+    tok: Any,
+    device: torch.device,
+    autocast_dtype: torch.dtype | None,
+    system_prompt: str,
+    max_new_tokens: int,
+    temperature: float,
+    top_k: int,
+    top_p: float,
+    repetition_penalty: float,
+    use_cache: bool,
+    primer_len: int,
+) -> None:
+    """Interactive ChatML multi-turn REPL (stops cleanly at <|im_end|>)."""
+    messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
+    print(
+        f"\n================ CHATML MODE (primer_len={primer_len} | cache={use_cache} | "
+        f"temp={temperature} | top_p={top_p} | rep_pen={repetition_penalty}) ================"
+    )
+    print("Commands: '/reset' to clear history, '/system <text>' to change system prompt, 'quit' to exit.")
+
+    while True:
+        try:
+            user_text = input("\nYou> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            break
+        if not user_text:
+            continue
+        if user_text.lower() in ("quit", "exit"):
+            break
+        if user_text == "/reset":
+            messages = [{"role": "system", "content": system_prompt}]
+            print("[Chat] History cleared.")
+            continue
+        if user_text.startswith("/system "):
+            system_prompt = user_text[len("/system ") :].strip()
+            messages[0] = {"role": "system", "content": system_prompt}
+            print(f"[Chat] System prompt updated: {system_prompt}")
+            continue
+
+        messages.append({"role": "user", "content": user_text})
+        reply, tps, n_tok = generate_chat_reply(
+            model=model,
+            cfg=cfg,
+            tok=tok,
+            messages=messages,
+            device=device,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            repetition_penalty=repetition_penalty,
+            use_cache=use_cache,
+            autocast_dtype=autocast_dtype,
+            primer_len=primer_len,
+            seed=None,
+        )
+        messages.append({"role": "assistant", "content": reply})
+        print(f"\nAssistant ({n_tok} tok @ {tps:.1f} tok/s)> {reply}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Local RTX 3060 (12 GB) diagnostics & inference for MLA+LowRankBitLinear+Engram checkpoints."
@@ -300,7 +458,18 @@ def main() -> int:
         help="Neutral EOS-terminated context primer length (default: auto = cfg.data.context_len for short MLA prompts; 0 disables).",
     )
     parser.add_argument("--no-sanity-check", action="store_true", help="Skip initial Top-5 & KV-cache sanity check.")
-    parser.add_argument("--interactive", action="store_true", help="Start interactive prompt loop after initial run.")
+    parser.add_argument("--interactive", action="store_true", help="Start interactive raw-prompt loop after initial run.")
+    parser.add_argument(
+        "--chat",
+        action="store_true",
+        help="Start interactive ChatML multi-turn chat mode (stops cleanly at <|im_end|>, primer_len=0 for SFT).",
+    )
+    parser.add_argument(
+        "--system-prompt",
+        type=str,
+        default="You are a helpful, concise assistant.",
+        help="System prompt used in --chat mode.",
+    )
     parser.add_argument("--device", type=str, default="cuda", help="Inference device ('cuda' or 'cpu').")
     parser.add_argument(
         "--engram-device",
@@ -367,8 +536,30 @@ def main() -> int:
             f"docs_consumed={ex.get('docs_consumed', 0):,}"
         )
 
-    default_primer = cfg.data.context_len if cfg.model.backend == "mla" else 0
+    is_sft_ckpt = bool((meta.get("extra_state") or {}).get("sft", False))
+    if is_sft_ckpt:
+        print("[SFT]   Detected SFT checkpoint -> automatically using primer_len=0 (positions 0..255 healed).")
+
+    default_primer = 0 if (is_sft_ckpt or cfg.model.backend != "mla") else cfg.data.context_len
     primer_len = default_primer if args.primer_len is None else max(0, int(args.primer_len))
+
+    if args.chat:
+        run_chat_loop(
+            model=model,
+            cfg=cfg,
+            tok=tok,
+            device=device,
+            autocast_dtype=autocast_dtype,
+            system_prompt=args.system_prompt,
+            max_new_tokens=args.max_new_tokens,
+            temperature=args.temperature,
+            top_k=args.top_k,
+            top_p=args.top_p,
+            repetition_penalty=args.repetition_penalty,
+            use_cache=(not args.no_cache),
+            primer_len=(0 if (is_sft_ckpt and args.primer_len is None) else primer_len),
+        )
+        return 0
 
     if not args.no_sanity_check:
         run_sanity_check(

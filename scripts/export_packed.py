@@ -33,7 +33,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.config import load_train_config
+from src.config import TrainExperimentConfig, load_train_config, parse_train_config
 from src.model import HybridBitMambaEngramModel
 from src.model.packed import (
     EngramDevice,
@@ -77,7 +77,27 @@ def export_packed_checkpoint(
     src_size_mb = ckpt_file.stat().st_size / (1024.0**2)
     t0 = time.perf_counter()
 
-    cfg = load_train_config(config_path)
+    import yaml
+
+    raw_cfg = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
+    if isinstance(raw_cfg, dict) and "data" not in raw_cfg and "sft" in raw_cfg:
+        sft = raw_cfg["sft"]
+        src0 = (sft.get("sources") or [{}])[0]
+        raw_cfg = dict(raw_cfg)
+        raw_cfg["data"] = {
+            "dataset_name": src0.get("dataset_name", "HuggingFaceTB/smoltalk2"),
+            "dataset_config": src0.get("dataset_config"),
+            "split": src0.get("split", "train"),
+            "text_column": "messages",
+            "tokenizer_name": sft["tokenizer_name"],
+            "streaming": True,
+            "shuffle_buffer_size": int(sft.get("shuffle_buffer_size", 1000)),
+            "context_len": 1,
+            "target_len": max(2, int(sft.get("seq_len", 1024)) - 1),
+        }
+        cfg: TrainExperimentConfig = parse_train_config(raw_cfg)
+    else:
+        cfg = load_train_config(config_path)
     payload = torch.load(ckpt_file, map_location="cpu", weights_only=False)
     state_dict = _strip_compiled_prefix(payload["model_state_dict"])
 

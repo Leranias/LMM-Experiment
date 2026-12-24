@@ -977,6 +977,7 @@ class DummyQwenHybridModel(nn.Module):
         repetition_penalty: float = 1.0,
         repetition_penalty_start_idx: int = 0,
         eos_token_id: int | None = None,
+        stop_token_ids: list[int] | tuple[int, ...] | set[int] | None = None,
         autocast_dtype: torch.dtype | None = None,
         seed: int | None = None,
         use_cache: bool | None = None,
@@ -1013,6 +1014,9 @@ class DummyQwenHybridModel(nn.Module):
 
         generated = prompt_ids.clone()
         ctx_ids = prompt_ids if self.mamba_adapter is not None else None
+        stop_set: set[int] = set(int(t) for t in stop_token_ids) if stop_token_ids is not None else set()
+        if eos_token_id is not None:
+            stop_set.add(int(eos_token_id))
         set_stance = getattr(torch.compiler, "set_stance", None)
         stance_ctx = set_stance("force_eager") if callable(set_stance) else nullcontext()
 
@@ -1073,7 +1077,7 @@ class DummyQwenHybridModel(nn.Module):
                         next_token = _sample_next_token(step_logits[:, -1, :].float(), generated)
                         generated = torch.cat([generated, next_token], dim=1)
                         step_ids = next_token
-                        if eos_token_id is not None and int(next_token.item()) == eos_token_id:
+                        if stop_set and int(next_token.item()) in stop_set:
                             break
                 else:
                     for _ in range(max_new_tokens):
@@ -1092,7 +1096,7 @@ class DummyQwenHybridModel(nn.Module):
 
                         next_token = _sample_next_token(out["logits"][:, -1, :].float(), generated)
                         generated = torch.cat([generated, next_token], dim=1)
-                        if eos_token_id is not None and int(next_token.item()) == eos_token_id:
+                        if stop_set and int(next_token.item()) in stop_set:
                             break
         finally:
             self.train(was_training)

@@ -1,0 +1,153 @@
+# Paket 2: Supervised Fine-Tuning (SFT) Config for 1B-40k MLA + LowRankBitLinear + Engram
+# Goals:
+#   1. Heal positions 0..255 (full-sequence supervision from pos 0, NO prefix masking).
+#   2. Teach clean ChatML instruction following (<|im_start|>system/user/assistant ... <|im_end|>)
+#      with strict assistant-only loss masking (-100 on system/user/role headers & padding).
+#   3. Run on Colab (L4 / Blackwell) OR locally on RTX 3060 12 GB (via CLI overrides, 6.03 B/param stack).
+# RULE (AGENTS.md): Never modify hyperparameters, precision, or architecture silently.
+
+seed: 42
+
+precision:
+  master_dtype: bf16                        # BF16 Master Weights (2B weight + 2B grad)
+  autocast_dtype: bf16                      # Native BF16 Tensor Cores (Ampere / Ada / Blackwell)
+  use_autocast: true
+  stochastic_rounding: true                 # Unbiased IEEE-754 FP32->BF16 SR on weights
+  optimizer_state_dtype: int8               # Block-wise 8-bit states -> 6.03 B/param (~5.64 GiB static for 1B!)
+  optimizer_state_block_size: 256
+  optimizer_state_stochastic_rounding: true # Phase 2B: Unbiased SR on m_t -> int8
+
+# Exact 1:1 architecture match to configs/p3b_1b_l4_tier2.yaml (976.65M real / 1.86B virtual)
+model:
+  backend: "mla"
+  vocab_size: 151936
+  embed_dim: 768
+  hidden_size: 2048
+  num_layers: 28
+  num_heads: 16
+  num_kv_heads: 16
+  intermediate_size: 6656
+  max_seq_len: 1024
+  rms_norm_eps: 1.0e-6
+  rope_theta: 10000.0
+  tie_word_embeddings: true
+
+  mla:
+    num_heads: 16
+    kv_lora_rank: 512
+    q_lora_rank: 1280
+    qk_nope_head_dim: 96
+    qk_rope_head_dim: 32
+    v_head_dim: 128
+
+  bitlinear:
+    enabled: true
+    mode: "lowrank_bitlinear"
+    target_bits: 0.56
+    edge_blocks_quant_mode: "bitlinear"
+    rank_align: 64
+    skip_redundant_double_norm: true
+    selective_int8_mm: true
+    eps: 1.0e-5
+
+  engram:
+    enabled: true
+    layer_indices: [3, 7, 11, 15, 19, 23, 27]
+    table_size: 65536
+    ngram_orders: [2, 3]
+    num_heads: 4
+    head_dim: 64
+    conv_kernel_size: 4
+
+  mamba_adapter:
+    enabled: false
+    backend: "pytorch_ssm"
+    num_layers: 1
+    d_state: 16
+    d_conv: 4
+    expand: 2
+    num_memory_tokens: 1
+
+sft:
+  init_from_checkpoint: "/content/drive/MyDrive/LMM_Experiment/checkpoints/p3b_1b_blackwell_tier2/step_00040000/checkpoint.pt"
+  tokenizer_name: "Qwen/Qwen2.5-0.5B"
+  streaming: true                           # HARD RULE (AGENTS.md): Must always remain true
+  seq_len: 1024                             # Full 0..1023 position supervision (ZERO prefix masking!)
+  pack_sequences: true                      # Pack short ChatML dialogues densely from pos 0
+  strip_think_tags: true                    # Safety guard against <think>...</think> loops on 1B model
+  shuffle_buffer_size: 1000
+  chat_format: "chatml"
+  system_prompt: "You are a helpful, concise assistant."
+  sources:
+    - dataset_name: "HuggingFaceTB/smoltalk2"
+      dataset_config: "SFT"
+      split: "smoltalk_smollm3_everyday_conversations_no_think"
+      weight: 2.0
+    - dataset_name: "HuggingFaceTB/smoltalk2"
+      dataset_config: "SFT"
+      split: "smoltalk_smollm3_smol_magpie_ultra_no_think"
+      weight: 2.5
+    - dataset_name: "HuggingFaceTB/smoltalk2"
+      dataset_config: "SFT"
+      split: "OpenHermes_2.5_no_think"
+      weight: 2.0
+    - dataset_name: "HuggingFaceTB/smoltalk2"
+      dataset_config: "SFT"
+      split: "smoltalk_smollm3_systemchats_30k_no_think"
+      weight: 1.0
+    - dataset_name: "HuggingFaceTB/smoltalk2"
+      dataset_config: "SFT"
+      split: "tulu_3_sft_personas_instruction_following_no_think"
+      weight: 1.5
+    - dataset_name: "HuggingFaceTB/smoltalk2"
+      dataset_config: "SFT"
+      split: "Mixture_of_Thoughts_science_no_think"
+      weight: 1.0
+    # Optional extra distillation sources (uncomment to mix in):
+    # - dataset_name: "QuixiAI/dolphin"
+    #   dataset_config: null
+    #   split: "train"
+    #   weight: 1.0
+    # - dataset_name: "shisuiki/Qwen4-35B-A3B-Traces"
+    #   dataset_config: null
+    #   split: "train"
+    #   weight: 1.0
+
+training:
+  device: "cuda"
+  optimizer: "adamw_fused"
+  gradient_checkpointing: true
+  gradient_checkpointing_ratio: 1.0         # Full ckpt fits 12 GB RTX 3060 (use 0.25 on L4 / 0.0 on Blackwell)
+  use_chunked_cross_entropy: true           # Single-pass chunked FP32 LSE CE (low VRAM peak)
+  chunked_ce_chunk_size: 512
+  torch_compile: false                      # Fast startup for SFT (enable via --compile on Colab)
+  compile_mode: "regional"
+  learning_rate: 2.0e-5                     # Low SFT LR to preserve pretrained knowledge while healing pos 0..255
+  min_learning_rate: 2.0e-6
+  weight_decay: 0.01
+  betas: [0.9, 0.95]
+  grad_clip_norm: 1.0
+  max_steps: 2000                           # ~65.5M tokens at eff batch=32 x 1024
+  batch_size: 4
+  grad_accum_steps: 8
+  warmup_steps: 100
+  lr_schedule: "cosine"
+
+checkpoint:
+  dir: "/content/drive/MyDrive/LMM_Experiment/checkpoints/sft_1b_chatml"
+  save_every_steps: 250
+  save_total_limit: 2                       # HARD RULE (AGENTS.md): Must never exceed 2
+  resume_from_checkpoint: true
+
+logging:
+  output_dir: "/content/drive/MyDrive/LMM_Experiment/runs"
+  run_name: "sft_1b_chatml"
+  log_every_steps: 10
+  write_csv: true
+  write_jsonl: true
+
+generation:
+  prompt: "What is the scientific method? Explain it in two clear sentences."
+  max_new_tokens: 96
+  temperature: 0.7
+  top_k: 40
