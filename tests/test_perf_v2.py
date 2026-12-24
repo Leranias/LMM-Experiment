@@ -147,3 +147,40 @@ def test_paket_a_train_on_context_rejected_on_mamba_and_supervises_pos0(tmp_path
     assert res.final_loss is not None and res.final_loss > 0.0
     csv_text = res.metrics_csv_path.read_text(encoding="utf-8")
     assert "target_tokens_per_sec" in csv_text
+
+
+def test_paket_b_vectorized_engram_hash_is_bit_exact_and_zero_graph_breaks() -> None:
+    from src.model.engram import EngramTable, _HASH_MOD
+
+    eng = EngramTable(hidden_size=64, table_size=512, ngram_orders=(2, 3), num_heads=4, head_dim=8)
+    ids = torch.randint(0, 5000, (3, 32), dtype=torch.long)
+    fast_idx = eng.compute_hash_indices(ids)
+
+    # Scalar reference matching the exact original loop
+    tokens = ids.to(torch.int64) + 1
+    padded = torch.nn.functional.pad(tokens, (2, 0), value=0)
+    ref_list = []
+    t_idx = 0
+    for order in eng.ngram_orders:
+        slices = [padded[:, (2 - k) : (2 - k + 32)] for k in range(order)]
+        for _ in range(eng.num_heads):
+            h = eng.hash_seeds[t_idx].expand(3, 32).clone()
+            for k in range(order):
+                h = torch.remainder(h * eng.hash_mults[t_idx, k] + slices[k], _HASH_MOD)
+            ref_list.append(torch.remainder(h, eng.table_size) + eng.table_offsets[t_idx])
+            t_idx += 1
+    ref_idx = torch.stack(ref_list, dim=-1)
+    assert torch.equal(fast_idx, ref_idx)
+
+    if torch.cuda.is_available():
+        eng_cu = eng.cuda()
+        ids_cu = ids.cuda()
+        assert torch.equal(eng_cu.compute_hash_indices(ids_cu).cpu(), ref_idx)
+
+    # Zero Dynamo graph breaks on compute_hash_indices + forward
+    torch._dynamo.reset()
+    dev = next(eng.parameters()).device
+    x = torch.randn(3, 32, 64, device=dev)
+    exp = torch._dynamo.explain(lambda h_in, tok_in: eng(h_in, tok_in))(x, ids.to(dev))
+    assert exp.graph_break_count == 0
+    torch._dynamo.reset()

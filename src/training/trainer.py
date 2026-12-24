@@ -161,12 +161,13 @@ def _check_and_clip_grads(
     max_norm: float,
     *,
     compute_module_breakdown: bool = False,
-) -> dict[str, float]:
-    """Fused 1-sync gradient finiteness check, norm measurement, and in-place clipping.
+    extra_scalars: list[torch.Tensor] | None = None,
+) -> dict[str, Any]:
+    """Fused 1-sync gradient finiteness check, norm measurement, extra scalar readout, and clipping.
 
-    Replaces ~500-1100 per-tensor CPU-GPU syncs (.all() / .item()) with a single
-    torch._foreach_norm CUDA kernel + 1 scalar sync, falling back to per-layer inspection
-    ONLY if total_norm is non-finite (NaN/Inf).
+    Packs gradient total norm + optional loss/aux scalars into a SINGLE CPU-GPU sync per step
+    (1 `.tolist()` call instead of 2-3 separate `.item()` stalls), falling back to per-layer
+    inspection ONLY if total_norm is non-finite (NaN/Inf).
     """
     names: list[str] = []
     grads: list[torch.Tensor] = []
@@ -176,15 +177,30 @@ def _check_and_clip_grads(
             grads.append(param.grad)
 
     if not grads:
-        return {"total": 0.0, "bitlinear": 0.0, "engram": 0.0, "mamba_adapter": 0.0}
+        extra_vals = [float(t.item()) for t in (extra_scalars or [])]
+        return {
+            "total": 0.0,
+            "bitlinear": 0.0,
+            "engram": 0.0,
+            "mamba_adapter": 0.0,
+            "extra_scalars": extra_vals,
+        }
 
     # Single fused multi-tensor CUDA kernel computing exact FP32 L2 norm for every gradient tensor
     per_tensor_norms = torch._foreach_norm(grads, 2.0, dtype=torch.float32)
     norms_fp32 = torch.stack(per_tensor_norms)
     total_norm_t = torch.linalg.vector_norm(norms_fp32, ord=2.0)
 
-    # Single CPU-GPU sync per step to check NaN/Inf and compute clip factor
-    total_norm = float(total_norm_t.item())
+    # Single CPU-GPU sync per step combining total_norm + any loss/aux scalars
+    if extra_scalars:
+        sync_vec = torch.stack([total_norm_t] + [t.to(torch.float32).reshape(()) for t in extra_scalars])
+        synced = sync_vec.cpu().tolist()
+        total_norm = float(synced[0])
+        extra_vals = [float(v) for v in synced[1:]]
+    else:
+        total_norm = float(total_norm_t.item())
+        extra_vals = []
+
     if not math.isfinite(total_norm):
         bad = [n for n, g in zip(names, grads) if not torch.isfinite(g).all()]
         raise RuntimeError(
@@ -198,7 +214,13 @@ def _check_and_clip_grads(
             torch._foreach_mul_(grads, clip_coef)
 
     if not compute_module_breakdown:
-        return {"total": total_norm, "bitlinear": 0.0, "engram": 0.0, "mamba_adapter": 0.0}
+        return {
+            "total": total_norm,
+            "bitlinear": 0.0,
+            "engram": 0.0,
+            "mamba_adapter": 0.0,
+            "extra_scalars": extra_vals,
+        }
 
     # Single bulk D2H transfer ONLY on logging steps
     sq: dict[str, float] = {"bitlinear": 0.0, "engram": 0.0, "mamba_adapter": 0.0, "other": 0.0}
@@ -209,6 +231,7 @@ def _check_and_clip_grads(
         "bitlinear": sq["bitlinear"] ** 0.5,
         "engram": sq["engram"] ** 0.5,
         "mamba_adapter": sq["mamba_adapter"] ** 0.5,
+        "extra_scalars": extra_vals,
     }
 
 
@@ -443,15 +466,14 @@ def train_streaming(
             inv_accum = 1.0 / float(cfg.training.grad_accum_steps)
 
             for _ in range(cfg.training.grad_accum_steps):
-                context_ids, target_ids = stream.next_batch(device)
                 amp_ctx = (
                     torch.amp.autocast(device_type=device.type, dtype=autocast_dtype)
                     if use_amp
                     else nullcontext()
                 )
-                with amp_ctx:
-                    if train_on_ctx:
-                        full_ids = torch.cat([context_ids, target_ids], dim=1)
+                if train_on_ctx:
+                    full_ids = stream.next_packed_window(device)
+                    with amp_ctx:
                         full_labels = build_packed_pretrain_labels(
                             full_ids,
                             eos_id_int,
@@ -469,7 +491,9 @@ def train_streaming(
                             return_logits=False,
                             attn_mask=doc_mask,
                         )
-                    else:
+                else:
+                    context_ids, target_ids = stream.next_batch(device)
+                    with amp_ctx:
                         use_ctx = (
                             context_ids
                             if (cfg.model.backend == "mla" or cfg.model.mamba_adapter.enabled)
@@ -481,8 +505,8 @@ def train_streaming(
                             labels=target_ids,
                             return_logits=False,
                         )
-                    raw_loss = out["loss"]
-                    aux_loss = out.get("aux_loss")
+                raw_loss = out["loss"]
+                aux_loss = out.get("aux_loss")
 
                 total_loss = raw_loss + aux_loss if aux_loss is not None else raw_loss
                 scaled_loss = total_loss * inv_accum
@@ -492,7 +516,16 @@ def train_streaming(
                     aux_term = aux_loss.detach().float() * inv_accum
                     aux_accum_t = aux_term if aux_accum_t is None else aux_accum_t + aux_term
 
-            accum_loss = float(loss_accum_t.item())
+            # Fuse loss, optional aux_loss, and total grad_norm into ONE CPU-GPU sync per step
+            scalars_to_sync = [loss_accum_t] + ([aux_accum_t] if aux_accum_t is not None else [])
+            grad_norms = _check_and_clip_grads(
+                raw_model,
+                cfg.training.grad_clip_norm,
+                compute_module_breakdown=is_log_step,
+                extra_scalars=scalars_to_sync,
+            )
+            synced_scalars = grad_norms["extra_scalars"]
+            accum_loss = float(synced_scalars[0])
             if not math.isfinite(accum_loss):
                 raise RuntimeError(
                     f"Non-finite loss ({accum_loss}) at step {step}. "
@@ -500,18 +533,12 @@ def train_streaming(
                 )
             accum_aux_loss: float | None = None
             if aux_accum_t is not None:
-                accum_aux_loss = float(aux_accum_t.item())
+                accum_aux_loss = float(synced_scalars[1])
                 if not math.isfinite(accum_aux_loss):
                     raise RuntimeError(
                         f"Non-finite auxiliary loss ({accum_aux_loss}) at step {step}. "
                         "Aborting without modifying config per AGENTS.md."
                     )
-
-            grad_norms = _check_and_clip_grads(
-                raw_model,
-                cfg.training.grad_clip_norm,
-                compute_module_breakdown=is_log_step,
-            )
             current_lr = float(optimizer.param_groups[0]["lr"])
             optimizer.step()
             scheduler.step()

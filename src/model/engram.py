@@ -120,31 +120,31 @@ class EngramTable(nn.Module):
             raise ValueError(f"Expected input_ids of shape (B, T), got {tuple(input_ids.shape)}")
 
         bsz, seq_len = input_ids.shape
-        device = input_ids.device
         tokens = input_ids.to(torch.int64) + 1  # Shift by +1 so token ID 0 differs from left-pad 0
 
         max_order = max(self.ngram_orders)
         # Left-pad once with zeros so position t sees (t - k) for k = 0..order-1
         padded = F.pad(tokens, (max_order - 1, 0), value=0)
 
-        all_indices: list[torch.Tensor] = []
-        table_idx = 0
+        # Vectorize across all heads per N-gram order (bit-exact with scalar loop, ~4x fewer kernels)
+        order_chunks: list[torch.Tensor] = []
+        head_start = 0
         for order in self.ngram_orders:
-            # Extract causal N-gram window slices for offsets k = 0..order-1
-            slices = [
-                padded[:, (max_order - 1 - k) : (max_order - 1 - k + seq_len)]
-                for k in range(order)
-            ]
-            for _ in range(self.num_heads):
-                h = self.hash_seeds[table_idx].expand(bsz, seq_len).clone()
-                for k in range(order):
-                    mult = self.hash_mults[table_idx, k]
-                    h = torch.remainder(h * mult + slices[k], _HASH_MOD)
-                idx = torch.remainder(h, self.table_size) + self.table_offsets[table_idx]
-                all_indices.append(idx)
-                table_idx += 1
+            head_end = head_start + self.num_heads
+            h = self.hash_seeds[head_start:head_end].view(1, 1, self.num_heads).expand(
+                bsz, seq_len, self.num_heads
+            )
+            mults_o = self.hash_mults[head_start:head_end, :order]
+            for k in range(order):
+                tok_k = padded[:, (max_order - 1 - k) : (max_order - 1 - k + seq_len)].unsqueeze(-1)
+                h = torch.remainder(h * mults_o[:, k].view(1, 1, self.num_heads) + tok_k, _HASH_MOD)
+            offsets_o = self.table_offsets[head_start:head_end].view(1, 1, self.num_heads)
+            order_chunks.append(torch.remainder(h, self.table_size) + offsets_o)
+            head_start = head_end
 
-        return torch.stack(all_indices, dim=-1).to(device)
+        if len(order_chunks) == 1:
+            return order_chunks[0]
+        return torch.cat(order_chunks, dim=-1)
 
     def _compute_gated_values(
         self,
@@ -162,9 +162,9 @@ class EngramTable(nn.Module):
         q_norm = self.query_norm(hidden_states)
         k_norm = self.key_norm(k)
 
-        # Context-aware scalar gate alpha in (0, 1) computed in FP32 for numerical stability
-        dot = (q_norm.float() * k_norm.float()).sum(dim=-1, keepdim=True)
-        gate = torch.sigmoid(dot / math.sqrt(self.hidden_size)).to(v.dtype)
+        # Context-aware scalar gate alpha in (0, 1) with FP32 sum reduction (zero FP32 [B,T,D] copies)
+        dot = (q_norm * k_norm).sum(dim=-1, keepdim=True, dtype=torch.float32)
+        gate = torch.sigmoid(dot * (1.0 / math.sqrt(self.hidden_size))).to(v.dtype)
         return gate * v
 
     def forward(

@@ -168,16 +168,16 @@ class PackedWindowStream:
 
     def next_batch(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
         """Return (context_ids, input_ids) tensors of shapes (B, context_len) and (B, target_len)."""
-        ctx_batch: list[list[int]] = []
-        tgt_batch: list[list[int]] = []
+        win_gpu = self.next_packed_window(device)
+        return win_gpu[:, : self.context_len], win_gpu[:, self.context_len :]
+
+    def next_packed_window(self, device: torch.device) -> torch.Tensor:
+        """Return a single contiguous (B, context_len + target_len) tensor (zero concat overhead)."""
+        win_batch: list[list[int]] = []
         for _ in range(self.batch_size):
             ctx, tgt = next(self._window_iter)
-            ctx_batch.append(ctx)
-            tgt_batch.append(tgt)
-
-        context_ids = torch.tensor(ctx_batch, dtype=torch.long, device=device)
-        input_ids = torch.tensor(tgt_batch, dtype=torch.long, device=device)
-        return context_ids, input_ids
+            win_batch.append(ctx + tgt)
+        return torch.tensor(win_batch, dtype=torch.long, device=device)
 
 
 class _StreamError:
@@ -222,20 +222,15 @@ class PrefetchWindowStream:
     def _producer_loop(self) -> None:
         try:
             while not self._stop_event.is_set():
-                ctx_batch: list[list[int]] = []
-                tgt_batch: list[list[int]] = []
+                win_batch: list[list[int]] = []
                 for _ in range(self._stream.batch_size):
                     ctx, tgt = next(self._stream._window_iter)
-                    ctx_batch.append(ctx)
-                    tgt_batch.append(tgt)
-                ctx_cpu = torch.tensor(ctx_batch, dtype=torch.long)
-                tgt_cpu = torch.tensor(tgt_batch, dtype=torch.long)
+                    win_batch.append(ctx + tgt)
+                win_cpu = torch.tensor(win_batch, dtype=torch.long)
                 if self._pin_memory:
-                    ctx_cpu = ctx_cpu.pin_memory()
-                    tgt_cpu = tgt_cpu.pin_memory()
+                    win_cpu = win_cpu.pin_memory()
                 item = (
-                    ctx_cpu,
-                    tgt_cpu,
+                    win_cpu,
                     self._stream.docs_consumed,
                     self._stream.windows_consumed,
                 )
@@ -254,21 +249,24 @@ class PrefetchWindowStream:
                     except queue.Full:
                         continue
 
-    def next_batch(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-        """Pop the next prefetched batch and transfer to device asynchronously (non_blocking=True)."""
+    def next_packed_window(self, device: torch.device) -> torch.Tensor:
+        """Pop the next prefetched contiguous (B, context_len + target_len) batch in 1 async DMA transfer."""
         if self._closed:
             raise RuntimeError("Cannot read from a closed PrefetchWindowStream.")
         item = self._queue.get()
         if isinstance(item, _StreamError):
             raise item.exc
-        ctx_cpu, tgt_cpu, docs_c, wins_c = item
+        win_cpu, docs_c, wins_c = item
         self.docs_consumed = docs_c
         self.windows_consumed = wins_c
         non_blocking = self._pin_memory and device.type == "cuda"
-        return (
-            ctx_cpu.to(device, non_blocking=non_blocking),
-            tgt_cpu.to(device, non_blocking=non_blocking),
-        )
+        return win_cpu.to(device, non_blocking=non_blocking)
+
+    def next_batch(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        """Pop the next prefetched batch as zero-copy (context_ids, input_ids) views from 1 async DMA transfer."""
+        win_gpu = self.next_packed_window(device)
+        c_len = self._stream.context_len
+        return win_gpu[:, :c_len], win_gpu[:, c_len:]
 
     def close(self) -> None:
         """Stop the producer thread cleanly and drain any queued items."""
