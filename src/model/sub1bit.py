@@ -20,7 +20,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .bitlinear import Int8TernaryLinearFn, RMSNorm, should_use_int8_mm
+from .bitlinear import FastTernaryLinearFn, Int8TernaryLinearFn, RMSNorm, should_use_int8_mm
+from .triton_kernels import fused_quant_ternary_int8
 
 TERNARY_BITS = math.log2(3.0)  # ~1.5849625 bits per ternary weight
 
@@ -55,6 +56,10 @@ class LowRankBitLinear(nn.Module):
         rank_align: int | None = None,
         skip_input_norm: bool = False,
         use_int8_mm: bool = False,
+        fast_ternary_autograd: bool = False,
+        cache_quantized_weights: bool = False,
+        matmul_backend: str = "auto",
+        use_triton_kernels: bool = False,
     ) -> None:
         super().__init__()
         if target_bits <= 0.0 or target_bits >= TERNARY_BITS:
@@ -80,8 +85,37 @@ class LowRankBitLinear(nn.Module):
                 )
             self.rank = max(rank_align, int(round(exact_rank / float(rank_align))) * rank_align)
 
-        self.use_int8_mm_a = bool(use_int8_mm) and should_use_int8_mm(in_features, self.rank)
-        self.use_int8_mm_b = bool(use_int8_mm) and should_use_int8_mm(self.rank, out_features)
+        self.matmul_backend = matmul_backend
+        if matmul_backend == "bf16":
+            self.use_int8_mm_a = False
+            self.use_int8_mm_b = False
+            self.use_fp8_mm_a = False
+            self.use_fp8_mm_b = False
+        elif matmul_backend == "int8":
+            self.use_int8_mm_a = (in_features % 8 == 0) and (self.rank % 8 == 0)
+            self.use_int8_mm_b = (self.rank % 8 == 0) and (out_features % 8 == 0)
+            self.use_fp8_mm_a = False
+            self.use_fp8_mm_b = False
+        elif matmul_backend == "fp8":
+            self.use_int8_mm_a = bool(use_int8_mm) and should_use_int8_mm(in_features, self.rank)
+            self.use_int8_mm_b = bool(use_int8_mm) and should_use_int8_mm(self.rank, out_features)
+            self.use_fp8_mm_a = (in_features % 16 == 0) and (self.rank % 16 == 0)
+            self.use_fp8_mm_b = (self.rank % 16 == 0) and (out_features % 16 == 0)
+        else:  # "auto"
+            self.use_int8_mm_a = bool(use_int8_mm) and should_use_int8_mm(in_features, self.rank)
+            self.use_int8_mm_b = bool(use_int8_mm) and should_use_int8_mm(self.rank, out_features)
+            self.use_fp8_mm_a = False
+            self.use_fp8_mm_b = False
+
+        self.fast_ternary_autograd = bool(fast_ternary_autograd)
+        self.cache_quantized_weights = bool(cache_quantized_weights)
+        self.use_triton_kernels = bool(use_triton_kernels)
+        self._cache_key_a: tuple[int, int, torch.device] | None = None
+        self._cached_wa_i8: torch.Tensor | None = None
+        self._cached_sa: torch.Tensor | None = None
+        self._cache_key_b: tuple[int, int, torch.device] | None = None
+        self._cached_wb_i8: torch.Tensor | None = None
+        self._cached_sb: torch.Tensor | None = None
 
         self.in_norm: RMSNorm | None = (
             None if self.skip_input_norm else RMSNorm(in_features, eps=eps)
@@ -114,9 +148,53 @@ class LowRankBitLinear(nn.Module):
     def effective_bits_per_param(self) -> float:
         return (self.stored_weight_count * TERNARY_BITS) / float(self.virtual_weight_count)
 
+    def _get_cached_a(self) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if not self.cache_quantized_weights or torch.compiler.is_compiling():
+            return None, None
+        key = (self.weight_a.data_ptr(), self.weight_a._version, self.weight_a.device)
+        if self._cache_key_a == key and self._cached_wa_i8 is not None and self._cached_sa is not None:
+            return self._cached_wa_i8, self._cached_sa
+        with torch.no_grad():
+            wa_i8, sa = fused_quant_ternary_int8(
+                self.weight_a, eps=self.eps, is_binary=False, use_triton=self.use_triton_kernels
+            )
+        self._cache_key_a = key
+        self._cached_wa_i8 = wa_i8
+        self._cached_sa = sa
+        return wa_i8, sa
+
+    def _get_cached_b(self) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if not self.cache_quantized_weights or torch.compiler.is_compiling():
+            return None, None
+        key = (self.weight_b.data_ptr(), self.weight_b._version, self.weight_b.device)
+        if self._cache_key_b == key and self._cached_wb_i8 is not None and self._cached_sb is not None:
+            return self._cached_wb_i8, self._cached_sb
+        with torch.no_grad():
+            wb_i8, sb = fused_quant_ternary_int8(
+                self.weight_b, eps=self.eps, is_binary=False, use_triton=self.use_triton_kernels
+            )
+        self._cache_key_b = key
+        self._cached_wb_i8 = wb_i8
+        self._cached_sb = sb
+        return wb_i8, sb
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x_norm = x if self.in_norm is None else self.in_norm(x)
-        if self.use_int8_mm_a:
+        if self.fast_ternary_autograd or self.use_fp8_mm_a:
+            cwa, csa = self._get_cached_a()
+            mid = FastTernaryLinearFn.apply(
+                x_norm,
+                self.weight_a,
+                None,
+                self.eps,
+                False,
+                self.use_int8_mm_a,
+                self.use_fp8_mm_a,
+                self.use_triton_kernels,
+                cwa,
+                csa,
+            )
+        elif self.use_int8_mm_a:
             mid = Int8TernaryLinearFn.apply(x_norm, self.weight_a, None, self.eps, False)
         else:
             x_q = _ste_activations_8bit(x_norm, self.eps)
@@ -126,6 +204,20 @@ class LowRankBitLinear(nn.Module):
             mid = F.linear(x_q, w_a)
 
         mid_norm = self.mid_norm(mid)
+        if self.fast_ternary_autograd or self.use_fp8_mm_b:
+            cwb, csb = self._get_cached_b()
+            return FastTernaryLinearFn.apply(
+                mid_norm,
+                self.weight_b,
+                self.bias,
+                self.eps,
+                False,
+                self.use_int8_mm_b,
+                self.use_fp8_mm_b,
+                self.use_triton_kernels,
+                cwb,
+                csb,
+            )
         if self.use_int8_mm_b:
             return Int8TernaryLinearFn.apply(
                 mid_norm, self.weight_b, self.bias, self.eps, False

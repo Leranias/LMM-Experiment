@@ -26,6 +26,7 @@ from .engram import EngramTable
 from .mamba_adapter import MambaContextAdapter
 from .mla import MLAKVCache, MultiHeadLatentAttention
 from .sub1bit import TERNARY_BITS, CodebookLinear, LowRankBitLinear
+from .triton_kernels import fused_swiglu
 
 QUANTIZED_LINEAR_PROJ_NAMES = (
     "q_proj",
@@ -67,6 +68,10 @@ def _build_linear(
             eps=cfg.bitlinear.eps,
             skip_input_norm=skip_input_norm,
             use_int8_mm=cfg.bitlinear.selective_int8_mm,
+            fast_ternary_autograd=cfg.bitlinear.fast_ternary_autograd,
+            cache_quantized_weights=cfg.bitlinear.cache_quantized_weights,
+            matmul_backend=cfg.bitlinear.matmul_backend,
+            use_triton_kernels=cfg.bitlinear.use_triton_kernels,
         )
     if mode == "lowrank_bitlinear":
         assert cfg.bitlinear.target_bits is not None
@@ -79,6 +84,10 @@ def _build_linear(
             rank_align=cfg.bitlinear.rank_align,
             skip_input_norm=skip_input_norm,
             use_int8_mm=cfg.bitlinear.selective_int8_mm,
+            fast_ternary_autograd=cfg.bitlinear.fast_ternary_autograd,
+            cache_quantized_weights=cfg.bitlinear.cache_quantized_weights,
+            matmul_backend=cfg.bitlinear.matmul_backend,
+            use_triton_kernels=cfg.bitlinear.use_triton_kernels,
         )
     if mode == "codebook":
         assert cfg.bitlinear.codebook_size is not None
@@ -204,6 +213,7 @@ class SwiGLUMLP(nn.Module):
             mode_override=mode_override,
             skip_input_norm=skip_in,
         )
+        self.use_triton_swiglu = bool(cfg.bitlinear.use_triton_kernels)
         self.down_proj = _build_linear(
             cfg.intermediate_size,
             cfg.hidden_size,
@@ -213,6 +223,8 @@ class SwiGLUMLP(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.use_triton_swiglu:
+            return self.down_proj(fused_swiglu(self.gate_proj(x), self.up_proj(x), use_triton=True))
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 

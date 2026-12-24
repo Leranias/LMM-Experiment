@@ -19,6 +19,7 @@ ALLOWED_MASTER_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": 
 ALLOWED_AUTOCAST_DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
 ALLOWED_OPTIMIZER_STATE_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16, "int8": torch.int8}
 ALLOWED_BITLINEAR_MODES = {"1.58bit", "1bit", "lowrank_bitlinear", "codebook", "none"}
+ALLOWED_MATMUL_BACKENDS = {"auto", "bf16", "int8", "fp8"}
 ALLOWED_EDGE_QUANT_MODES = {"bitlinear", "1.58bit", "1bit"}
 ALLOWED_MAMBA_BACKENDS = {"pytorch_ssm", "mamba_ssm"}
 ALLOWED_MODEL_BACKENDS = {"hybrid_mamba", "mla"}
@@ -76,6 +77,10 @@ class BitLinearConfig:
     rank_align: int | None = None
     skip_redundant_double_norm: bool = False
     selective_int8_mm: bool = False
+    fast_ternary_autograd: bool = False
+    cache_quantized_weights: bool = False
+    matmul_backend: str = "auto"
+    use_triton_kernels: bool = False
 
 
 @dataclass(frozen=True)
@@ -461,6 +466,15 @@ def _parse_model(raw: dict[str, Any]) -> ModelConfig:
         )
     skip_redundant_double_norm = bool(bl_raw.get("skip_redundant_double_norm", False))
     selective_int8_mm = bool(bl_raw.get("selective_int8_mm", False))
+    fast_ternary_autograd = bool(bl_raw.get("fast_ternary_autograd", False))
+    cache_quantized_weights = bool(bl_raw.get("cache_quantized_weights", False))
+    matmul_backend = str(bl_raw.get("matmul_backend", "auto"))
+    if matmul_backend not in ALLOWED_MATMUL_BACKENDS:
+        raise ConfigValidationError(
+            f"Invalid model.bitlinear.matmul_backend='{matmul_backend}'. "
+            f"Allowed: {sorted(ALLOWED_MATMUL_BACKENDS)}"
+        )
+    use_triton_kernels = bool(bl_raw.get("use_triton_kernels", False))
 
     bitlinear = BitLinearConfig(
         enabled=bl_enabled,
@@ -476,6 +490,10 @@ def _parse_model(raw: dict[str, Any]) -> ModelConfig:
         rank_align=rank_align,
         skip_redundant_double_norm=skip_redundant_double_norm,
         selective_int8_mm=selective_int8_mm,
+        fast_ternary_autograd=fast_ternary_autograd,
+        cache_quantized_weights=cache_quantized_weights,
+        matmul_backend=matmul_backend,
+        use_triton_kernels=use_triton_kernels,
     )
 
     eg_raw = _require(m_raw, "engram", "model")

@@ -184,3 +184,131 @@ def test_paket_b_vectorized_engram_hash_is_bit_exact_and_zero_graph_breaks() -> 
     exp = torch._dynamo.explain(lambda h_in, tok_in: eng(h_in, tok_in))(x, ids.to(dev))
     assert exp.graph_break_count == 0
     torch._dynamo.reset()
+
+
+def test_paket_c_fast_ternary_autograd_parity_cache_invalidation_and_fallbacks() -> None:
+    from src.model.bitlinear import BitLinear
+    from src.model.sub1bit import LowRankBitLinear
+    from src.model.triton_kernels import (
+        fused_quant_act_int8,
+        fused_quant_ternary_int8,
+        fused_rmsnorm_quant_int8,
+        fused_rope_single,
+        fused_swiglu,
+    )
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    torch.manual_seed(11)
+
+    # 1. BitLinear parity: exact on FP32 (<1e-4) and >0.998 cosine parity on BF16 (0.28% boundary weights)
+    ref_bl_f32 = BitLinear(64, 64, bias=True, mode="1.58bit", use_int8_mm=False).to(device=device)
+    fast_bl_f32 = BitLinear(
+        64,
+        64,
+        bias=True,
+        mode="1.58bit",
+        use_int8_mm=True,
+        fast_ternary_autograd=True,
+        cache_quantized_weights=True,
+        matmul_backend="auto",
+    ).to(device=device)
+    fast_bl_f32.load_state_dict(ref_bl_f32.state_dict())
+    xf1 = torch.randn(2, 24, 64, device=device, dtype=torch.float32, requires_grad=True)
+    xf2 = xf1.detach().clone().requires_grad_(True)
+    yf_ref = ref_bl_f32(xf1)
+    yf_fast = fast_bl_f32(xf2)
+    assert torch.allclose(yf_ref, yf_fast, atol=1e-4, rtol=1e-4)
+    dy_f = torch.randn_like(yf_ref)
+    yf_ref.backward(dy_f)
+    yf_fast.backward(dy_f)
+    assert torch.allclose(xf1.grad, xf2.grad, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(ref_bl_f32.weight.grad, fast_bl_f32.weight.grad, atol=1e-4, rtol=1e-4)
+
+    ref_bl = BitLinear(64, 64, bias=True, mode="1.58bit", use_int8_mm=False).to(device=device, dtype=dtype)
+    fast_bl = BitLinear(
+        64,
+        64,
+        bias=True,
+        mode="1.58bit",
+        use_int8_mm=True,
+        fast_ternary_autograd=True,
+        cache_quantized_weights=True,
+        matmul_backend="auto",
+    ).to(device=device, dtype=dtype)
+    fast_bl.load_state_dict(ref_bl.state_dict())
+
+    x1 = torch.randn(2, 24, 64, device=device, dtype=dtype, requires_grad=True)
+    x2 = x1.detach().clone().requires_grad_(True)
+    y_ref = ref_bl(x1)
+    y_fast = fast_bl(x2)
+    cos_y = torch.nn.functional.cosine_similarity(
+        y_ref.float().reshape(-1), y_fast.float().reshape(-1), dim=0
+    ).item()
+    assert cos_y > 0.998
+    assert (y_ref.float() - y_fast.float()).abs().mean().item() < 1.5e-2
+
+    dy = torch.randn_like(y_ref)
+    y_ref.backward(dy)
+    y_fast.backward(dy)
+    cos_dx = torch.nn.functional.cosine_similarity(
+        x1.grad.float().reshape(-1), x2.grad.float().reshape(-1), dim=0
+    ).item()
+    cos_dw = torch.nn.functional.cosine_similarity(
+        ref_bl.weight.grad.float().reshape(-1), fast_bl.weight.grad.float().reshape(-1), dim=0
+    ).item()
+    assert cos_dx > 0.995 and cos_dw > 0.995
+
+    # 2. Verify cache hit + automatic invalidation when weight is modified in-place (optimizer step)
+    key_before = fast_bl._cache_key
+    assert key_before is not None
+    _ = fast_bl(x2.detach())
+    assert fast_bl._cache_key == key_before  # Cache hit!
+    with torch.no_grad():
+        fast_bl.weight.add_(0.5)  # Simulates in-place optimizer update -> increments _version
+    _ = fast_bl(x2.detach())
+    assert fast_bl._cache_key != key_before  # Automatically invalidated and refreshed!
+
+    # 3. LowRankBitLinear fast_ternary_autograd + FP8 graceful fallback check (never crashes on sm_86/CPU)
+    lr = LowRankBitLinear(
+        64,
+        64,
+        target_bits=0.5,
+        rank_align=16,
+        fast_ternary_autograd=True,
+        cache_quantized_weights=True,
+        matmul_backend="fp8",
+        use_triton_kernels=True,
+    ).to(device=device, dtype=dtype)
+    y_lr = lr(x2.detach().clone().requires_grad_(True))
+    y_lr.sum().backward()
+    assert lr.weight_a.grad is not None and torch.isfinite(lr.weight_a.grad).all()
+    assert lr.weight_b.grad is not None and torch.isfinite(lr.weight_b.grad).all()
+
+    # 4. Zero Dynamo graph breaks with fast_ternary_autograd + cache_quantized_weights enabled
+    torch._dynamo.reset()
+    exp = torch._dynamo.explain(lambda t: lr(t))(x2.detach())
+    assert exp.graph_break_count == 0
+    torch._dynamo.reset()
+
+    # 5. Triton fallback wrappers parity (RMSNorm+Quant, SwiGLU, RoPE)
+    x_2d = torch.randn(16, 64, device=device, dtype=torch.float32)
+    nw = torch.ones(64, device=device, dtype=torch.float32)
+    q_fused, s_fused = fused_rmsnorm_quant_int8(x_2d, nw, eps=1e-5, use_triton=True)
+    x_rn = torch.nn.functional.rms_norm(x_2d, (64,), nw, 1e-5)
+    q_sep, s_sep = fused_quant_act_int8(x_rn, eps=1e-5, use_triton=False)
+    assert torch.equal(q_fused, q_sep) and torch.allclose(s_fused, s_sep)
+
+    w_q, w_s = fused_quant_ternary_int8(x_2d, eps=1e-5, is_binary=False, use_triton=True)
+    assert set(w_q.unique().tolist()).issubset({-1, 0, 1}) and w_s.item() > 0
+
+    g_t = torch.randn(4, 16, device=device, dtype=torch.float32, requires_grad=True)
+    u_t = torch.randn(4, 16, device=device, dtype=torch.float32, requires_grad=True)
+    assert torch.allclose(fused_swiglu(g_t, u_t, use_triton=True), torch.nn.functional.silu(g_t) * u_t, atol=1e-5)
+
+    r_x = torch.randn(2, 4, 8, 16, device=device, dtype=torch.float32)
+    cos = torch.cos(torch.arange(8, device=device, dtype=torch.float32).unsqueeze(-1).expand(8, 16))
+    sin = torch.sin(torch.arange(8, device=device, dtype=torch.float32).unsqueeze(-1).expand(8, 16))
+    x1_h, x2_h = r_x.chunk(2, dim=-1)
+    ref_rope = r_x * cos.unsqueeze(0).unsqueeze(0) + torch.cat([-x2_h, x1_h], dim=-1) * sin.unsqueeze(0).unsqueeze(0)
+    assert torch.allclose(fused_rope_single(r_x, cos, sin), ref_rope, atol=1e-5)

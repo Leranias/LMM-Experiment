@@ -24,6 +24,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .bitlinear import RMSNorm
+from .triton_kernels import fused_rope_single
 
 # Compressed per-layer cache tuple: (c_kv: [B, L, kv_lora_rank], k_rope: [B, 1, L, qk_rope_head_dim])
 MLAKVCache: TypeAlias = tuple[torch.Tensor, torch.Tensor]
@@ -40,9 +41,7 @@ def apply_rope_1tensor(
     sin: torch.Tensor,
 ) -> torch.Tensor:
     """Apply RoPE to x of shape (B, H_or_1, T, d_rope) using cos/sin of shape (T, d_rope)."""
-    cos_b = cos.to(x.dtype).unsqueeze(0).unsqueeze(0)
-    sin_b = sin.to(x.dtype).unsqueeze(0).unsqueeze(0)
-    return (x * cos_b) + (_rotate_half(x) * sin_b)
+    return fused_rope_single(x, cos, sin)
 
 
 class MultiHeadLatentAttention(nn.Module):
