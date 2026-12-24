@@ -29,7 +29,11 @@ from src.data.streaming import (
     load_qwen_tokenizer,
     open_streaming_text_source,
 )
-from src.model.dummy_model import DummyQwenHybridModel, QUANTIZED_LINEAR_PROJ_NAMES
+from src.model.dummy_model import (
+    DummyQwenHybridModel,
+    QUANTIZED_LINEAR_PROJ_NAMES,
+    build_mla_context_primer_ids,
+)
 from src.training.checkpoint import CheckpointManager, unwrap_model
 from src.training.low_precision_optim import BF16MasterAdamW, estimate_static_bytes_per_param
 from src.training.metrics import BaselineMetricsLogger, StepMetrics
@@ -587,7 +591,21 @@ def train_streaming(
     if cfg.generation is not None:
         g_cfg = cfg.generation
         prompt_token_ids = tokenizer.encode(g_cfg.prompt, add_special_tokens=False)
-        prompt_tensor = torch.tensor([prompt_token_ids], dtype=torch.long, device=device)
+        # MLA models trained with window prefix masking (`context_len >= 64`) never receive loss on
+        # positions 0..context_len-1, so very short raw prompts (< 24 tokens) are OOD for causal
+        # attention. Prepend a neutral EOS-terminated primer and strip it before decoding.
+        primer_ids: list[int] = []
+        if (
+            cfg.model.backend == "mla"
+            and cfg.data.context_len >= 64
+            and len(prompt_token_ids) < 24
+            and cfg.data.context_len + len(prompt_token_ids) + g_cfg.max_new_tokens
+            <= cfg.model.max_seq_len
+        ):
+            primer_ids = build_mla_context_primer_ids(tokenizer, cfg.data.context_len)
+
+        full_prompt_ids = primer_ids + prompt_token_ids
+        prompt_tensor = torch.tensor([full_prompt_ids], dtype=torch.long, device=device)
         decode_fn = getattr(tokenizer, "decode", None)
         amp_dtype = autocast_dtype if use_amp else None
 
@@ -598,7 +616,7 @@ def train_streaming(
             top_k=0,
             eos_token_id=tokenizer.eos_token_id,
             autocast_dtype=amp_dtype,
-        )[0].tolist()
+        )[0].tolist()[len(primer_ids) :]
         sampled_ids = unwrap_model(model).generate(
             prompt_ids=prompt_tensor,
             max_new_tokens=g_cfg.max_new_tokens,
@@ -607,7 +625,7 @@ def train_streaming(
             eos_token_id=tokenizer.eos_token_id,
             autocast_dtype=amp_dtype,
             seed=cfg.seed,
-        )[0].tolist()
+        )[0].tolist()[len(primer_ids) :]
 
         if callable(decode_fn):
             greedy_text = str(decode_fn(greedy_ids, skip_special_tokens=True))
@@ -624,6 +642,8 @@ def train_streaming(
             "greedy": greedy_text,
             "sampled": sampled_text,
         }
+        if primer_ids:
+            generated_samples["primer_len"] = len(primer_ids)
         if verbose:
             print(f"[Sample | Greedy]    {greedy_text}")
             print(f"[Sample | T={g_cfg.temperature}]    {sampled_text}")

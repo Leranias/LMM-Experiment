@@ -972,6 +972,9 @@ class DummyQwenHybridModel(nn.Module):
         max_new_tokens: int,
         temperature: float = 0.0,
         top_k: int = 0,
+        top_p: float = 1.0,
+        repetition_penalty: float = 1.0,
+        repetition_penalty_start_idx: int = 0,
         eos_token_id: int | None = None,
         autocast_dtype: torch.dtype | None = None,
         seed: int | None = None,
@@ -982,6 +985,14 @@ class DummyQwenHybridModel(nn.Module):
             raise ValueError(f"Expected prompt_ids of shape (1, P), got {tuple(prompt_ids.shape)}")
         if max_new_tokens < 1:
             return prompt_ids.clone()
+        if repetition_penalty <= 0.0:
+            raise ValueError(f"repetition_penalty must be > 0.0, got {repetition_penalty}")
+        if repetition_penalty_start_idx < 0:
+            raise ValueError(
+                f"repetition_penalty_start_idx must be >= 0, got {repetition_penalty_start_idx}"
+            )
+        if not (0.0 < top_p <= 1.0):
+            raise ValueError(f"top_p must be in (0.0, 1.0], got {top_p}")
 
         effective_use_cache = (
             (self.cfg.backend == "mla") if use_cache is None else bool(use_cache)
@@ -1004,13 +1015,36 @@ class DummyQwenHybridModel(nn.Module):
         set_stance = getattr(torch.compiler, "set_stance", None)
         stance_ctx = set_stance("force_eager") if callable(set_stance) else nullcontext()
 
-        def _sample_next_token(next_logits_fp32: torch.Tensor) -> torch.Tensor:
+        def _sample_next_token(
+            next_logits_fp32: torch.Tensor, history_ids: torch.Tensor
+        ) -> torch.Tensor:
+            logits = next_logits_fp32
+            if repetition_penalty != 1.0:
+                pen_slice = history_ids[0, repetition_penalty_start_idx:]
+                if pen_slice.numel() > 0:
+                    logits = logits.clone()
+                    unique_ids = torch.unique(pen_slice)
+                    scores = logits[0, unique_ids]
+                    scores = torch.where(
+                        scores > 0, scores / repetition_penalty, scores * repetition_penalty
+                    )
+                    logits[0, unique_ids] = scores
+
             if temperature <= 0.0:
-                return next_logits_fp32.argmax(dim=-1, keepdim=True)
-            scaled = next_logits_fp32 / temperature
+                return logits.argmax(dim=-1, keepdim=True)
+            scaled = logits / temperature
             if top_k > 0 and top_k < scaled.shape[-1]:
                 top_vals, _ = torch.topk(scaled, top_k, dim=-1)
                 scaled = scaled.masked_fill(scaled < top_vals[:, -1:], float("-inf"))
+            if top_p < 1.0:
+                sorted_logits, sorted_indices = torch.sort(scaled, descending=True, dim=-1)
+                sorted_probs = F.softmax(sorted_logits, dim=-1)
+                cum_probs = torch.cumsum(sorted_probs, dim=-1)
+                remove_mask = cum_probs > top_p
+                remove_mask[:, 1:] = remove_mask[:, :-1].clone()
+                remove_mask[:, 0] = False
+                scatter_mask = torch.zeros_like(remove_mask).scatter(1, sorted_indices, remove_mask)
+                scaled = scaled.masked_fill(scatter_mask, float("-inf"))
             probs = F.softmax(scaled, dim=-1)
             return torch.multinomial(probs, num_samples=1, generator=gen)
 
@@ -1035,7 +1069,7 @@ class DummyQwenHybridModel(nn.Module):
                                 engram_caches=engram_caches,
                             )
                         kv_caches = list(kv_caches_out)
-                        next_token = _sample_next_token(step_logits[:, -1, :].float())
+                        next_token = _sample_next_token(step_logits[:, -1, :].float(), generated)
                         generated = torch.cat([generated, next_token], dim=1)
                         step_ids = next_token
                         if eos_token_id is not None and int(next_token.item()) == eos_token_id:
@@ -1055,7 +1089,7 @@ class DummyQwenHybridModel(nn.Module):
                         with amp_ctx:
                             out = self.forward(input_ids=cur_input, context_ids=ctx_ids)
 
-                        next_token = _sample_next_token(out["logits"][:, -1, :].float())
+                        next_token = _sample_next_token(out["logits"][:, -1, :].float(), generated)
                         generated = torch.cat([generated, next_token], dim=1)
                         if eos_token_id is not None and int(next_token.item()) == eos_token_id:
                             break
@@ -1063,6 +1097,41 @@ class DummyQwenHybridModel(nn.Module):
             self.train(was_training)
 
         return generated
+
+
+_NEUTRAL_MLA_PRIMER_TEXT = (
+    "In coastal regions, tides follow predictable cycles governed by the gravitational pull of the "
+    "Moon and the Sun combined with the rotation of the Earth. Sailors and harbor engineers have "
+    "recorded tidal tables for centuries to plan safe navigation through shallow channels and estuaries. "
+    "Seasonal weather patterns, ocean currents, and local basin geometry further shape the timing and "
+    "height of daily high and low water marks along rocky shores and sandy beaches. "
+    "Meanwhile, inland rivers carry sediment from mountain watersheds toward broad deltas where "
+    "freshwater ecosystems meet salty marine habitats, supporting diverse birds, fish, and wetlands. "
+)
+
+
+def build_mla_context_primer_ids(tokenizer: Any, primer_len: int) -> list[int]:
+    """Build a neutral unrelated-document prefix ending with EOS for masked-context MLA checkpoints.
+
+    Models trained with MLA + prefix loss-masking (`context_len > 0`) never receive Cross-Entropy
+    supervision on positions `0..context_len-1`. Prepending `primer_len` tokens ending with EOS
+    places a short prompt at trained positions (`>= primer_len`) as a clean new document boundary.
+    """
+    if primer_len <= 0:
+        return []
+    eos_id = getattr(tokenizer, "eos_token_id", None)
+    if eos_id is None:
+        raise ValueError("Tokenizer must define eos_token_id to build an MLA context primer.")
+    raw_ids = list(tokenizer.encode(_NEUTRAL_MLA_PRIMER_TEXT, add_special_tokens=False))
+    if not raw_ids:
+        raw_ids = [int(eos_id)]
+    needed_body = max(0, primer_len - 1)
+    if len(raw_ids) < needed_body:
+        repeats = (needed_body // len(raw_ids)) + 1
+        raw_ids = (raw_ids * repeats)[:needed_body]
+    else:
+        raw_ids = raw_ids[:needed_body]
+    return raw_ids + [int(eos_id)]
 
 
 HybridBitMambaEngramModel = DummyQwenHybridModel
