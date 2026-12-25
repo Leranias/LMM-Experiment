@@ -1,0 +1,89 @@
+# LMM_Experiment: Sub-1-Bit MLA + Engram & Ultra-Low-VRAM Training
+
+An independent, reproducible systems & architecture research repository exploring **0.64-bit Low-Rank ternary language models** (`LowRankBitLinear` + `Multi-Head Latent Attention` + `Engram` N-gram lookup tables) and **low-precision training (`6.03` → `5.03` → `2.05 B/Param`)** on consumer (`RTX 3060 12 GB`) and single-GPU cloud hardware (`L4`, `A100`, `RTX PRO 6000 Blackwell`).
+
+> **Transparency Note (AI-Assisted Development):**  
+> I am an independent developer without a formal CS degree or university cluster. All architectural hypotheses, experimental designs, A/B controls, and ablation decisions in this repository are human-directed; PyTorch, Triton, and native CUDA C implementations were developed iteratively with AI assistance (Gemini / Antigravity). Every claim below is backed by runnable scripts, `132+` automated `pytest` unit tests, and raw hardware measurements—including failed experiments and honest limitations.
+
+---
+
+## Key Empirical Findings
+
+### 1. Architecture: `0.64-Bit LowRankBitLinear` + `MLA` + `Engram`
+* **Engram Compensation (`M2C`, 3k steps, `4.61M` TinyStories tokens):** Compressing linear layers by `6.3×` (`1.58-bit` → `0.25-bit`, `3.15M` → `500k` linear params) causes severe degradation without external memory. Adding a deterministic Multi-Head N-Gram `EngramTable` recovers **`+0.4074` loss (`> 61%` of the compression gap)** (`3.1862` vs. `3.5936`).
+* **Mixed-Precision Edge Blocks (`M3/M4`, 5k steps, `122.88M` FineWeb-Edu tokens):** Keeping only the first and last transformer blocks at `1.58-bit` (`BitLinear`) and inner blocks at `0.50-bit` (`LowRankBitLinear`, weighted `EffBits = 0.6343`, `~25.2×` weight-bit compression vs. BF16) reduces the quantization gap against an identical 16-bit MLA baseline (`4.2860` L10) to **`+0.1625` L10 loss (`4.4485`)**.
+* **Mamba → MLA Pivot:** Replacing `Mamba` with DeepSeek-inspired **Multi-Head Latent Attention (MLA)** (with decoupled `k_rope` kept in BF16) matched sub-1-bit loss (`4.4485` vs. `4.4482`), achieved **`90.62%` KV-cache compression**, eliminated `mamba-ssm` build/graph-break issues (`1` contiguous TorchDynamo graph), and scaled to `72.3k tok/s` on Blackwell.
+
+### 2. Lossless Low-Precision Training (`16.00 → 6.03 → 5.03 B/Param`)
+* **Eliminating FP32 Master Weights & States (`40M` proxy, 2,000 steps, Seed 42):** Naive `BF16` (RNE) drifts (`+0.0559` loss) due to sub-ULP underflow. Using **`BF16` master weights with bitwise IEEE-754 Stochastic Rounding (SR)** + block-wise **`int8` (`m_t` with SR) / `uint8` (`sqrt(v_t)` with 1-LSB floor)** reaches **`6.03 B/Param`** (`-62.3%` static VRAM) with **zero convergence loss** (`6.7228` vs. `6.7255` FP32 baseline, `-0.0027`).
+* **1-Pass Native CUDA C Kernels & `int4` States (`5.03 B/Param`):** Custom `nvcc` kernels (`src/model/cuda_kernels.cu`, compiled without `--use_fast_math` for exact IEEE-754 parity) accelerate the 1B optimizer step by **`16.6×`** (`930.7 ms` → `56.2 ms`) and drop static memory to `5.03 B/Param`.
+* **Training Speed v2 (`main`):** Fixing historical prefix masking (`train_on_context: true`), adding `ChunkedLinearCE(512)`, `rank_align: 64`, `FastTernaryLinearFn` with `weight._version` caching, and `FP8` matmuls boosted 1B throughput by **`3.22×`** locally on RTX 3060 (`447` → `1,438 loss_tok/s`) and **`2.44×`** on Colab L4 (`2,097` → `5,119 loss_tok/s`).
+
+### 3. Local 2-Bit Inference (`1B` Model in `< 1 GB` VRAM)
+* A `976.65M` real (`1.86B` virtual) 1B MLA model trained for 40k steps (`983M` tokens, `L10 = 3.6256`) + 2k SFT steps (`L10 = 2.4544`) packs losslessly from `3,756.1 MiB` down to **`853.5 MiB`** (`636.5 MiB` with INT8 Engram; all 224 linear layers occupy `144.2 MiB`).
+* Runs locally on an RTX 3060 at **`16.2–18.9 tok/s`** (`1,115 MiB` VRAM with CUDA Graphs, or **`415–676 MiB`** with CPU-pinned Engram).
+
+### 4. Ultra-Low-VRAM Research Fork (`exp/ultra-low-vram-8b`)
+Tested on a single **RTX 3060 (12 GB VRAM) + 32 GB System RAM** (`141 passed, 1 skipped`):
+
+| Model (Real / Virtual) | Strategy | GPU Static (`B/P`) | Steady / Peak VRAM | Peak RAM | `loss_tok/s` | Loss |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| **1B** (`0.98B / 1.86B`) | Baseline v2 (`BF16+INT4`, `GC100`) | `5.03` | `5,375 / 8,358 MiB` | `0 GiB` | `1,027` | `11.0047` (8 st.) |
+| **1B** (`0.98B / 1.86B`) | **Pure-GPU LOMO** (`0` offload) | `3.03` | `3,464 / 4,543 MiB` | `0 GiB` | `642` | `10.7617` (8 st.) |
+| **1B** (`0.98B / 1.86B`) | **2-Bit GPU + RAM Master + CPU-Eng** | `0.86` | **`624 / 1,962 MiB`** | `3.02 GiB` | `527` | **`10.9934`** (8 st.) |
+| **4.19B / 10.12B** | **LOMO + 2-Bit GPU + CPU-Eng** | **`0.434`** | **`1,739 / 2,780 MiB`** | `13.87 GiB` | `93–100` | `12.29 → 11.00` (10 st.) |
+| **5.26B / 12.55B** | **LOMO + 2-Bit GPU + CPU-Eng** | **`0.403`** | **`2,113 / 3,308 MiB`** | `16.86 GiB` | `75` | `12.38 → 12.04` (3 st.) |
+
+* **Pure-GPU 1-Byte Master + SR (`2.03–2.05 B/Param`, 100 steps):** `FP8 E4M3` without SR froze completely (`0.000%` weight flips). Bitwise IEEE-754 SR thawed FP8 back to BF16 flip rates (`0.113%` vs. `0.115%`), and `Block-INT8 + SR` (`2.05 B/Param`) slightly beat BF16 at 100 steps (`7.4134` vs. `7.4197`), though with elevated `gnorm` (`2.09` vs. `0.85`).  
+  *Status: 2,500-step cosine-decay long-term gate (`BF16+SR` vs. `FP8+SR` vs. `Block-INT8+SR`) is currently running (`[TBD]`).*
+
+---
+
+## Honest Negative Results & Limitations
+
+To keep expectations grounded, here is what **did not work** or remains unproven:
+
+1. **Offloading is not for pretraining:** Training `4.19B` in `2.71 GiB` VRAM on an RTX 3060 proves memory feasibility and is useful for local prototyping/SFT, but at `~93–100 loss_tok/s` (PCIe-bound at `GA=1`), 1B tokens would take ~124 days. Real pretraining requires Pure-GPU (`LOMO` / `v2` stack) on cloud GPUs.
+2. **FP8 RNE & Scaled FP8 failed:** `FP8 E4M3` without stochastic rounding froze ternary weights (`0.000%` flips, `gnorm = 3.60`). Scaling FP8 (`amax -> 16.0`) increased SR variance and worsened loss (`+0.021`).
+3. **Liger-Kernel regression (`-22.9%`):** With factorized embeddings (`embed_dim=768, V=151,936`), Liger's chunk heuristic shrank to `32` tokens, streaming `lm_head` `1,536×` per step. Replaced by Pure-PyTorch `ChunkedLinearCE(512)` (`3.3×` faster on L4).
+4. **PyTorch Inference Roofline:** Unfused 2-bit unpacking in PyTorch reads/writes `~2.5 GB/token` instead of `~260 MiB`, capping RTX 3060 decode speed at `~16–19 tok/s`. True `400+ tok/s` requires a fused CUDA/C++ decode kernel (e.g., `llama.cpp` integration).
+5. **Undertrained 1B Base Model & Missing Downstream Evals:** The 1B checkpoint has only seen `~1B` tokens (`~5%` Chinchilla) and lacks a fixed held-out validation set or standard benchmarks (HellaSwag/ARC/MMLU). World knowledge and math are currently weak.
+6. **Short Parity Horizon for `int4`/`fp8`:** While `6.03 B/Param` (`BF16+SR+INT8+mSR`) is verified over 2,000 steps, `5.03 B/Param` (`int4`) and `2.05 B/Param` (`Block-INT8+SR`) are still awaiting full multi-thousand-step cosine-decay verification.
+
+---
+
+## Quickstart & Reproducibility
+
+### 1. Setup & Verification
+```bash
+git clone https://github.com/Leranias/LMM-Experiment.git
+cd LMM-Experiment
+pip install torch transformers datasets accelerate safetensors einops pyyaml pytest
+
+# Run full unit-test suite (132+ tests, incl. CUDA kernel & SR parity checks)
+pytest -v
+```
+
+### 2. Run 1B v2 Training (Streaming FineWeb-Edu, `save_total_limit <= 2`)
+```bash
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+python scripts/train.py --config configs/p4_1b_v2_maxspeed.yaml --resume
+```
+
+### 3. Export Lossless 2-Bit Model & Run Local Inference
+```bash
+python scripts/export_packed.py --checkpoint path/to/checkpoint.pt --output model_2bit.safetensors
+python scripts/infer_local.py --model model_2bit.safetensors --chat
+```
+
+### 4. Reproduce 4.19B / 10.12B-Virtual Probe on 12 GB VRAM (Research Branch)
+```bash
+git checkout exp/ultra-low-vram-8b
+python scripts/run_ultra_low_vram_probe.py --config configs/exp_8b_virtual_12gb.yaml --steps 10
+```
+
+---
+
+## Detailed Reports
+* [`docs/BENCHMARK_SPEED_V2.md`](docs/BENCHMARK_SPEED_V2.md) — Full profiling breakdown, kernel benchmarks, and RunPod cost projections (`$11.77–$13.79 / 1B Loss-Tokens` on RTX 5090).
+* [`docs/RESEARCH_ULTRA_LOW_VRAM.md`](https://github.com/Leranias/LMM-Experiment/blob/exp/ultra-low-vram-8b/docs/RESEARCH_ULTRA_LOW_VRAM.md) — Experiments 1, 2, 3 and 4.19B/5.26B memory ceilings on RTX 3060 12 GB (on branch `exp/ultra-low-vram-8b`).
