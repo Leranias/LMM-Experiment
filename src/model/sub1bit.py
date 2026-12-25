@@ -30,7 +30,7 @@ from .bitlinear import (
     should_use_int8_mm,
 )
 from .cuda_kernels import cuda_transpose_i8_2d_inplace
-from .triton_kernels import fused_quant_ternary_cached_inplace
+from .triton_kernels import fused_quant_ternary_cached_inplace, supports_fp8_matmul
 
 TERNARY_BITS = math.log2(3.0)  # ~1.5849625 bits per ternary weight
 
@@ -71,6 +71,8 @@ class LowRankBitLinear(nn.Module):
         use_triton_kernels: bool = False,
         cutlass_int8_epilogue_fwd: bool = False,
         cutlass_int8_backward_dx: bool = False,
+        fp8_backward: bool = False,
+        fp8_grad_dtype: str = "e5m2",
     ) -> None:
         super().__init__()
         if target_bits <= 0.0 or target_bits >= TERNARY_BITS:
@@ -149,14 +151,21 @@ class LowRankBitLinear(nn.Module):
             and matmul_backend != "bf16"
             and should_use_fused_int8_gemm(out_features, self.rank)
         )
+        self.use_fp8_bwd_a = bool(fp8_backward) and self.use_fp8_mm_a and self.fast_ternary_autograd
+        self.use_fp8_bwd_b = bool(fp8_backward) and self.use_fp8_mm_b and self.fast_ternary_autograd
+        self.fp8_grad_dtype = str(fp8_grad_dtype).lower()
         self._cache_key_a: tuple[int, int, torch.device, torch.dtype] | None = None
         self._cached_wa_i8: torch.Tensor | None = None
         self._cached_wa_i8_t: torch.Tensor | None = None
+        self._cached_wa_fp8: torch.Tensor | None = None
+        self._cached_wa_fp8_t: torch.Tensor | None = None
         self._cached_sa: torch.Tensor | None = None
         self._cached_wa_scaled: torch.Tensor | None = None
         self._cache_key_b: tuple[int, int, torch.device, torch.dtype] | None = None
         self._cached_wb_i8: torch.Tensor | None = None
         self._cached_wb_i8_t: torch.Tensor | None = None
+        self._cached_wb_fp8: torch.Tensor | None = None
+        self._cached_wb_fp8_t: torch.Tensor | None = None
         self._cached_sb: torch.Tensor | None = None
         self._cached_wb_scaled: torch.Tensor | None = None
         self._compiled_cache_active: bool = False
@@ -216,6 +225,15 @@ class LowRankBitLinear(nn.Module):
     def _need_cached_i8_t(self, is_a: bool) -> bool:
         return self.use_int8_bwd_dx_a if is_a else self.use_int8_bwd_dx_b
 
+    def _need_cached_fp8(self, weight: torch.Tensor, is_a: bool) -> bool:
+        use_fp8 = self.use_fp8_mm_a if is_a else self.use_fp8_mm_b
+        return use_fp8 and weight.is_cuda and supports_fp8_matmul(weight.device)
+
+    def _need_cached_fp8_t(self, weight: torch.Tensor, is_a: bool) -> bool:
+        return self._need_cached_fp8(weight, is_a) and (
+            self.use_fp8_bwd_a if is_a else self.use_fp8_bwd_b
+        )
+
     def _needs_refresh_one(
         self,
         weight: torch.Tensor,
@@ -229,15 +247,21 @@ class LowRankBitLinear(nn.Module):
         cur_key = self._cache_key_a if is_a else self._cache_key_b
         cur_w_i8 = self._cached_wa_i8 if is_a else self._cached_wb_i8
         cur_w_i8_t = self._cached_wa_i8_t if is_a else self._cached_wb_i8_t
+        cur_w_fp8 = self._cached_wa_fp8 if is_a else self._cached_wb_fp8
+        cur_w_fp8_t = self._cached_wa_fp8_t if is_a else self._cached_wb_fp8_t
         cur_sw = self._cached_sa if is_a else self._cached_sb
         cur_w_scaled = self._cached_wa_scaled if is_a else self._cached_wb_scaled
         need_i8_t = self._need_cached_i8_t(is_a)
+        need_fp8 = self._need_cached_fp8(weight, is_a)
+        need_fp8_t = self._need_cached_fp8_t(weight, is_a)
         return not (
             cur_key == key
             and cur_w_scaled is not None
             and cur_sw is not None
             and (not need_i8 or cur_w_i8 is not None)
             and (not need_i8_t or cur_w_i8_t is not None)
+            and (not need_fp8 or cur_w_fp8 is not None)
+            and (not need_fp8_t or cur_w_fp8_t is not None)
         )
 
     def _ensure_buffers_one(
@@ -246,12 +270,23 @@ class LowRankBitLinear(nn.Module):
         need_i8: bool,
         target_dtype: torch.dtype,
         is_a: bool,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+    ]:
         cur_w_i8 = self._cached_wa_i8 if is_a else self._cached_wb_i8
         cur_w_i8_t = self._cached_wa_i8_t if is_a else self._cached_wb_i8_t
+        cur_w_fp8 = self._cached_wa_fp8 if is_a else self._cached_wb_fp8
+        cur_w_fp8_t = self._cached_wa_fp8_t if is_a else self._cached_wb_fp8_t
         cur_sw = self._cached_sa if is_a else self._cached_sb
         cur_w_scaled = self._cached_wa_scaled if is_a else self._cached_wb_scaled
         need_i8_t = self._need_cached_i8_t(is_a)
+        need_fp8 = self._need_cached_fp8(weight, is_a)
+        need_fp8_t = self._need_cached_fp8_t(weight, is_a)
         if (
             cur_w_scaled is None
             or cur_w_scaled.shape != weight.shape
@@ -280,17 +315,44 @@ class LowRankBitLinear(nn.Module):
                 cur_w_i8_t = torch.empty(t_shape, device=weight.device, dtype=torch.int8)
         else:
             cur_w_i8_t = None
+        if need_fp8:
+            if (
+                cur_w_fp8 is None
+                or cur_w_fp8.shape != weight.shape
+                or cur_w_fp8.device != weight.device
+            ):
+                cur_w_fp8 = torch.empty(
+                    weight.shape, device=weight.device, dtype=torch.float8_e4m3fn
+                )
+        else:
+            cur_w_fp8 = None
+        if need_fp8_t:
+            t_shape = (weight.shape[1], weight.shape[0])
+            if (
+                cur_w_fp8_t is None
+                or cur_w_fp8_t.shape != t_shape
+                or cur_w_fp8_t.device != weight.device
+            ):
+                cur_w_fp8_t = torch.empty(
+                    t_shape, device=weight.device, dtype=torch.float8_e4m3fn
+                )
+        else:
+            cur_w_fp8_t = None
         if is_a:
             self._cached_wa_i8 = cur_w_i8
             self._cached_wa_i8_t = cur_w_i8_t
+            self._cached_wa_fp8 = cur_w_fp8
+            self._cached_wa_fp8_t = cur_w_fp8_t
             self._cached_sa = cur_sw
             self._cached_wa_scaled = cur_w_scaled
         else:
             self._cached_wb_i8 = cur_w_i8
             self._cached_wb_i8_t = cur_w_i8_t
+            self._cached_wb_fp8 = cur_w_fp8
+            self._cached_wb_fp8_t = cur_w_fp8_t
             self._cached_sb = cur_sw
             self._cached_wb_scaled = cur_w_scaled
-        return cur_w_scaled, cur_sw, cur_w_i8, cur_w_i8_t
+        return cur_w_scaled, cur_sw, cur_w_i8, cur_w_i8_t, cur_w_fp8, cur_w_fp8_t
 
     def _refresh_one(
         self,
@@ -310,8 +372,8 @@ class LowRankBitLinear(nn.Module):
 
         key = (weight.data_ptr(), weight._version, weight.device, target_dtype)
         with torch.no_grad():
-            cur_w_scaled, cur_sw, cur_w_i8, cur_w_i8_t = self._ensure_buffers_one(
-                weight, need_i8, target_dtype, is_a
+            cur_w_scaled, cur_sw, cur_w_i8, cur_w_i8_t, cur_w_fp8, cur_w_fp8_t = (
+                self._ensure_buffers_one(weight, need_i8, target_dtype, is_a)
             )
             fused_quant_ternary_cached_inplace(
                 weight,
@@ -326,6 +388,10 @@ class LowRankBitLinear(nn.Module):
             if cur_w_i8_t is not None and cur_w_i8 is not None:
                 if not cuda_transpose_i8_2d_inplace(cur_w_i8, cur_w_i8_t):
                     cur_w_i8_t.copy_(cur_w_i8.t())
+            if cur_w_fp8 is not None and cur_w_i8 is not None:
+                cur_w_fp8.copy_(cur_w_i8.to(torch.bfloat16).to(torch.float8_e4m3fn))
+                if cur_w_fp8_t is not None:
+                    cur_w_fp8_t.copy_(cur_w_fp8.t())
 
         if is_a:
             self._cache_key_a = key
@@ -355,11 +421,18 @@ class LowRankBitLinear(nn.Module):
     def _get_cached_a(
         self, compute_dtype: torch.dtype
     ) -> tuple[
-        torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
     ]:
         if not self.cache_quantized_weights:
-            return None, None, None, None
+            return None, None, None, None, None, None
         need_i8 = self._need_cached_i8(True)
+        need_fp8 = self._need_cached_fp8(self.weight_a, True)
+        need_fp8_t = self._need_cached_fp8_t(self.weight_a, True)
         if torch.compiler.is_compiling():
             if (
                 self._compiled_cache_active
@@ -368,25 +441,43 @@ class LowRankBitLinear(nn.Module):
                 and self._cached_sa is not None
                 and (not need_i8 or self._cached_wa_i8 is not None)
                 and (not self.use_int8_bwd_dx_a or self._cached_wa_i8_t is not None)
+                and (not need_fp8 or self._cached_wa_fp8 is not None)
+                and (not need_fp8_t or self._cached_wa_fp8_t is not None)
             ):
                 return (
                     self._cached_wa_i8,
                     self._cached_sa,
                     self._cached_wa_scaled,
                     self._cached_wa_i8_t,
+                    self._cached_wa_fp8,
+                    self._cached_wa_fp8_t,
                 )
-            return None, None, None, None
+            return None, None, None, None, None, None
         self._refresh_one(self.weight_a, need_i8, compute_dtype, is_a=True)
-        return self._cached_wa_i8, self._cached_sa, self._cached_wa_scaled, self._cached_wa_i8_t
+        return (
+            self._cached_wa_i8,
+            self._cached_sa,
+            self._cached_wa_scaled,
+            self._cached_wa_i8_t,
+            self._cached_wa_fp8,
+            self._cached_wa_fp8_t,
+        )
 
     def _get_cached_b(
         self, compute_dtype: torch.dtype
     ) -> tuple[
-        torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
     ]:
         if not self.cache_quantized_weights:
-            return None, None, None, None
+            return None, None, None, None, None, None
         need_i8 = self._need_cached_i8(False)
+        need_fp8 = self._need_cached_fp8(self.weight_b, False)
+        need_fp8_t = self._need_cached_fp8_t(self.weight_b, False)
         if torch.compiler.is_compiling():
             if (
                 self._compiled_cache_active
@@ -395,21 +486,32 @@ class LowRankBitLinear(nn.Module):
                 and self._cached_sb is not None
                 and (not need_i8 or self._cached_wb_i8 is not None)
                 and (not self.use_int8_bwd_dx_b or self._cached_wb_i8_t is not None)
+                and (not need_fp8 or self._cached_wb_fp8 is not None)
+                and (not need_fp8_t or self._cached_wb_fp8_t is not None)
             ):
                 return (
                     self._cached_wb_i8,
                     self._cached_sb,
                     self._cached_wb_scaled,
                     self._cached_wb_i8_t,
+                    self._cached_wb_fp8,
+                    self._cached_wb_fp8_t,
                 )
-            return None, None, None, None
+            return None, None, None, None, None, None
         self._refresh_one(self.weight_b, need_i8, compute_dtype, is_a=False)
-        return self._cached_wb_i8, self._cached_sb, self._cached_wb_scaled, self._cached_wb_i8_t
+        return (
+            self._cached_wb_i8,
+            self._cached_sb,
+            self._cached_wb_scaled,
+            self._cached_wb_i8_t,
+            self._cached_wb_fp8,
+            self._cached_wb_fp8_t,
+        )
 
     @property
     def accepts_prequant_act(self) -> bool:
-        """True when input skips in_norm and enters FastTernaryLinearFn directly."""
-        return self.in_norm is None and (self.fast_ternary_autograd or self.use_fp8_mm_a)
+        """True when input skips in_norm and enters INT8/BF16 FastTernaryLinearFn directly."""
+        return self.in_norm is None and self.fast_ternary_autograd and not self.use_fp8_mm_a
 
     @property
     def accepts_fused_in_norm(self) -> bool:
@@ -429,7 +531,7 @@ class LowRankBitLinear(nn.Module):
             if torch.is_autocast_enabled()
             else gate.dtype
         )
-        cwa, csa, cwas, cwat = self._get_cached_a(out_dtype_a)
+        cwa, csa, cwas, cwat, _, _ = self._get_cached_a(out_dtype_a)
         mid = FusedSwiGLURMSNormTernaryLinearFn.apply(
             gate,
             up,
@@ -453,7 +555,7 @@ class LowRankBitLinear(nn.Module):
             if torch.is_autocast_enabled()
             else mid.dtype
         )
-        cwb, csb, cwbs, cwbt = self._get_cached_b(out_dtype_b)
+        cwb, csb, cwbs, cwbt, cwb_fp8, cwb_fp8_t = self._get_cached_b(out_dtype_b)
         if not self.use_fp8_mm_b and mid.is_cuda:
             return FusedRMSNormTernaryLinearFn.apply(
                 mid,
@@ -490,6 +592,10 @@ class LowRankBitLinear(nn.Module):
             self.use_fused_int8_fwd_b,
             self.use_int8_bwd_dx_b,
             cwbt,
+            self.use_fp8_bwd_b,
+            self.fp8_grad_dtype,
+            cwb_fp8,
+            cwb_fp8_t,
         )
 
     def forward(
@@ -506,7 +612,7 @@ class LowRankBitLinear(nn.Module):
                 if torch.is_autocast_enabled()
                 else x.dtype
             )
-            cwa, csa, cwas, cwat = self._get_cached_a(out_dtype_a)
+            cwa, csa, cwas, cwat, cwa_fp8, cwa_fp8_t = self._get_cached_a(out_dtype_a)
             if eff_in_norm is not None and not self.use_fp8_mm_a and x.is_cuda:
                 mid = FusedRMSNormTernaryLinearFn.apply(
                     x,
@@ -549,6 +655,10 @@ class LowRankBitLinear(nn.Module):
                     self.use_fused_int8_fwd_a,
                     self.use_int8_bwd_dx_a,
                     cwat,
+                    self.use_fp8_bwd_a,
+                    self.fp8_grad_dtype,
+                    cwa_fp8,
+                    cwa_fp8_t,
                 )
         elif self.use_int8_mm_a:
             x_norm = x if eff_in_norm is None else eff_in_norm(x)
@@ -567,7 +677,7 @@ class LowRankBitLinear(nn.Module):
                 if torch.is_autocast_enabled()
                 else mid.dtype
             )
-            cwb, csb, cwbs, cwbt = self._get_cached_b(out_dtype_b)
+            cwb, csb, cwbs, cwbt, cwb_fp8, cwb_fp8_t = self._get_cached_b(out_dtype_b)
             if not self.use_fp8_mm_b and mid.is_cuda:
                 return FusedRMSNormTernaryLinearFn.apply(
                     mid,
@@ -604,6 +714,10 @@ class LowRankBitLinear(nn.Module):
                 self.use_fused_int8_fwd_b,
                 self.use_int8_bwd_dx_b,
                 cwbt,
+                self.use_fp8_bwd_b,
+                self.fp8_grad_dtype,
+                cwb_fp8,
+                cwb_fp8_t,
             )
 
         mid_norm = self.mid_norm(mid)

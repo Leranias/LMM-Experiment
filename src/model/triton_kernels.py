@@ -1378,35 +1378,61 @@ def fused_mla_kv_assemble(
     return k, v
 
 
-def fp8_ternary_linear_fwd(
+def _supports_fp8_fast_accum_fwd(device: torch.device | None = None) -> bool:
+    """Return True on Hopper sm_90 where E4M3xE4M3 use_fast_accum=True is supported and fastest."""
+    if not torch.cuda.is_available():
+        return False
+    if device is not None and device.type != "cuda":
+        return False
+    idx = device.index if (device is not None and device.index is not None) else torch.cuda.current_device()
+    major, minor = torch.cuda.get_device_capability(idx)
+    return major == 9 and minor == 0
+
+
+def fp8_quantize_per_tensor(
     x_2d: torch.Tensor,
-    w_i8: torch.Tensor,
+    fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+    eps: float = 1e-12,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pure functional per-tensor FP8 quantization -> `(x_fp8 [M, K] row-major, scale_fp32 scalar)`.
+
+    Uses FP32 registers (Inductor-fusable, 0 Dynamo breaks, CUDAGraph-safe) and supports both
+    `float8_e4m3fn` (max=448.0, activations) and `float8_e5m2` (max=57344.0, backward gradients).
+    """
+    fp8_max = 57344.0 if fp8_dtype == torch.float8_e5m2 else 448.0
+    x_f = x_2d.float()
+    amax = x_f.abs().amax().clamp(min=eps)
+    scale = (amax / fp8_max).reshape(())
+    inv_scale = fp8_max / amax
+    x_fp8 = (x_f * inv_scale).clamp(-fp8_max, fp8_max).to(fp8_dtype).contiguous()
+    return x_fp8, scale
+
+
+def fp8_ternary_linear_fwd_with_cache(
+    x_2d: torch.Tensor,
+    w_i8: torch.Tensor | None,
     sw: torch.Tensor,
     bias: torch.Tensor | None,
     eps: float,
     out_dtype: torch.dtype,
-) -> torch.Tensor:
-    """Ada/Hopper/Blackwell FP8 (`torch._scaled_mm`) matmul using BF16 master weights' ternary codes.
+    *,
+    cached_w_fp8: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Ada/Hopper/Blackwell FP8 (`torch._scaled_mm`) forward returning `(y_2d, x_fp8, scale_x)`.
 
-    Quantizes activations per-tensor to FP8 E4M3 (`scale_a`) and maps ternary int8 codes `{-1, 0, +1}`
-    via `bf16` -> `fp8_e4m3fn` (`scale_b = sw`; Triton/Inductor does not support direct `int8 -> fp8`
-    casts, and ternary codes `{-1, 0, +1}` are exact in both BF16 and FP8 E4M3).
-    Strictly requires `cc >= (8, 9)` and dims mult-16.
+    Quantizes activations per-tensor ONCE to FP8 E4M3 (`scale_a = scale_x`) and multiplies by
+    exact ternary FP8 E4M3 weights (`scale_b = sw`). Reuses pre-cached `cached_w_fp8` when
+    provided (zero per-microbatch `int8 -> bf16 -> fp8` cast!). Strictly requires `cc >= (8, 9)`
+    and `(M, K, N)` mult-16.
     """
-    fp8_max = 448.0
-    x_f = x_2d if x_2d.is_floating_point() else x_2d.to(torch.bfloat16)
-    # Per-tensor scale for _scaled_mm compatibility across sm_89 / sm_90 / sm_100 / sm_120
-    amax_x = x_f.abs().amax().to(torch.float32).clamp_(min=eps)
-    scale_a = (amax_x / fp8_max).reshape(())
-    x_fp8 = (
-        (x_f * (fp8_max / amax_x).to(x_f.dtype))
-        .clamp_(-fp8_max, fp8_max)
-        .to(torch.float8_e4m3fn)
-        .contiguous()
-    )
-    # Ternary {-1, 0, +1} are EXACT in BF16 and FP8 E4M3; intermediate BF16 cast avoids
-    # TorchInductor/Triton `AssertionError: cannot cast int8 to fp8e4nv`.
-    w_fp8_t = w_i8.contiguous().to(torch.bfloat16).to(torch.float8_e4m3fn).t()
+    x_fp8, scale_a = fp8_quantize_per_tensor(x_2d, torch.float8_e4m3fn, eps=max(eps, 1e-12))
+    if cached_w_fp8 is not None:
+        w_fp8_t = cached_w_fp8.t()
+    else:
+        assert w_i8 is not None
+        # Ternary {-1, 0, +1} are EXACT in BF16 and FP8 E4M3; intermediate BF16 cast avoids
+        # TorchInductor/Triton `AssertionError: cannot cast int8 to fp8e4nv`.
+        w_fp8_t = w_i8.contiguous().to(torch.bfloat16).to(torch.float8_e4m3fn).t()
     scale_b = sw.to(torch.float32).reshape(())
     use_fused_bias = bias is not None and out_dtype in (torch.bfloat16, torch.float16)
     y_2d = torch._scaled_mm(
@@ -1416,10 +1442,72 @@ def fp8_ternary_linear_fwd(
         scale_b=scale_b,
         out_dtype=out_dtype,
         bias=bias.to(out_dtype) if use_fused_bias else None,
+        use_fast_accum=_supports_fp8_fast_accum_fwd(x_2d.device),
     )
     if bias is not None and not use_fused_bias:
         y_2d = y_2d + bias.to(out_dtype)
+    return y_2d, x_fp8, scale_a
+
+
+def fp8_ternary_linear_fwd(
+    x_2d: torch.Tensor,
+    w_i8: torch.Tensor,
+    sw: torch.Tensor,
+    bias: torch.Tensor | None,
+    eps: float,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Backward-compatible wrapper returning only `y_2d` for Ada/Hopper/Blackwell FP8 forward."""
+    y_2d, _, _ = fp8_ternary_linear_fwd_with_cache(x_2d, w_i8, sw, bias, eps, out_dtype)
     return y_2d
+
+
+def fp8_ternary_linear_bwd_dx(
+    dy_fp8: torch.Tensor,
+    scale_dy: torch.Tensor,
+    w_fp8_t: torch.Tensor,
+    sw: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Ada/Hopper/Blackwell FP8 (`torch._scaled_mm`) backward `dX = dY @ (W_ternary * sw)`.
+
+    `dy_fp8` is `[M, N]` row-major (`float8_e5m2` or `float8_e4m3fn`); `w_fp8_t` is `[K, N]`
+    row-major (`float8_e4m3fn`) so `w_fp8_t.t()` is `[N, K]` column-major as required by cuBLASLt.
+    Uses `use_fast_accum=False` for full FP32 accumulation precision in backward.
+    """
+    return torch._scaled_mm(
+        dy_fp8,
+        w_fp8_t.t(),
+        scale_a=scale_dy.to(torch.float32).reshape(()),
+        scale_b=sw.to(torch.float32).reshape(()),
+        out_dtype=out_dtype,
+        use_fast_accum=False,
+    )
+
+
+def fp8_ternary_linear_bwd_dw(
+    dy_fp8: torch.Tensor,
+    scale_dy: torch.Tensor,
+    x_fp8: torch.Tensor,
+    scale_x: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Ada/Hopper/Blackwell FP8 (`torch._scaled_mm`) backward `dW = dY^T @ X`.
+
+    `dy_fp8.t().contiguous()` is `[N, M]` row-major (`float8_e5m2` or `float8_e4m3fn`);
+    `x_fp8.t().contiguous().t()` is `[M, K]` column-major (`float8_e4m3fn`) as required by cuBLASLt.
+    Uses `use_fast_accum=False` for full FP32 accumulation precision in backward.
+    """
+    dy_t = dy_fp8.t().contiguous()
+    x_col = x_fp8.t().contiguous().t()
+    return torch._scaled_mm(
+        dy_t,
+        x_col,
+        scale_a=scale_dy.to(torch.float32).reshape(()),
+        scale_b=scale_x.to(torch.float32).reshape(()),
+        out_dtype=out_dtype,
+        use_fast_accum=False,
+    )
 
 
 def run_triton_bf16_sr_int8_adamw_chunk(

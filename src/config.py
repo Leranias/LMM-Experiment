@@ -31,6 +31,7 @@ ALLOWED_OPTIMIZER_STATE_DTYPES = {
 ALLOWED_CKPT_MODES = {"block", "selective_op"}
 ALLOWED_BITLINEAR_MODES = {"1.58bit", "1bit", "lowrank_bitlinear", "codebook", "none"}
 ALLOWED_MATMUL_BACKENDS = {"auto", "bf16", "int8", "fp8"}
+ALLOWED_FP8_GRAD_DTYPES = {"e5m2", "e4m3"}
 ALLOWED_EDGE_QUANT_MODES = {"bitlinear", "1.58bit", "1bit"}
 ALLOWED_MAMBA_BACKENDS = {"pytorch_ssm", "mamba_ssm"}
 ALLOWED_MODEL_BACKENDS = {"hybrid_mamba", "mla"}
@@ -100,6 +101,8 @@ class BitLinearConfig:
     use_triton_kernels: bool = False
     cutlass_int8_epilogue_fwd: bool = False
     cutlass_int8_backward_dx: bool = False
+    fp8_backward: bool = False
+    fp8_grad_dtype: str = "e5m2"
 
 
 @dataclass(frozen=True)
@@ -523,6 +526,13 @@ def _parse_model(raw: dict[str, Any]) -> ModelConfig:
     use_triton_kernels = bool(bl_raw.get("use_triton_kernels", False))
     cutlass_int8_epilogue_fwd = bool(bl_raw.get("cutlass_int8_epilogue_fwd", False))
     cutlass_int8_backward_dx = bool(bl_raw.get("cutlass_int8_backward_dx", False))
+    fp8_backward = bool(bl_raw.get("fp8_backward", False))
+    fp8_grad_dtype = str(bl_raw.get("fp8_grad_dtype", "e5m2")).lower()
+    if fp8_grad_dtype not in ALLOWED_FP8_GRAD_DTYPES:
+        raise ConfigValidationError(
+            f"Invalid model.bitlinear.fp8_grad_dtype='{fp8_grad_dtype}'. "
+            f"Allowed: {sorted(ALLOWED_FP8_GRAD_DTYPES)}"
+        )
     if (cutlass_int8_epilogue_fwd or cutlass_int8_backward_dx) and not bl_enabled:
         raise ConfigValidationError(
             "Invalid config: model.bitlinear.cutlass_int8_* requires model.bitlinear.enabled=true."
@@ -532,6 +542,19 @@ def _parse_model(raw: dict[str, Any]) -> ModelConfig:
             "Invalid config: model.bitlinear.cutlass_int8_epilogue_fwd / cutlass_int8_backward_dx "
             "requires model.bitlinear.fast_ternary_autograd=true."
         )
+    if fp8_backward:
+        if not bl_enabled:
+            raise ConfigValidationError(
+                "Invalid config: model.bitlinear.fp8_backward=true requires model.bitlinear.enabled=true."
+            )
+        if matmul_backend != "fp8":
+            raise ConfigValidationError(
+                "Invalid config: model.bitlinear.fp8_backward=true requires model.bitlinear.matmul_backend='fp8'."
+            )
+        if not fast_ternary_autograd:
+            raise ConfigValidationError(
+                "Invalid config: model.bitlinear.fp8_backward=true requires model.bitlinear.fast_ternary_autograd=true."
+            )
 
     bitlinear = BitLinearConfig(
         enabled=bl_enabled,
@@ -553,6 +576,8 @@ def _parse_model(raw: dict[str, Any]) -> ModelConfig:
         use_triton_kernels=use_triton_kernels,
         cutlass_int8_epilogue_fwd=cutlass_int8_epilogue_fwd,
         cutlass_int8_backward_dx=cutlass_int8_backward_dx,
+        fp8_backward=fp8_backward,
+        fp8_grad_dtype=fp8_grad_dtype,
     )
 
     eg_raw = _require(m_raw, "engram", "model")

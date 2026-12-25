@@ -33,6 +33,7 @@ from src.data.streaming import (
 )
 from src.model.chunked_ce import resolve_chunked_ce_chunk_size
 from src.model.cuda_kernels import cuda_kernels_cache_info, sm80_int8_gemm_available
+from src.model.triton_kernels import supports_fp8_matmul
 from src.model.dummy_model import (
     DummyQwenHybridModel,
     QUANTIZED_LINEAR_PROJ_NAMES,
@@ -649,6 +650,10 @@ def train_streaming(
             f"SM80FusedINT8(fwd={cfg.model.bitlinear.cutlass_int8_epilogue_fwd}, "
             f"bwd_dx={cfg.model.bitlinear.cutlass_int8_backward_dx}, "
             f"ready={sm80_int8_gemm_available(device)}) | "
+            f"FP8(backend={cfg.model.bitlinear.matmul_backend}, "
+            f"bwd={cfg.model.bitlinear.fp8_backward}, "
+            f"grad={cfg.model.bitlinear.fp8_grad_dtype}, "
+            f"hw_ready={supports_fp8_matmul(device)}) | "
             f"MatmulPrec={torch.get_float32_matmul_precision()}"
         )
         if device.type == "cuda":

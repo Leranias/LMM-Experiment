@@ -42,6 +42,7 @@ from src.data.streaming import (
 )
 from src.model.chunked_ce import resolve_chunked_ce_chunk_size
 from src.model.cuda_kernels import cuda_kernels_cache_info, sm80_int8_gemm_available
+from src.model.triton_kernels import supports_fp8_matmul
 from src.model.dummy_model import DummyQwenHybridModel
 from src.training.low_precision_optim import BF16MasterAdamW, estimate_static_bytes_per_param
 from src.training.low_vram_modes import (
@@ -609,6 +610,10 @@ def run_profile(
         f"SM80FusedINT8(fwd={cfg.model.bitlinear.cutlass_int8_epilogue_fwd}, "
         f"bwd_dx={cfg.model.bitlinear.cutlass_int8_backward_dx}, "
         f"ready={sm80_int8_gemm_available(device)}) | "
+        f"FP8(backend={cfg.model.bitlinear.matmul_backend}, "
+        f"bwd={cfg.model.bitlinear.fp8_backward}, "
+        f"grad={cfg.model.bitlinear.fp8_grad_dtype}, "
+        f"hw_ready={supports_fp8_matmul(device)}) | "
         f"Compile={compile_desc}"
     )
     if is_cuda:

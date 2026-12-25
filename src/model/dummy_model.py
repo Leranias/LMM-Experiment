@@ -74,6 +74,8 @@ def _build_linear(
             use_triton_kernels=cfg.bitlinear.use_triton_kernels,
             cutlass_int8_epilogue_fwd=cfg.bitlinear.cutlass_int8_epilogue_fwd,
             cutlass_int8_backward_dx=cfg.bitlinear.cutlass_int8_backward_dx,
+            fp8_backward=cfg.bitlinear.fp8_backward,
+            fp8_grad_dtype=cfg.bitlinear.fp8_grad_dtype,
         )
     if mode == "lowrank_bitlinear":
         assert cfg.bitlinear.target_bits is not None
@@ -92,6 +94,8 @@ def _build_linear(
             use_triton_kernels=cfg.bitlinear.use_triton_kernels,
             cutlass_int8_epilogue_fwd=cfg.bitlinear.cutlass_int8_epilogue_fwd,
             cutlass_int8_backward_dx=cfg.bitlinear.cutlass_int8_backward_dx,
+            fp8_backward=cfg.bitlinear.fp8_backward,
+            fp8_grad_dtype=cfg.bitlinear.fp8_grad_dtype,
         )
     if mode == "codebook":
         assert cfg.bitlinear.codebook_size is not None
@@ -614,7 +618,7 @@ class DummyQwenHybridModel(nn.Module):
                     else:
                         assert is_a is not None
                         need_i8 = mod._need_cached_i8(is_a)
-                        _, cur_sw, _, _ = mod._ensure_buffers_one(w, need_i8, td, is_a=is_a)
+                        _, cur_sw, _, _, _, _ = mod._ensure_buffers_one(w, need_i8, td, is_a=is_a)
                         sw_dsts.append(cur_sw)
                     inv_numels.append(1.0 / float(max(1, w.numel())))
                     eps_vals.append(float(mod.eps))
