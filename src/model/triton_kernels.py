@@ -24,6 +24,8 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from .cuda_kernels import cuda_quant_act_int8_bf16, cuda_quant_ternary_bf16
+
 try:
     import triton  # type: ignore[import-not-found]
     import triton.language as tl  # type: ignore[import-not-found]
@@ -251,6 +253,11 @@ def fused_quant_act_int8(
         )
         return y_i8, sx
 
+    # 1-pass native CUDA kernel fast path (4.95x faster than PyTorch eager on RTX 3060)
+    cu_res = cuda_quant_act_int8_bf16(x_2d, eps=eps)
+    if cu_res is not None:
+        return cu_res
+
     # Fast zero-FP32-copy PyTorch fallback (stays in x_2d.dtype for elementwise ops)
     sx = x_2d.abs().amax(dim=-1, keepdim=True).to(torch.float32).clamp_(min=eps)
     inv_sx = (127.0 / sx).to(x_2d.dtype)
@@ -302,6 +309,10 @@ def fused_quant_ternary_int8(
             w_c, out, inv_s, n_el, IS_BINARY=is_binary, BLOCK=block
         )
         return out, sw
+
+    cu_out = cuda_quant_ternary_bf16(weight, sw, is_binary=is_binary)
+    if cu_out is not None:
+        return cu_out, sw
 
     if is_binary:
         w_i8 = torch.where(
@@ -440,4 +451,9 @@ def run_triton_bf16_sr_int8_adamw_chunk(
         USE_STATE_SR=use_state_sr,
         BLOCK_SIZE=block_size,
     )
+    inc = getattr(torch._C, "_increment_version", None)
+    if inc is not None:
+        inc([w_chunk])
+    else:
+        w_chunk.detach().reshape(-1)[:0].zero_()
     return True

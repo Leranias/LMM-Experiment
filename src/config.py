@@ -17,7 +17,13 @@ import yaml
 
 ALLOWED_MASTER_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}
 ALLOWED_AUTOCAST_DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
-ALLOWED_OPTIMIZER_STATE_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16, "int8": torch.int8}
+ALLOWED_OPTIMIZER_STATE_DTYPES = {
+    "fp32": torch.float32,
+    "bf16": torch.bfloat16,
+    "int8": torch.int8,
+    "int4": torch.uint8,
+}
+ALLOWED_CKPT_MODES = {"block", "selective_op"}
 ALLOWED_BITLINEAR_MODES = {"1.58bit", "1bit", "lowrank_bitlinear", "codebook", "none"}
 ALLOWED_MATMUL_BACKENDS = {"auto", "bf16", "int8", "fp8"}
 ALLOWED_EDGE_QUANT_MODES = {"bitlinear", "1.58bit", "1bit"}
@@ -211,6 +217,7 @@ class TrainLoopConfig:
     lr_schedule: str
     gradient_checkpointing: bool = False
     gradient_checkpointing_ratio: float = 1.0
+    gradient_checkpointing_mode: str = "block"
     use_liger_cross_entropy: bool = False
     use_chunked_cross_entropy: bool = False
     chunked_ce_chunk_size: int = 512
@@ -309,10 +316,10 @@ def _parse_precision(raw: dict[str, Any]) -> PrecisionConfig:
             f"Invalid config: precision.optimizer_state_dtype='{optimizer_state_dtype}' requires "
             f"precision.master_dtype='bf16', got master_dtype='{master_dtype}'."
         )
-    if optimizer_state_stochastic_rounding and optimizer_state_dtype not in ("int8", "bf16"):
+    if optimizer_state_stochastic_rounding and optimizer_state_dtype not in ("int8", "int4", "bf16"):
         raise ConfigValidationError(
             "Invalid config: precision.optimizer_state_stochastic_rounding=true requires "
-            f"precision.optimizer_state_dtype in ('int8', 'bf16'), got '{optimizer_state_dtype}'. "
+            f"precision.optimizer_state_dtype in ('int8', 'int4', 'bf16'), got '{optimizer_state_dtype}'. "
             "Refusing silent no-op per AGENTS.md."
         )
     return PrecisionConfig(
@@ -744,6 +751,12 @@ def parse_train_config(raw: dict[str, Any]) -> TrainExperimentConfig:
 
     gradient_checkpointing = bool(t_raw.get("gradient_checkpointing", False))
     gradient_checkpointing_ratio = float(t_raw.get("gradient_checkpointing_ratio", 1.0))
+    gradient_checkpointing_mode = str(t_raw.get("gradient_checkpointing_mode", "block"))
+    if gradient_checkpointing_mode not in ALLOWED_CKPT_MODES:
+        raise ConfigValidationError(
+            f"Invalid training.gradient_checkpointing_mode='{gradient_checkpointing_mode}'. "
+            f"Allowed: {sorted(ALLOWED_CKPT_MODES)}"
+        )
     if not (0.0 < gradient_checkpointing_ratio <= 1.0):
         raise ConfigValidationError(
             f"Invalid training.gradient_checkpointing_ratio={gradient_checkpointing_ratio}. "
@@ -785,6 +798,7 @@ def parse_train_config(raw: dict[str, Any]) -> TrainExperimentConfig:
         lr_schedule=lr_schedule,
         gradient_checkpointing=gradient_checkpointing,
         gradient_checkpointing_ratio=gradient_checkpointing_ratio,
+        gradient_checkpointing_mode=gradient_checkpointing_mode,
         use_liger_cross_entropy=use_liger_cross_entropy,
         use_chunked_cross_entropy=use_chunked_cross_entropy,
         chunked_ce_chunk_size=chunked_ce_chunk_size,

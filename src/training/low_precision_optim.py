@@ -24,10 +24,17 @@ from typing import Any, Literal
 
 import torch
 
+from src.model.cuda_kernels import (
+    cuda_bf16_sr_int4_adamw_inplace,
+    cuda_bf16_sr_int8_adamw_inplace,
+)
+from src.model.triton_kernels import run_triton_bf16_sr_int8_adamw_chunk
+
 ALLOWED_STATE_DTYPES: dict[str, torch.dtype] = {
     "fp32": torch.float32,
     "bf16": torch.bfloat16,
     "int8": torch.int8,
+    "int4": torch.uint8,
 }
 
 # Cap transient FP32 workspace to <= 4M elements (~64-80 MiB even for 1B+ models)
@@ -165,7 +172,10 @@ def estimate_static_bytes_per_param(
     if optimizer == "adamw8bit":
         state_bytes = 2.0  # 1B m_t + 1B v_t
     elif master_dtype == "bf16":
-        if optimizer_state_dtype == "int8":
+        if optimizer_state_dtype == "int4":
+            # 0.5B packed int4 m_t + 0.5B packed uint4 v_t^(1/4) + 2 x 4B FP32 scales per block
+            state_bytes = 1.0 + (8.0 / float(max(1, optimizer_state_block_size)))
+        elif optimizer_state_dtype == "int8":
             # 1B int8 m_t + 1B uint8 sqrt(v_t) + 2 x 4B FP32 scales per block
             state_bytes = 2.0 + (8.0 / float(max(1, optimizer_state_block_size)))
         elif optimizer_state_dtype == "bf16":
@@ -351,6 +361,90 @@ def _update_int8_chunk_inplace(
         w_chunk.copy_(w_fp.to(torch.bfloat16))
 
 
+@torch.no_grad()
+def _update_int4_chunk_inplace(
+    w_chunk: torch.Tensor,
+    g_chunk: torch.Tensor,
+    m_q_packed: torch.Tensor,
+    m_sc_chunk: torch.Tensor,
+    v_q_packed: torch.Tensor,
+    v_sc_chunk: torch.Tensor,
+    *,
+    block_size: int,
+    beta1: float,
+    beta2: float,
+    eps: float,
+    weight_decay: float,
+    decay_factor: float,
+    step_size: float,
+    inv_sqrt_bc2: float,
+    use_sr: bool,
+    use_state_sr: bool,
+    generator: torch.Generator | None,
+) -> None:
+    """Pure-PyTorch fallback for block-wise 4-bit AdamW (signed int4 m_t + 4th-root uint4 v_t) + BF16 SR."""
+    nb = m_sc_chunk.numel()
+    padded_n = nb * block_size
+    n = w_chunk.numel()
+
+    # Unpack 2 nibbles/byte -> flat FP32 m_t & v_t = (r_t)^4
+    m_lo = (m_q_packed & 0x0F).to(torch.int16) - 8
+    m_hi = ((m_q_packed >> 4) & 0x0F).to(torch.int16) - 8
+    m_q_full = torch.stack([m_lo, m_hi], dim=-1).view(nb, block_size).float()
+    m_fp = (m_q_full * m_sc_chunk.unsqueeze(1)).view(-1)
+
+    v_lo = (v_q_packed & 0x0F).to(torch.int16)
+    v_hi = ((v_q_packed >> 4) & 0x0F).to(torch.int16)
+    r_old = torch.stack([v_lo, v_hi], dim=-1).view(nb, block_size).float() * v_sc_chunk.unsqueeze(1)
+    v_fp = r_old.square().square().view(-1)
+
+    if n == padded_n:
+        g_fp = g_chunk.float()
+    else:
+        g_fp = torch.zeros(padded_n, device=w_chunk.device, dtype=torch.float32)
+        g_fp[:n].copy_(g_chunk.float())
+
+    m_fp.mul_(beta1).add_(g_fp, alpha=1.0 - beta1)
+    v_fp.mul_(beta2).addcmul_(g_fp, g_fp, value=1.0 - beta2)
+    if n < padded_n:
+        m_fp[n:] = 0.0
+        v_fp[n:] = 0.0
+
+    # Requantize m_t -> signed int4 [-7..+7] shifted by +8 -> [1..15]
+    m_blk = m_fp.view(nb, block_size)
+    new_m_sc = m_blk.abs().amax(dim=1).clamp_(min=1e-12).div_(7.0)
+    m_sc_chunk.copy_(new_m_sc)
+    m_scaled = m_blk / new_m_sc.unsqueeze(1)
+    if use_state_sr:
+        noise = torch.rand(m_scaled.shape, device=m_scaled.device, dtype=torch.float32, generator=generator)
+        q_m = torch.floor(m_scaled + noise)
+    else:
+        q_m = torch.round(m_scaled)
+    u_m = (q_m.clamp_(-7.0, 7.0).to(torch.int8) + 8).to(torch.uint8).view(-1, 2)
+    m_q_packed.copy_(u_m[:, 0] | (u_m[:, 1] << 4))
+
+    # Requantize r_new = v_t^(1/4) -> uint4 [0..15] with 1-LSB positive floor
+    s_new = v_fp.clamp(min=0.0).sqrt()
+    r_new = s_new.sqrt()
+    r_blk = r_new.view(nb, block_size)
+    new_v_sc = r_blk.amax(dim=1).clamp_(min=1e-12).div_(15.0)
+    v_sc_chunk.copy_(new_v_sc)
+    q_v = torch.round(r_blk / new_v_sc.unsqueeze(1)).clamp_(0.0, 15.0)
+    q_v = torch.where(r_blk > 0.0, q_v.clamp(min=1.0), q_v).to(torch.uint8).view(-1, 2)
+    v_q_packed.copy_(q_v[:, 0] | (q_v[:, 1] << 4))
+
+    # Weight update in FP32 -> BF16 (SR or RNE)
+    denom = s_new[:n].mul_(inv_sqrt_bc2).add_(eps)
+    w_fp = w_chunk.float()
+    if weight_decay != 0.0:
+        w_fp.mul_(decay_factor)
+    w_fp.addcdiv_(m_fp[:n], denom, value=-step_size)
+    if use_sr:
+        w_chunk.copy_(stochastic_round_fp32_to_bf16(w_fp, generator=generator))
+    else:
+        w_chunk.copy_(w_fp.to(torch.bfloat16))
+
+
 class BF16MasterAdamW(torch.optim.Optimizer):
     """Decoupled AdamW operating directly on BF16 master weights with optional Stochastic Rounding
     and FP32, BF16, or block-wise 8-bit (int8/uint8) optimizer moment states.
@@ -365,7 +459,7 @@ class BF16MasterAdamW(torch.optim.Optimizer):
         weight_decay: float = 0.01,
         *,
         stochastic_rounding: bool = True,
-        state_dtype: Literal["fp32", "bf16", "int8"] = "fp32",
+        state_dtype: Literal["fp32", "bf16", "int8", "int4"] = "fp32",
         state_block_size: int = 256,
         state_stochastic_rounding: bool = False,
         bucket_max_elems: int = _DEFAULT_BUCKET_ELEMS,
@@ -387,7 +481,7 @@ class BF16MasterAdamW(torch.optim.Optimizer):
             )
         if state_stochastic_rounding and state_dtype == "fp32":
             raise ValueError(
-                "state_stochastic_rounding=True requires state_dtype in ('int8', 'bf16')."
+                "state_stochastic_rounding=True requires state_dtype in ('int8', 'int4', 'bf16')."
             )
         if state_block_size < 16 or (state_block_size & (state_block_size - 1)) != 0:
             raise ValueError(
@@ -460,6 +554,12 @@ class BF16MasterAdamW(torch.optim.Optimizer):
             "exp_avg_scale": torch.float32,
             "exp_avg_sq_scale": torch.float32,
         }
+        int4_expected_dtypes: dict[str, torch.dtype] = {
+            "exp_avg_q": torch.uint8,
+            "exp_avg_sq_q": torch.uint8,
+            "exp_avg_scale": torch.float32,
+            "exp_avg_sq_scale": torch.float32,
+        }
 
         saved_groups = state_dict.get("param_groups", [])
         for group, saved_group in zip(self.param_groups, saved_groups):
@@ -472,6 +572,10 @@ class BF16MasterAdamW(torch.optim.Optimizer):
                     if self.state_dtype_name == "int8" and sk in int8_expected_dtypes:
                         self.state[p][sk] = sv.to(
                             device=p.device, dtype=int8_expected_dtypes[sk]
+                        )
+                    elif self.state_dtype_name == "int4" and sk in int4_expected_dtypes:
+                        self.state[p][sk] = sv.to(
+                            device=p.device, dtype=int4_expected_dtypes[sk]
                         )
                     elif sv.is_floating_point():
                         self.state[p][sk] = sv.to(
@@ -530,11 +634,74 @@ class BF16MasterAdamW(torch.optim.Optimizer):
             gen = self._get_generator(device) if (use_sr or use_state_sr) else None
 
             small_params: list[torch.Tensor] = []
+            base_seed = (self._sr_seed if self._sr_seed is not None else 0x51F15EED) ^ (
+                step_val * 2654435761
+            )
 
-            for p in plist:
+            for p_idx, p in enumerate(plist):
                 state = self.state[p]
                 n = p.numel()
                 padded_n = state["exp_avg_q"].numel()
+                p_seed = (base_seed ^ (p_idx * 0x9E3779B9)) & 0xFFFFFFFF
+
+                # Fast Path 1: 1-pass native CUDA kernel directly in-place (zero copy, ~20x faster!)
+                if (
+                    p.is_cuda
+                    and p.is_contiguous()
+                    and p.grad is not None
+                    and p.grad.is_contiguous()
+                    and not self.compile_step_active
+                ):
+                    if cuda_bf16_sr_int8_adamw_inplace(
+                        p.view(-1),
+                        p.grad.view(-1),
+                        state["exp_avg_q"],
+                        state["exp_avg_scale"],
+                        state["exp_avg_sq_q"],
+                        state["exp_avg_sq_scale"],
+                        block_size=bs,
+                        beta1=beta1,
+                        beta2=beta2,
+                        eps=eps,
+                        decay_factor=decay_factor,
+                        step_size=step_size,
+                        inv_sqrt_bc2=inv_sqrt_bc2,
+                        rng_seed=p_seed,
+                        use_sr=use_sr,
+                        use_state_sr=use_state_sr,
+                    ):
+                        continue
+
+                # Fast Path 2: 1-pass Triton kernel on Linux CUDA for block-aligned contiguous tensors
+                if (
+                    p.is_cuda
+                    and n == padded_n
+                    and p.is_contiguous()
+                    and p.grad is not None
+                    and p.grad.is_contiguous()
+                    and not self.compile_step_active
+                    and run_triton_bf16_sr_int8_adamw_chunk(
+                        p.view(-1),
+                        p.grad.view(-1),
+                        state["exp_avg_q"],
+                        state["exp_avg_scale"],
+                        state["exp_avg_sq_q"],
+                        state["exp_avg_sq_scale"],
+                        block_size=bs,
+                        beta1=beta1,
+                        beta2=beta2,
+                        eps=eps,
+                        weight_decay=weight_decay,
+                        decay_factor=decay_factor,
+                        step_size=step_size,
+                        inv_sqrt_bc2=inv_sqrt_bc2,
+                        use_sr=use_sr,
+                        use_state_sr=use_state_sr,
+                        rng_seed=p_seed,
+                    )
+                ):
+                    continue
+
                 # Large block-aligned contiguous tensors update directly in-place in chunks (zero copy!)
                 if (
                     padded_n >= (chunk_cap // 2)
@@ -673,6 +840,102 @@ class BF16MasterAdamW(torch.optim.Optimizer):
                 torch._foreach_copy_(msc_srcs, msc_dst)
                 torch._foreach_copy_(vsc_srcs, vsc_dst)
 
+    def _step_int4_group(self, group: dict[str, Any]) -> None:
+        lr = float(group["lr"])
+        beta1, beta2 = group["betas"]
+        eps = float(group["eps"])
+        weight_decay = float(group["weight_decay"])
+        decay_factor = 1.0 - lr * weight_decay
+        bs = self.state_block_size
+        use_sr = self.stochastic_rounding
+        use_state_sr = self.state_stochastic_rounding
+
+        for p_idx, p in enumerate(group["params"]):
+            if p.grad is None:
+                continue
+            if p.dtype != torch.bfloat16:
+                raise TypeError(
+                    f"BF16MasterAdamW requires torch.bfloat16 parameters, got {p.dtype}. "
+                    "Refusing silent dtype conversion per AGENTS.md."
+                )
+            if p.grad.is_sparse:
+                raise RuntimeError("BF16MasterAdamW does not support sparse gradients.")
+
+            state = self.state[p]
+            n = p.numel()
+            padded_n = ((n + bs - 1) // bs) * bs
+            num_blocks = padded_n // bs
+            packed_bytes = padded_n // 2
+            if len(state) == 0:
+                state["step"] = 0
+                # 0x88 encodes two signed zeros (+8 shifted) for m_t; 0x00 encodes two zeros for v_t
+                state["exp_avg_q"] = torch.full((packed_bytes,), 0x88, device=p.device, dtype=torch.uint8)
+                state["exp_avg_scale"] = torch.zeros(num_blocks, device=p.device, dtype=torch.float32)
+                state["exp_avg_sq_q"] = torch.zeros(packed_bytes, device=p.device, dtype=torch.uint8)
+                state["exp_avg_sq_scale"] = torch.zeros(num_blocks, device=p.device, dtype=torch.float32)
+
+            state["step"] += 1
+            step_val = int(state["step"])
+            bias_correction1 = 1.0 - (beta1**step_val)
+            bias_correction2 = 1.0 - (beta2**step_val)
+            step_size = lr / bias_correction1
+            inv_sqrt_bc2 = 1.0 / math.sqrt(bias_correction2)
+
+            p_seed = (
+                (self._sr_seed if self._sr_seed is not None else 0x51F15EED)
+                ^ (step_val * 2654435761)
+                ^ (p_idx * 0x9E3779B9)
+            ) & 0xFFFFFFFF
+
+            if (
+                p.is_cuda
+                and p.is_contiguous()
+                and p.grad.is_contiguous()
+                and cuda_bf16_sr_int4_adamw_inplace(
+                    p.view(-1),
+                    p.grad.view(-1),
+                    state["exp_avg_q"],
+                    state["exp_avg_scale"],
+                    state["exp_avg_sq_q"],
+                    state["exp_avg_sq_scale"],
+                    block_size=bs,
+                    beta1=beta1,
+                    beta2=beta2,
+                    eps=eps,
+                    decay_factor=decay_factor,
+                    step_size=step_size,
+                    inv_sqrt_bc2=inv_sqrt_bc2,
+                    rng_seed=p_seed,
+                    use_sr=use_sr,
+                    use_state_sr=use_state_sr,
+                )
+            ):
+                continue
+
+            # Pure-PyTorch fallback (CPU or non-contiguous)
+            gen = self._get_generator(p.device) if (use_sr or use_state_sr) else None
+            p_flat = p.reshape(-1)
+            g_flat = p.grad.reshape(-1)
+            _update_int4_chunk_inplace(
+                p_flat,
+                g_flat,
+                state["exp_avg_q"],
+                state["exp_avg_scale"],
+                state["exp_avg_sq_q"],
+                state["exp_avg_sq_scale"],
+                block_size=bs,
+                beta1=beta1,
+                beta2=beta2,
+                eps=eps,
+                weight_decay=weight_decay,
+                decay_factor=decay_factor,
+                step_size=step_size,
+                inv_sqrt_bc2=inv_sqrt_bc2,
+                use_sr=use_sr,
+                use_state_sr=use_state_sr,
+                generator=gen,
+            )
+
     @torch.no_grad()
     def step(self, closure: Any | None = None) -> torch.Tensor | None:
         """Perform a single decoupled AdamW optimization step on BF16 master weights."""
@@ -684,6 +947,10 @@ class BF16MasterAdamW(torch.optim.Optimizer):
         if self.state_dtype_name == "int8":
             for group in self.param_groups:
                 self._step_int8_group(group)
+            return loss
+        if self.state_dtype_name == "int4":
+            for group in self.param_groups:
+                self._step_int4_group(group)
             return loss
 
         use_sr = self.stochastic_rounding

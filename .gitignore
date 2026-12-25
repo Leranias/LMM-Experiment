@@ -15,6 +15,7 @@ smoke_checkpoints/
 outputs/
 logs/
 .cache/
+.cuda_cache/
 *.pt
 *.pth
 *.bin

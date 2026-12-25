@@ -312,3 +312,152 @@ def test_paket_c_fast_ternary_autograd_parity_cache_invalidation_and_fallbacks()
     x1_h, x2_h = r_x.chunk(2, dim=-1)
     ref_rope = r_x * cos.unsqueeze(0).unsqueeze(0) + torch.cat([-x2_h, x1_h], dim=-1) * sin.unsqueeze(0).unsqueeze(0)
     assert torch.allclose(fused_rope_single(r_x, cos, sin), ref_rope, atol=1e-5)
+
+
+def test_paket_d_4bit_optimizer_states_convergence_memory_budget_and_resume() -> None:
+    from src.training.low_precision_optim import BF16MasterAdamW, estimate_static_bytes_per_param
+
+    assert estimate_static_bytes_per_param(
+        master_dtype="bf16", optimizer="adamw_fused", optimizer_state_dtype="int4", optimizer_state_block_size=256
+    ) == pytest.approx(5.03125)
+    assert estimate_static_bytes_per_param(
+        master_dtype="bf16", optimizer="adamw_fused", optimizer_state_dtype="int4", optimizer_state_block_size=128
+    ) == pytest.approx(5.0625)
+
+    for dev_name in (["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]):
+        device = torch.device(dev_name)
+        torch.manual_seed(7)
+        # Include both block-aligned (1024) and unaligned (333) BF16 params
+        p1 = torch.nn.Parameter(torch.randn(1024, device=device, dtype=torch.bfloat16))
+        p2 = torch.nn.Parameter(torch.randn(333, device=device, dtype=torch.bfloat16))
+        target1 = torch.randn(1024, device=device, dtype=torch.bfloat16) * 0.25
+        target2 = torch.randn(333, device=device, dtype=torch.bfloat16) * 0.25
+
+        opt = BF16MasterAdamW(
+            [p1, p2],
+            lr=5e-2,
+            weight_decay=0.01,
+            stochastic_rounding=True,
+            state_dtype="int4",
+            state_block_size=128,
+            state_stochastic_rounding=True,
+            sr_seed=42,
+        )
+
+        init_loss = ((p1.float() - target1.float()).pow(2).mean() + (p2.float() - target2.float()).pow(2).mean()).item()
+        for _ in range(50):
+            opt.zero_grad(set_to_none=True)
+            loss = (p1.float() - target1.float()).pow(2).mean() + (p2.float() - target2.float()).pow(2).mean()
+            loss.backward()
+            opt.step()
+        final_loss = ((p1.float() - target1.float()).pow(2).mean() + (p2.float() - target2.float()).pow(2).mean()).item()
+        assert final_loss < init_loss * 0.15
+
+        # Verify exact uint8 packed storage & load_state_dict dtype preservation
+        st1 = opt.state[p1]
+        assert st1["exp_avg_q"].dtype == torch.uint8 and st1["exp_avg_q"].numel() == 512
+        assert st1["exp_avg_sq_q"].dtype == torch.uint8 and st1["exp_avg_sq_q"].numel() == 512
+        assert st1["exp_avg_scale"].dtype == torch.float32 and st1["exp_avg_scale"].numel() == 8
+
+        sd = opt.state_dict()
+        opt2 = BF16MasterAdamW(
+            [p1, p2],
+            lr=2e-2,
+            weight_decay=0.01,
+            stochastic_rounding=True,
+            state_dtype="int4",
+            state_block_size=128,
+            state_stochastic_rounding=True,
+            sr_seed=42,
+        )
+        opt2.load_state_dict(sd)
+        assert opt2.state[p1]["exp_avg_q"].dtype == torch.uint8
+        assert opt2.state[p1]["exp_avg_scale"].dtype == torch.float32
+        assert torch.equal(opt2.state[p1]["exp_avg_q"], st1["exp_avg_q"])
+
+
+def test_paket_d_selective_op_checkpointing_gradient_parity(tmp_path: Path) -> None:
+    cfg = parse_train_config(_make_tiny_mla_raw(tmp_path, train_on_context=True))
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.manual_seed(0)
+    m_plain = DummyQwenHybridModel(cfg.model).to(device)
+    m_sel = DummyQwenHybridModel(cfg.model).to(device)
+    m_sel.load_state_dict(m_plain.state_dict())
+    m_sel.set_gradient_checkpointing(True, ratio=1.0, mode="selective_op")
+
+    x = torch.randint(0, 100, (2, 24), device=device)
+    l_plain = m_plain(input_ids=x, labels=x)["loss"]
+    l_plain.backward()
+    l_sel = m_sel(input_ids=x, labels=x)["loss"]
+    l_sel.backward()
+
+    assert torch.allclose(l_plain, l_sel, atol=1e-5)
+    for (n1, p1), (n2, p2) in zip(m_plain.named_parameters(), m_sel.named_parameters()):
+        assert n1 == n2
+        if p1.grad is not None:
+            assert p2.grad is not None
+            assert torch.allclose(p1.grad, p2.grad, atol=1e-4, rtol=1e-3)
+
+
+def test_paket_d_optimizer_bumps_param_version_and_invalidates_weight_cache() -> None:
+    """Regression guard: external CUDA/Triton AdamW kernels MUST bump p._version so
+    `BitLinear` / `LowRankBitLinear` `cache_quantized_weights=True` never serves stale weights.
+    """
+    from src.model.bitlinear import BitLinear
+    from src.model.sub1bit import LowRankBitLinear
+    from src.training.low_precision_optim import BF16MasterAdamW
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    for state_dtype in ("int8", "int4"):
+        torch.manual_seed(17)
+        bl = BitLinear(
+            64,
+            64,
+            bias=False,
+            mode="1.58bit",
+            fast_ternary_autograd=True,
+            cache_quantized_weights=True,
+        ).to(device=device, dtype=torch.bfloat16)
+        lr = LowRankBitLinear(
+            64,
+            64,
+            target_bits=0.5,
+            rank_align=16,
+            fast_ternary_autograd=True,
+            cache_quantized_weights=True,
+        ).to(device=device, dtype=torch.bfloat16)
+
+        opt = BF16MasterAdamW(
+            list(bl.parameters()) + list(lr.parameters()),
+            lr=1e-1,
+            stochastic_rounding=True,
+            state_dtype=state_dtype,
+            state_block_size=128,
+            state_stochastic_rounding=True,
+            sr_seed=42,
+        )
+
+        x = torch.randn(2, 16, 64, device=device, dtype=torch.bfloat16)
+        v_bl_0 = bl.weight._version
+        v_a_0 = lr.weight_a._version
+        v_b_0 = lr.weight_b._version
+
+        y = lr(bl(x))
+        y.pow(2).mean().backward()
+        key_bl_0 = bl._cache_key
+        key_a_0 = lr._cache_key_a
+        key_b_0 = lr._cache_key_b
+        assert key_bl_0 is not None and key_a_0 is not None and key_b_0 is not None
+
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+
+        assert bl.weight._version == v_bl_0 + 1, f"{state_dtype} AdamW failed exact +1 BitLinear._version bump!"
+        assert lr.weight_a._version == v_a_0 + 1, f"{state_dtype} AdamW failed exact +1 weight_a._version bump!"
+        assert lr.weight_b._version == v_b_0 + 1, f"{state_dtype} AdamW failed exact +1 weight_b._version bump!"
+
+        # Next forward MUST see new cache keys (cache invalidated & refreshed!)
+        _ = lr(bl(x))
+        assert bl._cache_key != key_bl_0
+        assert lr._cache_key_a != key_a_0
+        assert lr._cache_key_b != key_b_0

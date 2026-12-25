@@ -263,6 +263,7 @@ def train_streaming(
     ckpt_layers = raw_model.set_gradient_checkpointing(
         cfg.training.gradient_checkpointing,
         ratio=cfg.training.gradient_checkpointing_ratio,
+        mode=cfg.training.gradient_checkpointing_mode,
     )
     liger_active = raw_model.set_liger_cross_entropy(cfg.training.use_liger_cross_entropy)
     raw_model.set_chunked_cross_entropy(

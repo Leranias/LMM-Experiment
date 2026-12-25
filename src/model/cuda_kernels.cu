@@ -1,0 +1,449 @@
+/*
+ * 1-Pass Fused Native CUDA Kernels for Sub-1-Bit + Low-Precision Training (Paket C & D).
+ *
+ * Pure CUDA C (zero PyTorch/Python header dependencies -> zero ABI mismatch across
+ * Windows MSVC / Linux GCC and CUDA 12.x / 13.x). Loaded via ctypes and launched directly
+ * on PyTorch's active CUDA stream.
+ *
+ * Kernels:
+ *   1. fused_bf16_sr_int8_adamw_k  : 1-pass block-wise 8-bit AdamW + IEEE-754 BF16 SR + mSR.
+ *   2. fused_bf16_sr_int4_adamw_k  : 1-pass block-wise 4-bit AdamW (signed int4 m_t + 4th-root
+ *                                    uint4 v_t) + IEEE-754 BF16 SR + mSR (5.03 B/param static).
+ *   3. fused_quant_act_int8_bf16_k : 1-pass per-token absmax + symmetric int8 activation quant.
+ *   4. fused_quant_ternary_bf16_k  : 1-pass ternary {-1,0,+1} / binary {-1,+1} weight quant.
+ */
+
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <math.h>
+#include <stdint.h>
+
+#ifdef _WIN32
+#define EXPORT_API extern "C" __declspec(dllexport)
+#else
+#define EXPORT_API extern "C" __attribute__((visibility("default")))
+#endif
+
+// Fast stateless 32-bit counter-based PRNG (Murmur3 / SplitMix32 finalizer: passes BigCrush)
+__device__ __forceinline__ uint32_t hash_rng32(uint32_t seed, uint64_t idx) {
+    uint32_t x = seed ^ static_cast<uint32_t>(idx) ^ static_cast<uint32_t>((idx >> 32) * 0x9E3779B9u);
+    x ^= x >> 16;
+    x *= 0x85EBCA6Bu;
+    x ^= x >> 13;
+    x *= 0xC2B2AE35u;
+    x ^= x >> 16;
+    return x;
+}
+
+__device__ __forceinline__ __nv_bfloat16 fp32_to_bf16_sr(float val, uint32_t rand16) {
+    // Exact IEEE-754 bit-level stochastic rounding FP32 -> BF16 (preserves exact grid points & +/-Inf)
+    uint32_t bits = __float_as_uint(val);
+    uint32_t exp_bits = bits & 0x7F800000u;
+    if (exp_bits == 0x7F800000u) {
+        return __float2bfloat16(val);
+    }
+    uint32_t rounded = (bits + (rand16 & 0xFFFFu)) & 0xFFFF0000u;
+    return __float2bfloat16(__uint_as_float(rounded));
+}
+
+__device__ __forceinline__ float warp_max(float v) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v = fmaxf(v, __shfl_down_sync(0xFFFFFFFFu, v, offset));
+    }
+    return v;
+}
+
+__device__ __forceinline__ float block_max(float val, float* smem) {
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    int num_warps = (blockDim.x + 31) >> 5;
+    val = warp_max(val);
+    if (lane == 0) smem[warp] = val;
+    __syncthreads();
+    if (warp == 0) {
+        float wv = (lane < num_warps) ? smem[lane] : 0.0f;
+        wv = warp_max(wv);
+        if (lane == 0) smem[0] = wv;
+    }
+    __syncthreads();
+    return smem[0];
+}
+
+// ---------------------------------------------------------------------------
+// 1. 1-Pass Block-wise 8-Bit AdamW + BF16 SR + mSR (supports block_size <= 512)
+// ---------------------------------------------------------------------------
+__global__ void fused_bf16_sr_int8_adamw_k(
+    __nv_bfloat16* __restrict__ w,
+    const __nv_bfloat16* __restrict__ g,
+    int8_t* __restrict__ m_q,
+    float* __restrict__ m_sc,
+    uint8_t* __restrict__ v_q,
+    float* __restrict__ v_sc,
+    int64_t n_elems,
+    int block_size,
+    float beta1,
+    float beta2,
+    float eps,
+    float decay_factor,
+    float step_size,
+    float inv_sqrt_bc2,
+    uint32_t rng_seed,
+    int use_sr,
+    int use_state_sr
+) {
+    __shared__ float sm_m[32];
+    __shared__ float sm_v[32];
+
+    const int64_t blk = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int64_t idx = blk * block_size + tid;
+    const bool valid = idx < n_elems;
+
+    float m_fp = 0.0f;
+    float s_new = 0.0f;
+    float w_fp = 0.0f;
+
+    if (valid) {
+        w_fp = __bfloat162float(w[idx]);
+        float g_fp = __bfloat162float(g[idx]);
+        float m_old = static_cast<float>(m_q[idx]) * m_sc[blk];
+        float s_old = static_cast<float>(v_q[idx]) * v_sc[blk];
+        float v_old = s_old * s_old;
+
+        m_fp = m_old * beta1 + g_fp * (1.0f - beta1);
+        float v_fp = v_old * beta2 + (g_fp * g_fp) * (1.0f - beta2);
+        s_new = sqrtf(fmaxf(v_fp, 0.0f));
+    }
+
+    float max_m = block_max(fabsf(m_fp), sm_m);
+    float max_s = block_max(s_new, sm_v);
+
+    float new_m_sc = fmaxf(max_m, 1e-12f) * (1.0f / 127.0f);
+    float new_v_sc = fmaxf(max_s, 1e-12f) * (1.0f / 255.0f);
+
+    if (tid == 0) {
+        m_sc[blk] = new_m_sc;
+        v_sc[blk] = new_v_sc;
+    }
+
+    if (valid) {
+        uint32_t r32 = (use_sr || use_state_sr) ? hash_rng32(rng_seed, static_cast<uint64_t>(idx)) : 0u;
+
+        // Requantize m_t -> symmetric int8 [-127, 127]
+        float m_scaled = m_fp / new_m_sc;
+        float q_m_f;
+        if (use_state_sr) {
+            float u = static_cast<float>(r32 >> 16) * (1.0f / 65536.0f);
+            q_m_f = floorf(m_scaled + u);
+        } else {
+            q_m_f = rintf(m_scaled);
+        }
+        q_m_f = fminf(fmaxf(q_m_f, -127.0f), 127.0f);
+        m_q[idx] = static_cast<int8_t>(q_m_f);
+
+        // Requantize sqrt(v_t) -> uint8 [0, 255] with 1-LSB positive floor
+        float q_v_f = fminf(fmaxf(rintf(s_new / new_v_sc), 0.0f), 255.0f);
+        if (s_new > 0.0f && q_v_f < 1.0f) q_v_f = 1.0f;
+        v_q[idx] = static_cast<uint8_t>(q_v_f);
+
+        // Decoupled AdamW weight update in FP32 registers -> BF16 (SR or RNE)
+        float denom = s_new * inv_sqrt_bc2 + eps;
+        w_fp = w_fp * decay_factor - step_size * (m_fp / denom);
+        w[idx] = use_sr ? fp32_to_bf16_sr(w_fp, r32) : __float2bfloat16(w_fp);
+    } else {
+        m_q[idx] = 0;
+        v_q[idx] = 0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. 1-Pass Block-wise 4-Bit AdamW (signed int4 m_t + 4th-root uint4 v_t) + BF16 SR
+//    2 elements packed per uint8 byte -> 5.03 B/param static at block_size=256!
+// ---------------------------------------------------------------------------
+__global__ void fused_bf16_sr_int4_adamw_k(
+    __nv_bfloat16* __restrict__ w,
+    const __nv_bfloat16* __restrict__ g,
+    uint8_t* __restrict__ m_q_packed,
+    float* __restrict__ m_sc,
+    uint8_t* __restrict__ v_q_packed,
+    float* __restrict__ v_sc,
+    int64_t n_elems,
+    int block_size,
+    float beta1,
+    float beta2,
+    float eps,
+    float decay_factor,
+    float step_size,
+    float inv_sqrt_bc2,
+    uint32_t rng_seed,
+    int use_sr,
+    int use_state_sr
+) {
+    __shared__ float sm_m[32];
+    __shared__ float sm_v[32];
+
+    const int64_t blk = blockIdx.x;
+    const int tid = threadIdx.x;  // 0 .. (block_size/2 - 1)
+    const int half_bs = block_size >> 1;
+    const int64_t byte_idx = blk * half_bs + tid;
+    const int64_t i0 = byte_idx << 1;
+    const int64_t i1 = i0 + 1;
+    const bool v0_ok = i0 < n_elems;
+    const bool v1_ok = i1 < n_elems;
+
+    float m_sc_old = m_sc[blk];
+    float v_sc_old = v_sc[blk];
+    uint8_t m_byte = m_q_packed[byte_idx];
+    uint8_t v_byte = v_q_packed[byte_idx];
+
+    float w0 = 0.0f, m0 = 0.0f, s0 = 0.0f, r0 = 0.0f;
+    float w1 = 0.0f, m1 = 0.0f, s1 = 0.0f, r1 = 0.0f;
+
+    if (v0_ok) {
+        w0 = __bfloat162float(w[i0]);
+        float g0 = __bfloat162float(g[i0]);
+        float m0_old = static_cast<float>(static_cast<int>(m_byte & 0x0Fu) - 8) * m_sc_old;
+        float r0_old = static_cast<float>(v_byte & 0x0Fu) * v_sc_old;
+        float s0_old = r0_old * r0_old;
+        float v0_old = s0_old * s0_old;
+        m0 = m0_old * beta1 + g0 * (1.0f - beta1);
+        float v0_new = v0_old * beta2 + (g0 * g0) * (1.0f - beta2);
+        s0 = sqrtf(fmaxf(v0_new, 0.0f));
+        r0 = sqrtf(s0);
+    }
+    if (v1_ok) {
+        w1 = __bfloat162float(w[i1]);
+        float g1 = __bfloat162float(g[i1]);
+        float m1_old = static_cast<float>(static_cast<int>((m_byte >> 4) & 0x0Fu) - 8) * m_sc_old;
+        float r1_old = static_cast<float>((v_byte >> 4) & 0x0Fu) * v_sc_old;
+        float s1_old = r1_old * r1_old;
+        float v1_old = s1_old * s1_old;
+        m1 = m1_old * beta1 + g1 * (1.0f - beta1);
+        float v1_new = v1_old * beta2 + (g1 * g1) * (1.0f - beta2);
+        s1 = sqrtf(fmaxf(v1_new, 0.0f));
+        r1 = sqrtf(s1);
+    }
+
+    float max_m = block_max(fmaxf(fabsf(m0), fabsf(m1)), sm_m);
+    float max_r = block_max(fmaxf(r0, r1), sm_v);
+
+    float new_m_sc = fmaxf(max_m, 1e-12f) * (1.0f / 7.0f);
+    float new_v_sc = fmaxf(max_r, 1e-12f) * (1.0f / 15.0f);
+
+    if (tid == 0) {
+        m_sc[blk] = new_m_sc;
+        v_sc[blk] = new_v_sc;
+    }
+
+    uint8_t qm0 = 8u, qm1 = 8u;  // 8 encodes 0
+    uint8_t qv0 = 0u, qv1 = 0u;
+
+    if (v0_ok) {
+        uint32_t rng0 = (use_sr || use_state_sr) ? hash_rng32(rng_seed, static_cast<uint64_t>(i0)) : 0u;
+        float ms0 = m0 / new_m_sc;
+        float qm0_f = use_state_sr ? floorf(ms0 + static_cast<float>(rng0 >> 16) * (1.0f / 65536.0f)) : rintf(ms0);
+        qm0 = static_cast<uint8_t>(static_cast<int>(fminf(fmaxf(qm0_f, -7.0f), 7.0f)) + 8);
+
+        float qv0_f = fminf(fmaxf(rintf(r0 / new_v_sc), 0.0f), 15.0f);
+        if (r0 > 0.0f && qv0_f < 1.0f) qv0_f = 1.0f;
+        qv0 = static_cast<uint8_t>(qv0_f);
+
+        float denom0 = s0 * inv_sqrt_bc2 + eps;
+        w0 = w0 * decay_factor - step_size * (m0 / denom0);
+        w[i0] = use_sr ? fp32_to_bf16_sr(w0, rng0) : __float2bfloat16(w0);
+    }
+    if (v1_ok) {
+        uint32_t rng1 = (use_sr || use_state_sr) ? hash_rng32(rng_seed, static_cast<uint64_t>(i1)) : 0u;
+        float ms1 = m1 / new_m_sc;
+        float qm1_f = use_state_sr ? floorf(ms1 + static_cast<float>(rng1 >> 16) * (1.0f / 65536.0f)) : rintf(ms1);
+        qm1 = static_cast<uint8_t>(static_cast<int>(fminf(fmaxf(qm1_f, -7.0f), 7.0f)) + 8);
+
+        float qv1_f = fminf(fmaxf(rintf(r1 / new_v_sc), 0.0f), 15.0f);
+        if (r1 > 0.0f && qv1_f < 1.0f) qv1_f = 1.0f;
+        qv1 = static_cast<uint8_t>(qv1_f);
+
+        float denom1 = s1 * inv_sqrt_bc2 + eps;
+        w1 = w1 * decay_factor - step_size * (m1 / denom1);
+        w[i1] = use_sr ? fp32_to_bf16_sr(w1, rng1) : __float2bfloat16(w1);
+    }
+
+    m_q_packed[byte_idx] = (qm0 & 0x0Fu) | ((qm1 & 0x0Fu) << 4);
+    v_q_packed[byte_idx] = (qv0 & 0x0Fu) | ((qv1 & 0x0Fu) << 4);
+}
+
+// ---------------------------------------------------------------------------
+// 3. 1-Pass Per-Token Symmetric INT8 Activation Quantization (BF16 -> INT8 + FP32 scale)
+// ---------------------------------------------------------------------------
+__global__ void fused_quant_act_int8_bf16_k(
+    const __nv_bfloat16* __restrict__ x,
+    int8_t* __restrict__ y_i8,
+    float* __restrict__ scales,
+    int K,
+    float eps
+) {
+    __shared__ float sm[32];
+    const int row = blockIdx.x;
+    const __nv_bfloat16* x_row = x + static_cast<int64_t>(row) * K;
+    int8_t* y_row = y_i8 + static_cast<int64_t>(row) * K;
+
+    float local_max = 0.0f;
+    for (int j = threadIdx.x; j < K; j += blockDim.x) {
+        float v = fabsf(__bfloat162float(x_row[j]));
+        local_max = fmaxf(local_max, v);
+    }
+    float amax = block_max(local_max, sm);
+    float sx = fmaxf(amax, eps);
+    if (threadIdx.x == 0) {
+        scales[row] = sx;
+    }
+    float inv_sx = 127.0f / sx;
+    for (int j = threadIdx.x; j < K; j += blockDim.x) {
+        float q = rintf(__bfloat162float(x_row[j]) * inv_sx);
+        q = fminf(fmaxf(q, -128.0f), 127.0f);
+        y_row[j] = static_cast<int8_t>(q);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. 1-Pass Ternary / Binary Weight Quantization (BF16 + precomputed scale -> INT8)
+// ---------------------------------------------------------------------------
+__global__ void fused_quant_ternary_bf16_k(
+    const __nv_bfloat16* __restrict__ w,
+    int8_t* __restrict__ out,
+    const float* __restrict__ scale_ptr,
+    int64_t n_elems,
+    int is_binary
+) {
+    float inv_s = is_binary ? 1.0f : (1.0f / (*scale_ptr));
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (; idx < n_elems; idx += stride) {
+        float v = __bfloat162float(w[idx]);
+        if (is_binary) {
+            out[idx] = (v >= 0.0f) ? static_cast<int8_t>(1) : static_cast<int8_t>(-1);
+        } else {
+            float q = fminf(fmaxf(rintf(v * inv_s), -1.0f), 1.0f);
+            out[idx] = static_cast<int8_t>(q);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exported C Launch Wrappers
+// ---------------------------------------------------------------------------
+EXPORT_API int launch_bf16_sr_int8_adamw(
+    void* w_ptr,
+    const void* g_ptr,
+    void* mq_ptr,
+    void* msc_ptr,
+    void* vq_ptr,
+    void* vsc_ptr,
+    int64_t n_elems,
+    int block_size,
+    float beta1,
+    float beta2,
+    float eps,
+    float decay_factor,
+    float step_size,
+    float inv_sqrt_bc2,
+    uint32_t rng_seed,
+    int use_sr,
+    int use_state_sr,
+    void* stream_ptr
+) {
+    if (n_elems <= 0) return 0;
+    int64_t num_blocks = (n_elems + block_size - 1) / block_size;
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
+    fused_bf16_sr_int8_adamw_k<<<static_cast<unsigned int>(num_blocks), block_size, 0, st>>>(
+        reinterpret_cast<__nv_bfloat16*>(w_ptr),
+        reinterpret_cast<const __nv_bfloat16*>(g_ptr),
+        reinterpret_cast<int8_t*>(mq_ptr),
+        reinterpret_cast<float*>(msc_ptr),
+        reinterpret_cast<uint8_t*>(vq_ptr),
+        reinterpret_cast<float*>(vsc_ptr),
+        n_elems, block_size, beta1, beta2, eps, decay_factor, step_size, inv_sqrt_bc2,
+        rng_seed, use_sr, use_state_sr
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+EXPORT_API int launch_bf16_sr_int4_adamw(
+    void* w_ptr,
+    const void* g_ptr,
+    void* mq_ptr,
+    void* msc_ptr,
+    void* vq_ptr,
+    void* vsc_ptr,
+    int64_t n_elems,
+    int block_size,
+    float beta1,
+    float beta2,
+    float eps,
+    float decay_factor,
+    float step_size,
+    float inv_sqrt_bc2,
+    uint32_t rng_seed,
+    int use_sr,
+    int use_state_sr,
+    void* stream_ptr
+) {
+    if (n_elems <= 0) return 0;
+    int64_t num_blocks = (n_elems + block_size - 1) / block_size;
+    int threads = block_size >> 1;
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
+    fused_bf16_sr_int4_adamw_k<<<static_cast<unsigned int>(num_blocks), threads, 0, st>>>(
+        reinterpret_cast<__nv_bfloat16*>(w_ptr),
+        reinterpret_cast<const __nv_bfloat16*>(g_ptr),
+        reinterpret_cast<uint8_t*>(mq_ptr),
+        reinterpret_cast<float*>(msc_ptr),
+        reinterpret_cast<uint8_t*>(vq_ptr),
+        reinterpret_cast<float*>(vsc_ptr),
+        n_elems, block_size, beta1, beta2, eps, decay_factor, step_size, inv_sqrt_bc2,
+        rng_seed, use_sr, use_state_sr
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+EXPORT_API int launch_quant_act_int8_bf16(
+    const void* x_ptr,
+    void* y_ptr,
+    void* scales_ptr,
+    int M,
+    int K,
+    float eps,
+    void* stream_ptr
+) {
+    if (M <= 0 || K <= 0) return 0;
+    int threads = (K <= 256) ? 128 : ((K <= 1024) ? 256 : 512);
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
+    fused_quant_act_int8_bf16_k<<<static_cast<unsigned int>(M), threads, 0, st>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x_ptr),
+        reinterpret_cast<int8_t*>(y_ptr),
+        reinterpret_cast<float*>(scales_ptr),
+        K, eps
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+EXPORT_API int launch_quant_ternary_bf16(
+    const void* w_ptr,
+    void* out_ptr,
+    const void* scale_ptr,
+    int64_t n_elems,
+    int is_binary,
+    void* stream_ptr
+) {
+    if (n_elems <= 0) return 0;
+    int threads = 256;
+    int64_t blocks = (n_elems + threads - 1) / threads;
+    if (blocks > 65535) blocks = 65535;
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
+    fused_quant_ternary_bf16_k<<<static_cast<unsigned int>(blocks), threads, 0, st>>>(
+        reinterpret_cast<const __nv_bfloat16*>(w_ptr),
+        reinterpret_cast<int8_t*>(out_ptr),
+        reinterpret_cast<const float*>(scale_ptr),
+        n_elems, is_binary
+    );
+    return static_cast<int>(cudaGetLastError());
+}

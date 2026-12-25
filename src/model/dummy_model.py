@@ -363,6 +363,7 @@ class DummyQwenHybridModel(nn.Module):
         self.cfg = cfg
         self.gradient_checkpointing = False
         self.gradient_checkpointing_ratio = 1.0
+        self.gradient_checkpointing_mode = "block"
         self._ckpt_layer_indices: set[int] | None = None
         self.use_liger_cross_entropy = False
         self.use_chunked_cross_entropy = False
@@ -433,11 +434,14 @@ class DummyQwenHybridModel(nn.Module):
             nn.init.normal_(self.lm_head.weight, mean=0.0, std=0.02)
 
     def set_gradient_checkpointing(
-        self, enabled: bool, ratio: float = 1.0
+        self, enabled: bool, ratio: float = 1.0, mode: str = "block"
     ) -> set[int]:
-        """Configure full or Engram-priority selective gradient checkpointing."""
+        """Configure full, Engram-priority block, or op-level selective gradient checkpointing."""
+        if mode not in ("block", "selective_op"):
+            raise ValueError(f"gradient_checkpointing mode must be 'block' or 'selective_op', got '{mode}'.")
         self.gradient_checkpointing = bool(enabled)
         self.gradient_checkpointing_ratio = float(ratio)
+        self.gradient_checkpointing_mode = mode
         num_layers = len(self.layers)
 
         if not self.gradient_checkpointing or num_layers == 0:
@@ -856,17 +860,31 @@ class DummyQwenHybridModel(nn.Module):
                         attn_mask,
                     )
             elif use_ckpt:
-                hidden = ckpt_utils.checkpoint(
-                    layer,
-                    hidden,
-                    cos,
-                    sin,
-                    block_input_ids,
-                    block_mem_len,
-                    engram_indices,
-                    attn_mask,
-                    use_reentrant=False,
-                )
+                if self.gradient_checkpointing_mode == "selective_op":
+                    hidden = ckpt_utils.checkpoint(
+                        layer,
+                        hidden,
+                        cos,
+                        sin,
+                        block_input_ids,
+                        block_mem_len,
+                        engram_indices,
+                        attn_mask,
+                        use_reentrant=False,
+                        context_fn=_selective_sdpa_ckpt_context_fn,
+                    )
+                else:
+                    hidden = ckpt_utils.checkpoint(
+                        layer,
+                        hidden,
+                        cos,
+                        sin,
+                        block_input_ids,
+                        block_mem_len,
+                        engram_indices,
+                        attn_mask,
+                        use_reentrant=False,
+                    )
             else:
                 hidden = layer(
                     hidden,
@@ -1166,6 +1184,28 @@ def build_mla_context_primer_ids(tokenizer: Any, primer_len: int) -> list[int]:
     else:
         raw_ids = raw_ids[:needed_body]
     return raw_ids + [int(eos_id)]
+
+
+_SDPA_SAVE_OPS = {
+    getattr(torch.ops.aten, name, None)
+    for name in (
+        "_scaled_dot_product_flash_attention",
+        "_scaled_dot_product_efficient_attention",
+        "_scaled_dot_product_cudnn_attention",
+        "_scaled_dot_product_attention_math",
+    )
+}
+_SDPA_SAVE_OPS.discard(None)
+
+
+def _selective_sdpa_policy(ctx: Any, op: Any, *args: Any, **kwargs: Any) -> Any:
+    if op in _SDPA_SAVE_OPS or getattr(op, "overloadpacket", None) in _SDPA_SAVE_OPS:
+        return ckpt_utils.CheckpointPolicy.MUST_SAVE
+    return ckpt_utils.CheckpointPolicy.PREFER_RECOMPUTE
+
+
+def _selective_sdpa_ckpt_context_fn() -> Any:
+    return ckpt_utils.create_selective_checkpoint_contexts(_selective_sdpa_policy)
 
 
 HybridBitMambaEngramModel = DummyQwenHybridModel
