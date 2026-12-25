@@ -1,7 +1,11 @@
 """Model components for Qwen 1-Bit + Mamba-Context + Engram-Table."""
 
 from .bitlinear import BitLinear, Int8TernaryLinearFn, RMSNorm, should_use_int8_mm
-from .chunked_ce import ChunkedLinearCrossEntropyFn, chunked_linear_cross_entropy
+from .chunked_ce import (
+    ChunkedLinearCrossEntropyFn,
+    chunked_linear_cross_entropy,
+    resolve_chunked_ce_chunk_size,
+)
 from .dummy_model import DummyQwenHybridModel, HybridBitMambaEngramModel
 from .engram import EngramTable
 from .mamba_adapter import MambaContextAdapter
@@ -25,6 +29,7 @@ __all__ = [
     "should_use_int8_mm",
     "ChunkedLinearCrossEntropyFn",
     "chunked_linear_cross_entropy",
+    "resolve_chunked_ce_chunk_size",
     "CodebookLinear",
     "LowRankBitLinear",
     "PACKED_FORMAT_VERSION",

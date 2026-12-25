@@ -8,7 +8,7 @@ Provides two config-selectable layers while leaving BitLinear (1.58-bit referenc
    optional VQ commitment loss, and live utilization diagnostics.
 
 Design invariants (AGENTS.md):
-- Master weights remain strictly in FP32 while forward/backward runs under BF16 autocast.
+- Master weights remain strictly in configured master_dtype while forward/backward runs under BF16 autocast.
 - Zero silent fallbacks; shape/divisibility violations raise immediately.
 """
 
@@ -20,8 +20,15 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .bitlinear import FastTernaryLinearFn, Int8TernaryLinearFn, RMSNorm, should_use_int8_mm
-from .triton_kernels import fused_quant_ternary_int8
+from .bitlinear import (
+    FastTernaryLinearFn,
+    FusedRMSNormTernaryLinearFn,
+    FusedSwiGLURMSNormTernaryLinearFn,
+    Int8TernaryLinearFn,
+    RMSNorm,
+    should_use_int8_mm,
+)
+from .triton_kernels import fused_quant_ternary_cached_inplace
 
 TERNARY_BITS = math.log2(3.0)  # ~1.5849625 bits per ternary weight
 
@@ -110,12 +117,15 @@ class LowRankBitLinear(nn.Module):
         self.fast_ternary_autograd = bool(fast_ternary_autograd)
         self.cache_quantized_weights = bool(cache_quantized_weights)
         self.use_triton_kernels = bool(use_triton_kernels)
-        self._cache_key_a: tuple[int, int, torch.device] | None = None
+        self._cache_key_a: tuple[int, int, torch.device, torch.dtype] | None = None
         self._cached_wa_i8: torch.Tensor | None = None
         self._cached_sa: torch.Tensor | None = None
-        self._cache_key_b: tuple[int, int, torch.device] | None = None
+        self._cached_wa_scaled: torch.Tensor | None = None
+        self._cache_key_b: tuple[int, int, torch.device, torch.dtype] | None = None
         self._cached_wb_i8: torch.Tensor | None = None
         self._cached_sb: torch.Tensor | None = None
+        self._cached_wb_scaled: torch.Tensor | None = None
+        self._compiled_cache_active: bool = False
 
         self.in_norm: RMSNorm | None = (
             None if self.skip_input_norm else RMSNorm(in_features, eps=eps)
@@ -148,64 +158,333 @@ class LowRankBitLinear(nn.Module):
     def effective_bits_per_param(self) -> float:
         return (self.stored_weight_count * TERNARY_BITS) / float(self.virtual_weight_count)
 
-    def _get_cached_a(self) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        if not self.cache_quantized_weights or torch.compiler.is_compiling():
-            return None, None
-        key = (self.weight_a.data_ptr(), self.weight_a._version, self.weight_a.device)
-        if self._cache_key_a == key and self._cached_wa_i8 is not None and self._cached_sa is not None:
-            return self._cached_wa_i8, self._cached_sa
-        with torch.no_grad():
-            wa_i8, sa = fused_quant_ternary_int8(
-                self.weight_a, eps=self.eps, is_binary=False, use_triton=self.use_triton_kernels
-            )
-        self._cache_key_a = key
-        self._cached_wa_i8 = wa_i8
-        self._cached_sa = sa
-        return wa_i8, sa
+    def invalidate_quantized_weight_cache(self) -> None:
+        """Invalidate cached ternary/scaled A & B weights (never touches state_dict)."""
+        self._cache_key_a = None
+        self._cache_key_b = None
+        self._compiled_cache_active = False
 
-    def _get_cached_b(self) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        if not self.cache_quantized_weights or torch.compiler.is_compiling():
-            return None, None
-        key = (self.weight_b.data_ptr(), self.weight_b._version, self.weight_b.device)
-        if self._cache_key_b == key and self._cached_wb_i8 is not None and self._cached_sb is not None:
-            return self._cached_wb_i8, self._cached_sb
-        with torch.no_grad():
-            wb_i8, sb = fused_quant_ternary_int8(
-                self.weight_b, eps=self.eps, is_binary=False, use_triton=self.use_triton_kernels
-            )
-        self._cache_key_b = key
-        self._cached_wb_i8 = wb_i8
-        self._cached_sb = sb
-        return wb_i8, sb
+    def _needs_refresh_one(
+        self,
+        weight: torch.Tensor,
+        need_i8: bool,
+        target_dtype: torch.dtype,
+        is_a: bool,
+    ) -> bool:
+        if not self.cache_quantized_weights or weight.is_meta:
+            return False
+        key = (weight.data_ptr(), weight._version, weight.device, target_dtype)
+        cur_key = self._cache_key_a if is_a else self._cache_key_b
+        cur_w_i8 = self._cached_wa_i8 if is_a else self._cached_wb_i8
+        cur_sw = self._cached_sa if is_a else self._cached_sb
+        cur_w_scaled = self._cached_wa_scaled if is_a else self._cached_wb_scaled
+        return not (
+            cur_key == key
+            and cur_w_scaled is not None
+            and cur_sw is not None
+            and (not need_i8 or cur_w_i8 is not None)
+        )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x_norm = x if self.in_norm is None else self.in_norm(x)
-        if self.fast_ternary_autograd or self.use_fp8_mm_a:
-            cwa, csa = self._get_cached_a()
-            mid = FastTernaryLinearFn.apply(
-                x_norm,
-                self.weight_a,
-                None,
+    def _ensure_buffers_one(
+        self,
+        weight: torch.Tensor,
+        need_i8: bool,
+        target_dtype: torch.dtype,
+        is_a: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        cur_w_i8 = self._cached_wa_i8 if is_a else self._cached_wb_i8
+        cur_sw = self._cached_sa if is_a else self._cached_sb
+        cur_w_scaled = self._cached_wa_scaled if is_a else self._cached_wb_scaled
+        if (
+            cur_w_scaled is None
+            or cur_w_scaled.shape != weight.shape
+            or cur_w_scaled.dtype != target_dtype
+            or cur_w_scaled.device != weight.device
+        ):
+            cur_w_scaled = torch.empty(weight.shape, device=weight.device, dtype=target_dtype)
+        if cur_sw is None or cur_sw.device != weight.device or cur_sw.dtype != torch.float32:
+            cur_sw = torch.empty((), device=weight.device, dtype=torch.float32)
+        if need_i8:
+            if (
+                cur_w_i8 is None
+                or cur_w_i8.shape != weight.shape
+                or cur_w_i8.device != weight.device
+            ):
+                cur_w_i8 = torch.empty(weight.shape, device=weight.device, dtype=torch.int8)
+        else:
+            cur_w_i8 = None
+        if is_a:
+            self._cached_wa_i8 = cur_w_i8
+            self._cached_sa = cur_sw
+            self._cached_wa_scaled = cur_w_scaled
+        else:
+            self._cached_wb_i8 = cur_w_i8
+            self._cached_sb = cur_sw
+            self._cached_wb_scaled = cur_w_scaled
+        return cur_w_scaled, cur_sw, cur_w_i8
+
+    def _refresh_one(
+        self,
+        weight: torch.Tensor,
+        need_i8: bool,
+        target_dtype: torch.dtype,
+        is_a: bool,
+        *,
+        sw_already_populated: bool = False,
+    ) -> bool:
+        if not self.cache_quantized_weights or weight.is_meta:
+            return False
+        if not sw_already_populated and not self._needs_refresh_one(
+            weight, need_i8, target_dtype, is_a
+        ):
+            return False
+
+        key = (weight.data_ptr(), weight._version, weight.device, target_dtype)
+        with torch.no_grad():
+            cur_w_scaled, cur_sw, cur_w_i8 = self._ensure_buffers_one(
+                weight, need_i8, target_dtype, is_a
+            )
+            fused_quant_ternary_cached_inplace(
+                weight,
+                cur_w_scaled,
+                cur_sw,
+                out_w_i8=cur_w_i8,
+                eps=self.eps,
+                is_binary=False,
+                use_triton=self.use_triton_kernels,
+                sw_already_populated=sw_already_populated,
+            )
+
+        if is_a:
+            self._cache_key_a = key
+        else:
+            self._cache_key_b = key
+        return True
+
+    def refresh_quantized_weight_cache(
+        self,
+        compute_dtype: torch.dtype | None = None,
+        *,
+        enable_compiled_cache: bool = True,
+    ) -> int:
+        """Refresh pre-quantized A & B weight caches in-place; returns number of matrices refreshed (0..2)."""
+        if not self.cache_quantized_weights or self.weight_a.is_meta:
+            return 0
+        target_dtype = compute_dtype if compute_dtype is not None else self.weight_a.dtype
+        refreshed = 0
+        if self._refresh_one(
+            self.weight_a, self.use_int8_mm_a or self.use_fp8_mm_a, target_dtype, is_a=True
+        ):
+            refreshed += 1
+        if self._refresh_one(
+            self.weight_b, self.use_int8_mm_b or self.use_fp8_mm_b, target_dtype, is_a=False
+        ):
+            refreshed += 1
+        if enable_compiled_cache:
+            self._compiled_cache_active = True
+        return refreshed
+
+    def _get_cached_a(
+        self, compute_dtype: torch.dtype
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        if not self.cache_quantized_weights:
+            return None, None, None
+        if torch.compiler.is_compiling():
+            if (
+                self._compiled_cache_active
+                and self._cached_wa_scaled is not None
+                and self._cached_wa_scaled.dtype == compute_dtype
+                and self._cached_sa is not None
+                and (not (self.use_int8_mm_a or self.use_fp8_mm_a) or self._cached_wa_i8 is not None)
+            ):
+                return self._cached_wa_i8, self._cached_sa, self._cached_wa_scaled
+            return None, None, None
+        self._refresh_one(
+            self.weight_a, self.use_int8_mm_a or self.use_fp8_mm_a, compute_dtype, is_a=True
+        )
+        return self._cached_wa_i8, self._cached_sa, self._cached_wa_scaled
+
+    def _get_cached_b(
+        self, compute_dtype: torch.dtype
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        if not self.cache_quantized_weights:
+            return None, None, None
+        if torch.compiler.is_compiling():
+            if (
+                self._compiled_cache_active
+                and self._cached_wb_scaled is not None
+                and self._cached_wb_scaled.dtype == compute_dtype
+                and self._cached_sb is not None
+                and (not (self.use_int8_mm_b or self.use_fp8_mm_b) or self._cached_wb_i8 is not None)
+            ):
+                return self._cached_wb_i8, self._cached_sb, self._cached_wb_scaled
+            return None, None, None
+        self._refresh_one(
+            self.weight_b, self.use_int8_mm_b or self.use_fp8_mm_b, compute_dtype, is_a=False
+        )
+        return self._cached_wb_i8, self._cached_sb, self._cached_wb_scaled
+
+    @property
+    def accepts_prequant_act(self) -> bool:
+        """True when input skips in_norm and enters FastTernaryLinearFn directly."""
+        return self.in_norm is None and (self.fast_ternary_autograd or self.use_fp8_mm_a)
+
+    @property
+    def accepts_fused_in_norm(self) -> bool:
+        """True when an external input RMSNorm can be fused into FusedRMSNormTernaryLinearFn."""
+        return self.in_norm is None and self.fast_ternary_autograd and not self.use_fp8_mm_a
+
+    @property
+    def accepts_fused_swiglu(self) -> bool:
+        """True when SwiGLU(gate, up) can fuse directly into `in_norm` + `weight_a`."""
+        return self.in_norm is not None and self.fast_ternary_autograd and not self.use_fp8_mm_a
+
+    def forward_from_swiglu(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        """Execute fused `self(silu(gate) * up)` without materializing intermediate `[M, K]` BF16."""
+        assert self.in_norm is not None
+        out_dtype_a = (
+            torch.get_autocast_dtype(gate.device.type)
+            if torch.is_autocast_enabled()
+            else gate.dtype
+        )
+        cwa, csa, cwas = self._get_cached_a(out_dtype_a)
+        mid = FusedSwiGLURMSNormTernaryLinearFn.apply(
+            gate,
+            up,
+            self.in_norm.weight,
+            self.weight_a,
+            None,
+            self.in_norm.eps,
+            self.eps,
+            False,
+            self.use_int8_mm_a,
+            self.use_triton_kernels,
+            cwa,
+            csa,
+            cwas,
+        )
+        out_dtype_b = (
+            torch.get_autocast_dtype(mid.device.type)
+            if torch.is_autocast_enabled()
+            else mid.dtype
+        )
+        cwb, csb, cwbs = self._get_cached_b(out_dtype_b)
+        if not self.use_fp8_mm_b and mid.is_cuda:
+            return FusedRMSNormTernaryLinearFn.apply(
+                mid,
+                self.mid_norm.weight,
+                self.weight_b,
+                self.bias,
+                self.mid_norm.eps,
                 self.eps,
                 False,
-                self.use_int8_mm_a,
-                self.use_fp8_mm_a,
+                self.use_int8_mm_b,
                 self.use_triton_kernels,
-                cwa,
-                csa,
+                cwb,
+                csb,
+                cwbs,
             )
+        mid_norm = self.mid_norm(mid)
+        return FastTernaryLinearFn.apply(
+            mid_norm,
+            self.weight_b,
+            self.bias,
+            self.eps,
+            False,
+            self.use_int8_mm_b,
+            self.use_fp8_mm_b,
+            self.use_triton_kernels,
+            cwb,
+            csb,
+            cwbs,
+        )
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        prequant_act: tuple[torch.Tensor, torch.Tensor] | None = None,
+        fused_in_norm: RMSNorm | None = None,
+    ) -> torch.Tensor:
+        eff_in_norm = self.in_norm if self.in_norm is not None else fused_in_norm
+        if self.fast_ternary_autograd or self.use_fp8_mm_a:
+            out_dtype_a = (
+                torch.get_autocast_dtype(x.device.type)
+                if torch.is_autocast_enabled()
+                else x.dtype
+            )
+            cwa, csa, cwas = self._get_cached_a(out_dtype_a)
+            if eff_in_norm is not None and not self.use_fp8_mm_a and x.is_cuda:
+                mid = FusedRMSNormTernaryLinearFn.apply(
+                    x,
+                    eff_in_norm.weight,
+                    self.weight_a,
+                    None,
+                    eff_in_norm.eps,
+                    self.eps,
+                    False,
+                    self.use_int8_mm_a,
+                    self.use_triton_kernels,
+                    cwa,
+                    csa,
+                    cwas,
+                )
+            else:
+                x_norm = x if eff_in_norm is None else eff_in_norm(x)
+                pq_i8, pq_sx = (
+                    prequant_act
+                    if (prequant_act is not None and eff_in_norm is None)
+                    else (None, None)
+                )
+                mid = FastTernaryLinearFn.apply(
+                    x_norm,
+                    self.weight_a,
+                    None,
+                    self.eps,
+                    False,
+                    self.use_int8_mm_a,
+                    self.use_fp8_mm_a,
+                    self.use_triton_kernels,
+                    cwa,
+                    csa,
+                    cwas,
+                    pq_i8,
+                    pq_sx,
+                )
         elif self.use_int8_mm_a:
+            x_norm = x if eff_in_norm is None else eff_in_norm(x)
             mid = Int8TernaryLinearFn.apply(x_norm, self.weight_a, None, self.eps, False)
         else:
+            x_norm = x if eff_in_norm is None else eff_in_norm(x)
             x_q = _ste_activations_8bit(x_norm, self.eps)
             w_a = _ste_ternary_weights(self.weight_a, self.eps)
             if not torch.is_autocast_enabled() and w_a.dtype != x_q.dtype:
                 w_a = w_a.to(x_q.dtype)
             mid = F.linear(x_q, w_a)
 
-        mid_norm = self.mid_norm(mid)
         if self.fast_ternary_autograd or self.use_fp8_mm_b:
-            cwb, csb = self._get_cached_b()
+            out_dtype_b = (
+                torch.get_autocast_dtype(mid.device.type)
+                if torch.is_autocast_enabled()
+                else mid.dtype
+            )
+            cwb, csb, cwbs = self._get_cached_b(out_dtype_b)
+            if not self.use_fp8_mm_b and mid.is_cuda:
+                return FusedRMSNormTernaryLinearFn.apply(
+                    mid,
+                    self.mid_norm.weight,
+                    self.weight_b,
+                    self.bias,
+                    self.mid_norm.eps,
+                    self.eps,
+                    False,
+                    self.use_int8_mm_b,
+                    self.use_triton_kernels,
+                    cwb,
+                    csb,
+                    cwbs,
+                )
+            mid_norm = self.mid_norm(mid)
             return FastTernaryLinearFn.apply(
                 mid_norm,
                 self.weight_b,
@@ -217,7 +496,10 @@ class LowRankBitLinear(nn.Module):
                 self.use_triton_kernels,
                 cwb,
                 csb,
+                cwbs,
             )
+
+        mid_norm = self.mid_norm(mid)
         if self.use_int8_mm_b:
             return Int8TernaryLinearFn.apply(
                 mid_norm, self.weight_b, self.bias, self.eps, False
@@ -281,7 +563,6 @@ class CodebookLinear(nn.Module):
         else:
             self.register_parameter("bias", None)
 
-        # Codebook & EMA state live as FP32 buffers (updated via EMA, not AdamW)
         self.register_buffer("codebook", torch.zeros((codebook_size, block_size), dtype=torch.float32))
         self.register_buffer(
             "ema_cluster_size", torch.ones((codebook_size,), dtype=torch.float32)
@@ -290,7 +571,6 @@ class CodebookLinear(nn.Module):
             "ema_weight_sum", torch.zeros((codebook_size, block_size), dtype=torch.float32)
         )
 
-        # Live diagnostics updated every forward pass
         self.last_active_codes: int = 0
         self.last_utilization_pct: float = 0.0
         self.last_codebook_perplexity: float = 0.0
@@ -307,7 +587,6 @@ class CodebookLinear(nn.Module):
             bound = 1.0 / math.sqrt(fan_in) if fan_in > 0 else 0.0
             nn.init.uniform_(self.bias, -bound, bound)
 
-        # Seed initial codebook entries directly from actual initial weight blocks
         with torch.no_grad():
             blocks = self.weight.detach().float().view(-1, self.block_size)
             n_blocks = blocks.shape[0]
@@ -328,17 +607,14 @@ class CodebookLinear(nn.Module):
         return self.in_features * self.out_features
 
     def index_bits_per_param(self) -> float:
-        """Pure index bitrate: log2(codebook_size) / block_size (e.g. 0.50 or 0.25)."""
         return math.log2(self.codebook_size) / float(self.block_size)
 
     def amortized_bits_per_param(self, codebook_dtype_bits: int = 16) -> float:
-        """Index bitrate plus amortized storage cost of the K x B codebook table."""
         index_bits = self.num_blocks * math.log2(self.codebook_size)
         table_bits = self.codebook_size * self.block_size * codebook_dtype_bits
         return (index_bits + table_bits) / float(self.virtual_weight_count)
 
     def pop_commitment_loss(self) -> torch.Tensor | None:
-        """Return and clear pending VQ commitment loss so autograd graphs never leak across steps."""
         loss = self._pending_commitment_loss
         self._pending_commitment_loss = None
         return loss
@@ -375,7 +651,6 @@ class CodebookLinear(nn.Module):
         self.ema_cluster_size.mul_(self.ema_decay).add_(counts.float(), alpha=1.0 - self.ema_decay)
         self.ema_weight_sum.mul_(self.ema_decay).add_(cluster_sum, alpha=1.0 - self.ema_decay)
 
-        # Laplace smoothing preserves total cluster mass and avoids division by zero
         total_size = self.ema_cluster_size.sum().clamp(min=self.eps)
         smoothed = (
             (self.ema_cluster_size + self.eps)
@@ -384,7 +659,6 @@ class CodebookLinear(nn.Module):
         )
         self.codebook.copy_(self.ema_weight_sum / smoothed.unsqueeze(1).clamp(min=self.eps))
 
-        # Dead-code reset against codebook collapse
         dead_mask = self.ema_cluster_size < self.dead_code_threshold
         num_dead = int(dead_mask.sum().item())
         self.last_dead_code_resets = num_dead
@@ -409,7 +683,6 @@ class CodebookLinear(nn.Module):
         w_blocks_fp32 = w_blocks.detach().float()
         indices, counts = self._assign_and_measure(w_blocks_fp32)
 
-        # Gather quantized weight blocks BEFORE any in-place EMA buffer update
         w_q_blocks = F.embedding(indices, self.codebook).detach()
 
         if self.training and torch.is_grad_enabled():

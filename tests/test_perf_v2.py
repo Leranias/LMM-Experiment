@@ -624,3 +624,558 @@ def test_fp8_ternary_linear_casts_int8_via_bf16_for_triton_inductor() -> None:
     assert captured["b"].dtype == torch.float8_e4m3fn and captured["b"].shape == (32, 48)
     assert captured["b"].stride() == (1, 32)  # exact column-major layout for cuBLASLt _scaled_mm
     assert torch.equal(captured["b"].t().to(torch.bfloat16).to(torch.int8), w_i8)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for native CUDA kernel parity test")
+def test_vectorized_cuda_quant_act_swiglu_and_rmsnorm_parity() -> None:
+    """Verify 128-bit vectorized CUDA C kernels (quant_act, SwiGLU, RMSNorm+Quant, SwiGLU+RMSNorm)."""
+    from src.model.cuda_kernels import (
+        cuda_kernels_available,
+        cuda_quant_act_int8_bf16,
+        cuda_rmsnorm_bwd_scaled_bf16,
+        cuda_rmsnorm_quant_int8_rstd_bf16,
+        cuda_swiglu_rmsnorm_bwd_scaled_bf16,
+        cuda_swiglu_rmsnorm_quant_int8_rstd_bf16,
+    )
+    from src.model.triton_kernels import fused_swiglu
+
+    if not cuda_kernels_available():
+        pytest.skip("nvcc native CUDA kernels unavailable in this environment")
+
+    device = torch.device("cuda")
+    torch.manual_seed(2026)
+
+    # 1. quant_act_int8 across all dispatch regimes (half-warp, warp, blk-cached, 2-pass vec, odd tail)
+    for m, k in [(1, 128), (33, 128), (65, 256), (64, 576), (64, 2048), (64, 6656), (8, 8200), (19, 133)]:
+        x = torch.randn(m, k, device=device, dtype=torch.bfloat16)
+        res = cuda_quant_act_int8_bf16(x, eps=1e-5)
+        assert res is not None
+        y_cu, sx_cu = res
+        xf = x.float()
+        sx_ref = xf.abs().amax(dim=-1, keepdim=True).clamp(min=1e-5)
+        y_ref = torch.clamp(torch.round(xf * (127.0 / sx_ref)), -128.0, 127.0).to(torch.int8)
+        assert (sx_cu - sx_ref).abs().max().item() < 1e-6
+        assert (y_cu.int() - y_ref.int()).abs().max().item() <= 1
+        assert (y_cu != y_ref).float().mean().item() < 1e-3
+
+    # 2. Vectorized SwiGLU fwd + bwd (aligned & unaligned odd tail)
+    for shape in [(64, 6656), (3, 17)]:
+        g = torch.randn(shape, device=device, dtype=torch.bfloat16, requires_grad=True)
+        u = torch.randn(shape, device=device, dtype=torch.bfloat16, requires_grad=True)
+        dy = torch.randn(shape, device=device, dtype=torch.bfloat16)
+        y = fused_swiglu(g, u, use_triton=True)
+        y.backward(dy)
+
+        gf = g.detach().float().requires_grad_(True)
+        uf = u.detach().float().requires_grad_(True)
+        yf = torch.nn.functional.silu(gf) * uf
+        yf.backward(dy.float())
+        assert torch.equal(y, yf.to(torch.bfloat16))
+        assert torch.allclose(g.grad.float(), gf.grad.to(torch.bfloat16).float(), atol=1e-2, rtol=1e-2)
+        assert torch.allclose(u.grad.float(), uf.grad.to(torch.bfloat16).float(), atol=1e-2, rtol=1e-2)
+
+    # 3. Fused RMSNorm+QuantAct fwd + Scaled RMSNorm bwd (including partial need_dx/need_dw flags)
+    for m, k in [(37, 128), (64, 576), (64, 2048), (64, 6656)]:
+        x = torch.randn(m, k, device=device, dtype=torch.bfloat16)
+        w = torch.randn(k, device=device, dtype=torch.bfloat16) * 0.2 + 1.0
+        dx_raw = torch.randn(m, k, device=device, dtype=torch.bfloat16)
+        sw = torch.tensor(0.137, device=device, dtype=torch.float32)
+
+        fwd_res = cuda_rmsnorm_quant_int8_rstd_bf16(x, w, 1e-5, 1e-5, return_rstd=True)
+        assert fwd_res is not None
+        y_i8, sx, rstd = fwd_res
+        assert rstd is not None
+        bwd_res = cuda_rmsnorm_bwd_scaled_bf16(
+            dx_raw, sw, x, w, rstd, need_dx=True, need_dw=True, dw_dtype=torch.float32
+        )
+        assert bwd_res is not None
+        dx_cu, dw_cu = bwd_res
+
+        xf = x.float().requires_grad_(True)
+        wf = w.float().requires_grad_(True)
+        rn = torch.nn.functional.rms_norm(xf, (k,), wf, 1e-5)
+        sx_ref = rn.detach().abs().amax(dim=-1, keepdim=True).clamp(min=1e-5)
+        yi8_ref = torch.clamp(torch.round(rn.detach() * (127.0 / sx_ref)), -128.0, 127.0).to(torch.int8)
+        rn.backward(dx_raw.float() * sw)
+        assert (sx - sx_ref).abs().max().item() < 1e-4
+        assert (y_i8.int() - yi8_ref.int()).abs().max().item() <= 1
+        assert torch.allclose(dx_cu.float(), xf.grad, atol=2e-2, rtol=2e-2)
+        assert torch.allclose(dw_cu.float(), wf.grad, atol=2e-3, rtol=2e-3)
+
+        # Verify partial need_dx=False / need_dw=False modes
+        dx_only, dw_none = cuda_rmsnorm_bwd_scaled_bf16(
+            dx_raw, sw, x, w, rstd, need_dx=True, need_dw=False, dw_dtype=torch.bfloat16
+        )
+        assert dw_none is None and torch.equal(dx_only, dx_cu)
+        dx_none, dw_only = cuda_rmsnorm_bwd_scaled_bf16(
+            dx_raw, sw, x, w, rstd, need_dx=False, need_dw=True, dw_dtype=torch.float32
+        )
+        assert dx_none is None and torch.allclose(dw_only, dw_cu, atol=1e-5, rtol=1e-5)
+
+    # 4. Fused SwiGLU + RMSNorm + QuantAct fwd + bwd parity
+    for m, k in [(37, 256), (64, 6656)]:
+        g = torch.randn(m, k, device=device, dtype=torch.bfloat16)
+        u = torch.randn(m, k, device=device, dtype=torch.bfloat16)
+        w = torch.randn(k, device=device, dtype=torch.bfloat16) * 0.2 + 1.0
+        dx_raw = torch.randn(m, k, device=device, dtype=torch.bfloat16)
+        sw = torch.tensor(0.143, device=device, dtype=torch.float32)
+
+        y_i8, sx, rstd = cuda_swiglu_rmsnorm_quant_int8_rstd_bf16(g, u, w, 1e-5, 1e-5)
+        dg_cu, du_cu, dw_cu = cuda_swiglu_rmsnorm_bwd_scaled_bf16(
+            dx_raw, sw, g, u, w, rstd, need_dg=True, need_du=True, need_dw=True, dw_dtype=torch.float32
+        )
+
+        gf = g.float().requires_grad_(True)
+        uf = u.float().requires_grad_(True)
+        wf = w.float().requires_grad_(True)
+        rn = torch.nn.functional.rms_norm(torch.nn.functional.silu(gf) * uf, (k,), wf, 1e-5)
+        sx_ref = rn.detach().abs().amax(dim=-1, keepdim=True).clamp(min=1e-5)
+        yi8_ref = torch.clamp(torch.round(rn.detach() * (127.0 / sx_ref)), -128.0, 127.0).to(torch.int8)
+        rn.backward(dx_raw.float() * sw)
+        assert (sx - sx_ref).abs().max().item() < 1e-4
+        assert (y_i8.int() - yi8_ref.int()).abs().max().item() <= 1
+        assert torch.allclose(dg_cu.float(), gf.grad, atol=3e-2, rtol=2e-2)
+        assert torch.allclose(du_cu.float(), uf.grad, atol=3e-2, rtol=2e-2)
+        assert torch.allclose(dw_cu.float(), wf.grad, atol=1e-2, rtol=1e-2)
+
+
+def test_shared_prequant_swiglu_mlp_mla_fused_rmsnorm_and_checkpoint_invariance() -> None:
+    """Verify shared-input pre-quantization, fused RMSNorm+Quant/SwiGLU gradient parity,
+    0 Dynamo graph breaks, and 100% state_dict key/shape/dtype compatibility.
+    """
+    import copy
+
+    from src.model.bitlinear import prequantize_shared_act
+    from src.model.dummy_model import HybridTransformerBlock
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+
+    raw = yaml.safe_load((ROOT_DIR / "configs" / "p4_1b_v2_maxspeed.yaml").read_text(encoding="utf-8"))
+    raw["model"]["vocab_size"] = 256
+    raw["model"]["hidden_size"] = 256
+    raw["model"]["embed_dim"] = 128
+    raw["model"]["intermediate_size"] = 512
+    raw["model"]["num_layers"] = 3
+    raw["model"]["num_heads"] = 4
+    raw["model"]["num_kv_heads"] = 4
+    raw["model"]["mla"] = {
+        "num_heads": 4,
+        "kv_lora_rank": 64,
+        "q_lora_rank": 128,
+        "qk_nope_head_dim": 32,
+        "qk_rope_head_dim": 32,
+        "v_head_dim": 64,
+    }
+    raw["model"]["engram"]["enabled"] = False
+    raw["model"]["engram"]["layer_indices"] = [1]
+    raw["model"]["bitlinear"]["rank_align"] = 32
+    cfg_fast = parse_train_config(raw)
+
+    raw_base = copy.deepcopy(raw)
+    raw_base["model"]["bitlinear"]["fast_ternary_autograd"] = False
+    raw_base["model"]["bitlinear"]["use_triton_kernels"] = False
+    cfg_base = parse_train_config(raw_base)
+
+    # 1. Exact state_dict key/shape/dtype invariance (100% checkpoint compatibility)
+    m_fast = DummyQwenHybridModel(cfg_fast.model)
+    m_base = DummyQwenHybridModel(cfg_base.model)
+    sd_fast = m_fast.state_dict()
+    sd_base = m_base.state_dict()
+    assert list(sd_fast.keys()) == list(sd_base.keys())
+    for k in sd_fast:
+        assert sd_fast[k].shape == sd_base[k].shape
+        assert sd_fast[k].dtype == sd_base[k].dtype
+
+    # 2. Both Edge (BitLinear) and Inner (LowRankBitLinear) blocks: parity & 0 graph breaks
+    for blk_idx in (0, 1):
+        torch.manual_seed(55 + blk_idx)
+        blk = HybridTransformerBlock(cfg_fast.model, layer_idx=blk_idx).to(device=device, dtype=dtype)
+
+        # 2a. Shared pre-quant gate_proj & up_proj must be 100% bit-exact vs separate calls
+        x_a = torch.randn(2, 16, 256, device=device, dtype=dtype, requires_grad=True)
+        x_b = x_a.detach().clone().requires_grad_(True)
+        mlp_copy = copy.deepcopy(blk.mlp)
+        pq = prequantize_shared_act(
+            x_a, eps=blk.mlp.gate_proj.eps, use_triton=blk.mlp.gate_proj.use_triton_kernels
+        )
+        ga = blk.mlp.gate_proj(x_a, prequant_act=pq)
+        ua = blk.mlp.up_proj(x_a, prequant_act=pq)
+        gb = mlp_copy.gate_proj(x_b)
+        ub = mlp_copy.up_proj(x_b)
+        assert torch.equal(ga, gb) and torch.equal(ua, ub)
+        grad_s = torch.randn_like(ga)
+        (ga + ua).backward(grad_s)
+        (gb + ub).backward(grad_s)
+        assert torch.equal(x_a.grad, x_b.grad)
+
+        # 2b. Full SwiGLUMLP (shared prequant + fused SwiGLU+RMSNorm+QuantAct) vs unfused ref
+        mlp_opt = copy.deepcopy(blk.mlp)
+        mlp_ref = copy.deepcopy(blk.mlp)
+        for p in mlp_opt.parameters():
+            p.grad = None
+        for p in mlp_ref.parameters():
+            p.grad = None
+        x1 = torch.randn(4, 24, 256, device=device, dtype=dtype, requires_grad=True)
+        x2 = x1.detach().clone().requires_grad_(True)
+        y1 = mlp_opt(x1)
+        dy = torch.randn_like(y1)
+        y1.backward(dy)
+        y2 = mlp_ref.down_proj(torch.nn.functional.silu(mlp_ref.gate_proj(x2)) * mlp_ref.up_proj(x2))
+        y2.backward(dy)
+        assert torch.nn.functional.cosine_similarity(
+            y1.float().reshape(-1), y2.float().reshape(-1), dim=0
+        ).item() > 0.999
+        assert torch.nn.functional.cosine_similarity(
+            x1.grad.float().reshape(-1), x2.grad.float().reshape(-1), dim=0
+        ).item() > 0.999
+        for (n1, p1), (_, p2) in zip(mlp_opt.named_parameters(), mlp_ref.named_parameters()):
+            assert p1.grad is not None and p2.grad is not None
+            assert torch.nn.functional.cosine_similarity(
+                p1.grad.float().reshape(-1), p2.grad.float().reshape(-1), dim=0
+            ).item() > 0.999, f"SwiGLUMLP grad mismatch on {n1}"
+
+        # 2c. Full MLA (shared w_dq+w_dkv prequant + fused q_norm/kv_norm) vs unfused ref
+        mla_opt = copy.deepcopy(blk.attn)
+        mla_ref = copy.deepcopy(blk.attn)
+        x1 = torch.randn(4, 24, 256, device=device, dtype=dtype, requires_grad=True)
+        x2 = x1.detach().clone().requires_grad_(True)
+        cos_t = torch.ones(24, 32, device=device, dtype=dtype)
+        sin_t = torch.zeros(24, 32, device=device, dtype=dtype)
+        y_mla, _ = mla_opt(x1, cos_t, sin_t)
+        dy_m = torch.randn_like(y_mla)
+        y_mla.backward(dy_m)
+
+        c_q = mla_ref.q_norm(mla_ref.w_dq(x2))
+        q_all = mla_ref.w_uq(c_q).view(4, 24, 4, 64).transpose(1, 2)
+        c_kv = mla_ref.kv_norm(mla_ref.w_dkv(x2))
+        kr = mla_ref.w_kr(x2).view(4, 24, 1, 32).transpose(1, 2).expand(-1, 4, -1, -1)
+        kv_all = mla_ref.w_ukv(c_kv).view(4, 24, 4, 96).transpose(1, 2)
+        k_nope, v = torch.split(kv_all, [32, 64], dim=-1)
+        k = torch.cat([k_nope, kr], dim=-1)
+        ao = torch.nn.functional.scaled_dot_product_attention(q_all, k, v, is_causal=True)
+        y_ref = mla_ref.w_o(ao.transpose(1, 2).contiguous().view(4, 24, 256))
+        y_ref.backward(dy_m)
+
+        assert torch.nn.functional.cosine_similarity(
+            y_mla.float().reshape(-1), y_ref.float().reshape(-1), dim=0
+        ).item() > 0.999
+        assert torch.nn.functional.cosine_similarity(
+            x1.grad.float().reshape(-1), x2.grad.float().reshape(-1), dim=0
+        ).item() > 0.999
+        for (n1, p1), (_, p2) in zip(mla_opt.named_parameters(), mla_ref.named_parameters()):
+            assert p1.grad is not None and p2.grad is not None
+            assert torch.nn.functional.cosine_similarity(
+                p1.grad.float().reshape(-1), p2.grad.float().reshape(-1), dim=0
+            ).item() > 0.998, f"MLA grad mismatch on {n1}"
+
+        # 2d. Input with requires_grad=False must still populate norm.weight.grad & linear weight grads
+        mlp_nograd_in = copy.deepcopy(blk.mlp)
+        x_ng = torch.randn(2, 16, 256, device=device, dtype=dtype, requires_grad=False)
+        mlp_nograd_in(x_ng).sum().backward()
+        for n, p in mlp_nograd_in.named_parameters():
+            assert p.grad is not None and torch.isfinite(p.grad).all(), f"Missing grad on {n}"
+
+        # 2e. Zero Dynamo graph breaks on full HybridTransformerBlock
+        torch._dynamo.reset()
+        ids = torch.randint(0, 256, (2, 24), device=device)
+        exp = torch._dynamo.explain(lambda h: blk(h, cos_t, sin_t, ids, 0))(x1.detach())
+        assert exp.graph_break_count == 0
+def test_compiled_weight_cache_zero_breaks_zero_recompiles_and_clean_state_dict(
+    tmp_path: Path,
+) -> None:
+    """Verify compile-safe pre-scaled weight cache: 0 graph breaks, 0 recompiles, 0 stale weights, 0 state_dict keys."""
+    from src.model.bitlinear import BitLinear
+    from src.model.sub1bit import LowRankBitLinear
+
+    device_str = "cuda" if torch.cuda.is_available() else "cpu"
+    device = torch.device(device_str)
+    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+
+    raw = _make_tiny_mla_raw(tmp_path, train_on_context=True)
+    raw["precision"]["master_dtype"] = "bf16" if device.type == "cuda" else "fp32"
+    raw["precision"]["use_autocast"] = device.type == "cuda"
+    raw["precision"]["stochastic_rounding"] = device.type == "cuda"
+    raw["precision"]["optimizer_state_dtype"] = "int8" if device.type == "cuda" else "fp32"
+    raw["precision"]["optimizer_state_stochastic_rounding"] = device.type == "cuda"
+    raw["model"]["bitlinear"]["fast_ternary_autograd"] = True
+    raw["model"]["bitlinear"]["cache_quantized_weights"] = True
+    raw["model"]["bitlinear"]["selective_int8_mm"] = True
+    raw["training"]["device"] = device_str
+    raw["training"]["optimizer"] = "adamw_fused" if device.type == "cuda" else "adamw"
+    cfg = parse_train_config(raw)
+
+    torch.manual_seed(101)
+    m_eager = DummyQwenHybridModel(cfg.model).to(device)
+    m_comp = DummyQwenHybridModel(cfg.model).to(device)
+    if dtype != torch.float32:
+        for p in m_eager.parameters():
+            p.data = p.data.to(dtype)
+        for p in m_comp.parameters():
+            p.data = p.data.to(dtype)
+    m_comp.load_state_dict(m_eager.state_dict())
+
+    keys_before = {k: (v.shape, v.dtype) for k, v in m_comp.state_dict().items()}
+    refreshed_1 = m_comp.refresh_quantized_weight_cache(
+        compute_dtype=dtype, enable_compiled_cache=True
+    )
+    assert refreshed_1 > 0
+    # Immediate second call before optimizer step must be a 0-work cache hit
+    assert m_comp.refresh_quantized_weight_cache(compute_dtype=dtype, enable_compiled_cache=True) == 0
+
+    # state_dict keys, shapes, and dtypes MUST be 100% unchanged (checkpoint compatible!)
+    keys_after = {k: (v.shape, v.dtype) for k, v in m_comp.state_dict().items()}
+    assert keys_before == keys_after
+
+    # BF16-only projections must NOT waste VRAM caching w_i8
+    for mod in m_comp.modules():
+        if isinstance(mod, BitLinear) and not (mod.use_int8_mm or mod.use_fp8_mm):
+            assert mod._cached_w_i8 is None
+            assert mod._cached_w_scaled is not None
+        elif isinstance(mod, LowRankBitLinear):
+            if not (mod.use_int8_mm_a or mod.use_fp8_mm_a):
+                assert mod._cached_wa_i8 is None and mod._cached_wa_scaled is not None
+            if not (mod.use_int8_mm_b or mod.use_fp8_mm_b):
+                assert mod._cached_wb_i8 is None and mod._cached_wb_scaled is not None
+
+    x = torch.randint(0, 128, (2, 24), device=device, dtype=torch.long)
+
+    # Zero Dynamo graph breaks with compiled weight cache active
+    torch._dynamo.reset()
+    exp = torch._dynamo.explain(
+        lambda ids: m_comp(input_ids=ids, labels=ids, return_logits=False)["loss"]
+    )(x)
+    assert exp.graph_break_count == 0, f"Unexpected breaks: {exp.break_reasons}"
+    torch._dynamo.reset()
+
+    compile_calls = 0
+
+    def _counting_backend(gm: torch.fx.GraphModule, ex_inputs: list[torch.Tensor]):
+        nonlocal compile_calls
+        compile_calls += 1
+        return gm.forward
+
+    mc = torch.compile(m_comp, backend=_counting_backend, dynamic=False)
+    opt_e = torch.optim.AdamW(m_eager.parameters(), lr=1e-2)
+    opt_c = torch.optim.AdamW(m_comp.parameters(), lr=1e-2)
+
+    losses_e: list[float] = []
+    losses_c: list[float] = []
+    for step in range(3):
+        opt_e.zero_grad(set_to_none=True)
+        opt_c.zero_grad(set_to_none=True)
+        r_e = m_eager.refresh_quantized_weight_cache(compute_dtype=dtype, enable_compiled_cache=False)
+        r_c = m_comp.refresh_quantized_weight_cache(compute_dtype=dtype, enable_compiled_cache=True)
+        if step > 0:
+            assert r_e > 0 and r_c > 0
+        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+            le = m_eager(input_ids=x, labels=x, return_logits=False)["loss"]
+            lc = mc(input_ids=x, labels=x, return_logits=False)["loss"]
+        le.backward()
+        lc.backward()
+        opt_e.step()
+        opt_c.step()
+        losses_e.append(float(le.item()))
+        losses_c.append(float(lc.item()))
+        if step == 0:
+            calls_after_step0 = compile_calls
+
+    # ZERO recompilations across optimizer steps (in-place buffer refresh preserves data_ptr!)
+    assert compile_calls == calls_after_step0
+    # Loss MUST actually decrease and match eager (zero stale weights!)
+    assert losses_c[-1] < losses_c[0]
+    for le_v, lc_v in zip(losses_e, losses_c):
+        assert abs(le_v - lc_v) < 5e-3
+    torch._dynamo.reset()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for BF16 autocast RMSNorm test")
+def test_rmsnorm_cuda_autocast_bf16_zero_upcast_bit_exact() -> None:
+    """Verify RMSNorm stays BF16 under CUDA BF16 autocast with 0.0 bit-exact output & grad parity."""
+    from src.model.bitlinear import RMSNorm
+
+    torch.manual_seed(7)
+    for w_dtype in (torch.bfloat16, torch.float32):
+        rn = RMSNorm(128, eps=1e-6).cuda()
+        rn.weight.data = rn.weight.data.to(w_dtype)
+
+        x = torch.randn(2, 16, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        x_ref = x.detach().clone().requires_grad_(True)
+        w_ref = rn.weight.detach().clone().requires_grad_(True)
+        dy = torch.randn(2, 16, 128, device="cuda", dtype=torch.bfloat16)
+
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            y = rn(x)
+        assert y.dtype == torch.bfloat16
+        y.backward(dy)
+
+        y_ref = torch.nn.functional.rms_norm(x_ref.float(), (128,), w_ref.float(), 1e-6)
+        y_ref.backward(dy.float())
+
+        assert (y - y_ref.bfloat16()).abs().max().item() == 0.0
+        assert (x.grad.float() - x_ref.grad.float()).abs().max().item() == 0.0
+        assert rn.weight.grad is not None and rn.weight.grad.dtype == w_dtype
+        # Weight enters F.rms_norm in BF16 (same as original self.weight.to(x.dtype)) -> exact BF16 grad parity
+        assert (rn.weight.grad.float() - w_ref.grad.bfloat16().float()).abs().max().item() == 0.0
+
+    # Zero Dynamo graph breaks
+    rn_b = RMSNorm(128, eps=1e-6).cuda()
+    rn_b.weight.data = rn_b.weight.data.to(torch.bfloat16)
+    x_d = torch.randn(2, 16, 128, device="cuda", dtype=torch.bfloat16)
+    torch._dynamo.reset()
+
+    def _fn(t: torch.Tensor) -> torch.Tensor:
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            return rn_b(t)
+
+    exp = torch._dynamo.explain(_fn)(x_d)
+    assert exp.graph_break_count == 0
+    torch._dynamo.reset()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for fused MLA/quant kernel parity")
+def test_fused_mla_and_quant_kernels_cuda_parity_and_zero_breaks() -> None:
+    """Verify forward+backward parity & 0 Dynamo graph breaks for new 1-pass CUDA kernels."""
+    from src.model.triton_kernels import (
+        fused_dequant_act_int8,
+        fused_int32_dequant_epilogue,
+        fused_mla_kv_assemble,
+        fused_mla_q_rope_transpose,
+        fused_quant_act_int8_and_dequant,
+        fused_rope_single,
+    )
+
+    torch.manual_seed(21)
+    # 1. Quant+dequant + dequant + int32 epilogue
+    x = torch.randn(32, 128, device="cuda", dtype=torch.bfloat16)
+    xi8, sx, xq = fused_quant_act_int8_and_dequant(x, eps=1e-5, use_triton=False)
+    xq2 = fused_dequant_act_int8(xi8, sx, torch.bfloat16, use_triton=False)
+    assert torch.equal(xq, xq2)
+
+    w_i8 = torch.randint(-1, 2, (64, 128), device="cuda", dtype=torch.int8)
+    sw = torch.tensor(0.25, device="cuda", dtype=torch.float32)
+    y32 = torch._int_mm(xi8, w_i8.t())
+    bias = torch.randn(64, device="cuda", dtype=torch.bfloat16)
+    y_ep = fused_int32_dequant_epilogue(y32, sx, sw, bias, torch.bfloat16, use_triton=False)
+    y_ref = (y32.float() * (sx * (sw / 127.0)) + bias.float()).to(torch.bfloat16)
+    assert torch.allclose(y_ep, y_ref, atol=1e-2, rtol=1e-2)
+
+    # 2. Fused MLA Q RoPE transpose & KV assemble fwd+bwd parity
+    cos = torch.randn(16, 32, device="cuda", dtype=torch.bfloat16)
+    sin = torch.randn(16, 32, device="cuda", dtype=torch.bfloat16)
+    q_raw = torch.randn(2, 16, 4, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    q_raw_ref = q_raw.detach().clone().requires_grad_(True)
+    q_fused = fused_mla_q_rope_transpose(q_raw, cos, sin, 96, 32)
+    q_all = q_raw_ref.transpose(1, 2)
+    qn, qr = q_all.split([96, 32], dim=-1)
+    qr1, qr2 = qr.chunk(2, dim=-1)
+    c1, c2 = cos.unsqueeze(0).unsqueeze(0).chunk(2, dim=-1)
+    s1, s2 = sin.unsqueeze(0).unsqueeze(0).chunk(2, dim=-1)
+    q_ref = torch.cat([qn, torch.cat([qr1 * c1 - qr2 * s1, qr2 * c2 + qr1 * s2], dim=-1)], dim=-1)
+    assert torch.allclose(q_fused, q_ref, atol=2e-2, rtol=2e-2)
+    dq = torch.randn_like(q_fused)
+    q_fused.backward(dq)
+    q_ref.backward(dq)
+    assert torch.allclose(q_raw.grad, q_raw_ref.grad, atol=2e-2, rtol=2e-2)
+
+    kv_raw = torch.randn(2, 16, 4, 224, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    kr = torch.randn(2, 1, 16, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    kv_raw_ref = kv_raw.detach().clone().requires_grad_(True)
+    kr_ref = kr.detach().clone().requires_grad_(True)
+    k_f, v_f = fused_mla_kv_assemble(kv_raw, kr, 96, 32, 128)
+    kn_r, v_r = kv_raw_ref.transpose(1, 2).split([96, 128], dim=-1)
+    k_r = torch.cat([kn_r, kr_ref.expand(-1, 4, -1, -1)], dim=-1)
+    assert torch.equal(k_f, k_r) and torch.equal(v_f, v_r)
+    dk = torch.randn_like(k_f)
+    dv = torch.randn_like(v_f)
+    (k_f * dk).sum().add((v_f * dv).sum()).backward()
+    (k_r * dk).sum().add((v_r * dv).sum()).backward()
+    assert torch.equal(kv_raw.grad, kv_raw_ref.grad)
+    assert torch.allclose(kr.grad, kr_ref.grad, atol=2e-2, rtol=2e-2)
+
+    # 3. Zero Dynamo graph breaks on all fused wrappers
+    torch._dynamo.reset()
+
+    def _dyn_fn(qr_in: torch.Tensor, kvr_in: torch.Tensor, kr_in: torch.Tensor) -> torch.Tensor:
+        q_o = fused_mla_q_rope_transpose(qr_in, cos, sin, 96, 32)
+        kr_rot = fused_rope_single(kr_in, cos, sin)
+        k_o, v_o = fused_mla_kv_assemble(kvr_in, kr_rot, 96, 32, 128)
+        return q_o.sum() + k_o.sum() + v_o.sum()
+
+    exp = torch._dynamo.explain(_dyn_fn)(q_raw.detach(), kv_raw.detach(), kr.detach())
+    assert exp.graph_break_count == 0
+    torch._dynamo.reset()
+
+
+def test_compile_modes_config_validation_and_cudagraphs_ga2_parity(tmp_path: Path) -> None:
+    """Validate new opt-in compile_mode values and verify GA=2 CUDA Graph training parity."""
+    for valid_mode in (
+        "default",
+        "regional",
+        "reduce_overhead",
+        "regional_cudagraphs",
+        "max_autotune_no_cudagraphs",
+    ):
+        raw = _make_tiny_mla_raw(tmp_path, train_on_context=True)
+        raw["training"]["compile_mode"] = valid_mode
+        cfg = parse_train_config(raw)
+        assert cfg.training.compile_mode == valid_mode
+
+    bad = _make_tiny_mla_raw(tmp_path, train_on_context=True)
+    bad["training"]["compile_mode"] = "nonexistent_mode"
+    with pytest.raises(ConfigValidationError, match="compile_mode"):
+        parse_train_config(bad)
+
+    if not torch.cuda.is_available():
+        return
+
+    device = torch.device("cuda")
+    raw_cu = _make_tiny_mla_raw(tmp_path, train_on_context=True)
+    raw_cu["precision"]["master_dtype"] = "bf16"
+    raw_cu["precision"]["use_autocast"] = True
+    raw_cu["precision"]["stochastic_rounding"] = True
+    raw_cu["precision"]["optimizer_state_dtype"] = "int8"
+    raw_cu["precision"]["optimizer_state_stochastic_rounding"] = True
+    raw_cu["model"]["bitlinear"]["fast_ternary_autograd"] = True
+    raw_cu["model"]["bitlinear"]["cache_quantized_weights"] = True
+    raw_cu["training"]["device"] = "cuda"
+    raw_cu["training"]["optimizer"] = "adamw_fused"
+    raw_cu["training"]["grad_accum_steps"] = 2
+    cfg_cu = parse_train_config(raw_cu)
+
+    x = torch.randint(0, 128, (2, 24), device=device, dtype=torch.long)
+
+    def _run_ga2(use_cg: bool) -> list[float]:
+        torch._dynamo.reset()
+        torch.manual_seed(55)
+        m = DummyQwenHybridModel(cfg_cu.model).to(device)
+        for p in m.parameters():
+            p.data = p.data.to(torch.bfloat16)
+            if use_cg and p.requires_grad:
+                p.grad = torch.zeros_like(p)
+        m.set_chunked_cross_entropy(True, chunk_size=16)
+        opt = torch.optim.AdamW(m.parameters(), lr=1e-2)
+        if use_cg:
+            m.enable_regional_compile(dynamic=False, backend="cudagraphs")
+        losses: list[float] = []
+        for _ in range(3):
+            opt.zero_grad(set_to_none=not use_cg)
+            m.refresh_quantized_weight_cache(
+                compute_dtype=torch.bfloat16, enable_compiled_cache=True
+            )
+            for _ in range(2):
+                if use_cg:
+                    torch.compiler.cudagraph_mark_step_begin()
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    loss = m(input_ids=x, labels=x, return_logits=False)["loss"] * 0.5
+                loss.backward()
+            opt.step()
+            losses.append(float(loss.item()) * 2.0)
+        torch.cuda.synchronize()
+        return losses
+
+    eager_losses = _run_ga2(use_cg=False)
+    cg_losses = _run_ga2(use_cg=True)
+    for le, lc in zip(eager_losses, cg_losses):
+        assert abs(le - lc) < 5e-3, f"CUDAGraph GA=2 loss mismatch: {eager_losses} vs {cg_losses}"
+    torch._dynamo.reset()

@@ -20,7 +20,7 @@ import torch.utils.checkpoint as ckpt_utils
 
 from src.config import ModelConfig
 
-from .bitlinear import BitLinear, RMSNorm
+from .bitlinear import BitLinear, RMSNorm, prequantize_shared_act
 from .chunked_ce import chunked_linear_cross_entropy
 from .engram import EngramTable
 from .mamba_adapter import MambaContextAdapter
@@ -120,8 +120,24 @@ class RotaryEmbedding(nn.Module):
         emb = torch.cat([freqs, freqs], dim=-1)
         self.register_buffer("cos_cached", emb.cos(), persistent=False)
         self.register_buffer("sin_cached", emb.sin(), persistent=False)
+        self._dtype_cache_key: tuple[torch.device, torch.dtype] | None = None
+        self._cos_dtype: torch.Tensor | None = None
+        self._sin_dtype: torch.Tensor | None = None
 
     def forward(self, seq_len: int, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.cos_cached.dtype == dtype:
+            return self.cos_cached[:seq_len], self.sin_cached[:seq_len]
+        if not torch.compiler.is_compiling():
+            key = (self.cos_cached.device, dtype)
+            if (
+                self._dtype_cache_key != key
+                or self._cos_dtype is None
+                or self._sin_dtype is None
+            ):
+                self._cos_dtype = self.cos_cached.to(dtype)
+                self._sin_dtype = self.sin_cached.to(dtype)
+                self._dtype_cache_key = key
+            return self._cos_dtype[:seq_len], self._sin_dtype[:seq_len]
         return (
             self.cos_cached[:seq_len].to(dtype),
             self.sin_cached[:seq_len].to(dtype),
@@ -223,9 +239,30 @@ class SwiGLUMLP(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            getattr(self.gate_proj, "accepts_prequant_act", False)
+            and getattr(self.up_proj, "accepts_prequant_act", False)
+            and self.gate_proj.eps == self.up_proj.eps
+            and self.gate_proj.use_triton_kernels == self.up_proj.use_triton_kernels
+        ):
+            prequant = prequantize_shared_act(
+                x, eps=self.gate_proj.eps, use_triton=self.gate_proj.use_triton_kernels
+            )
+            gate = self.gate_proj(x, prequant_act=prequant)
+            up = self.up_proj(x, prequant_act=prequant)
+        else:
+            gate = self.gate_proj(x)
+            up = self.up_proj(x)
+        if (
+            self.use_triton_swiglu
+            and gate.shape == up.shape
+            and gate.is_cuda
+            and getattr(self.down_proj, "accepts_fused_swiglu", False)
+        ):
+            return self.down_proj.forward_from_swiglu(gate, up)
         if self.use_triton_swiglu:
-            return self.down_proj(fused_swiglu(self.gate_proj(x), self.up_proj(x), use_triton=True))
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+            return self.down_proj(fused_swiglu(gate, up, use_triton=True))
+        return self.down_proj(F.silu(gate) * up)
 
 
 class HybridTransformerBlock(nn.Module):
@@ -367,10 +404,14 @@ class DummyQwenHybridModel(nn.Module):
         self._ckpt_layer_indices: set[int] | None = None
         self.use_liger_cross_entropy = False
         self.use_chunked_cross_entropy = False
-        self.chunked_ce_chunk_size = 512
+        self.chunked_ce_chunk_size: int | str = 512
         self.regional_compile_active = False
         self._compiled_ckpt_block: Any | None = None
         self._compiled_plain_block: Any | None = None
+        self._cached_quant_modules: list[BitLinear | LowRankBitLinear] | None = None
+        self._cached_quant_meta_key: tuple[int, torch.device] | None = None
+        self._cached_quant_inv_t: torch.Tensor | None = None
+        self._cached_quant_eps_t: torch.Tensor | None = None
         self._has_custom_liger_fn = False
         self._custom_liger_factory: Any = None
         # Kept as a plain dict (no trainable params) so state_dict keys never change
@@ -475,18 +516,179 @@ class DummyQwenHybridModel(nn.Module):
         self._ckpt_layer_indices = set(selected)
         return set(self._ckpt_layer_indices)
 
-    def set_chunked_cross_entropy(self, enabled: bool, chunk_size: int = 512) -> None:
-        """Enable 0-recompute pure-PyTorch chunked linear cross-entropy."""
-        if chunk_size < 16:
-            raise ValueError(f"chunked_ce chunk_size must be >= 16, got {chunk_size}.")
+    def set_chunked_cross_entropy(self, enabled: bool, chunk_size: int | str = 512) -> None:
+        """Enable 0-recompute chunked linear cross-entropy (`chunk_size`: int >= 16 or 'auto')."""
+        if isinstance(chunk_size, bool):
+            raise ValueError(
+                f"chunked_ce chunk_size must be an integer >= 16 or 'auto', got bool {chunk_size!r}."
+            )
+        if isinstance(chunk_size, str):
+            if chunk_size.strip().lower() != "auto":
+                raise ValueError(
+                    f"chunked_ce chunk_size must be an integer >= 16 or 'auto', got {chunk_size!r}."
+                )
+            resolved: int | str = "auto"
+        else:
+            csz = int(chunk_size)
+            if csz < 16:
+                raise ValueError(
+                    f"chunked_ce chunk_size must be >= 16 or 'auto', got {chunk_size}."
+                )
+            resolved = csz
         self.use_chunked_cross_entropy = bool(enabled)
-        self.chunked_ce_chunk_size = int(chunk_size)
+        self.chunked_ce_chunk_size = resolved
+
+    def refresh_quantized_weight_cache(
+        self,
+        compute_dtype: torch.dtype | None = None,
+        *,
+        enable_compiled_cache: bool = True,
+    ) -> int:
+        """Refresh pre-quantized ternary/scaled weight caches in-place across all BitLinear/LowRankBitLinear.
+
+        Uses a single batched `torch._foreach_norm(..., ord=1)` pass on CUDA to compute all
+        absmean scales in ~7 launches instead of 4 * N_layers per-matrix reductions + copies.
+        Call once per optimizer step (outside compiled graphs) so `cache_quantized_weights=True`
+        works seamlessly under `torch.compile` and CUDA Graphs with ZERO `state_dict` changes.
+        Returns the number of weight matrices actually recomputed (0 on cache hit).
+        """
+        if self._cached_quant_modules is None:
+            self._cached_quant_modules = [
+                m
+                for m in self.modules()
+                if isinstance(m, (BitLinear, LowRankBitLinear)) and m.cache_quantized_weights
+            ]
+        if not self._cached_quant_modules:
+            return 0
+
+        # Collect only stale weight matrices (instant 0-kernel no-op on microbatches 1..GA-1!)
+        pending: list[tuple[BitLinear | LowRankBitLinear, bool | None, torch.Tensor, torch.dtype]] = []
+        for mod in self._cached_quant_modules:
+            if isinstance(mod, BitLinear):
+                td = compute_dtype if compute_dtype is not None else mod.weight.dtype
+                if mod._needs_cache_refresh(td):
+                    pending.append((mod, None, mod.weight, td))
+                elif enable_compiled_cache:
+                    mod._compiled_cache_active = True
+            else:
+                td = compute_dtype if compute_dtype is not None else mod.weight_a.dtype
+                if mod._needs_refresh_one(
+                    mod.weight_a, mod.use_int8_mm_a or mod.use_fp8_mm_a, td, is_a=True
+                ):
+                    pending.append((mod, True, mod.weight_a, td))
+                if mod._needs_refresh_one(
+                    mod.weight_b, mod.use_int8_mm_b or mod.use_fp8_mm_b, td, is_a=False
+                ):
+                    pending.append((mod, False, mod.weight_b, td))
+                if enable_compiled_cache:
+                    mod._compiled_cache_active = True
+
+        if not pending:
+            return 0
+
+        # Batched CUDA L1 absmean scale computation via torch._foreach_norm + torch._foreach_copy_
+        first_w = pending[0][2]
+        use_batched_cuda = (
+            first_w.is_cuda
+            and len(pending) > 1
+            and all(
+                w.is_cuda and w.device == first_w.device and w.dtype == first_w.dtype
+                for _, _, w, _ in pending
+            )
+        )
+        if use_batched_cuda:
+            with torch.no_grad():
+                ws = [w for _, _, w, _ in pending]
+                sw_dsts: list[torch.Tensor] = []
+                inv_numels: list[float] = []
+                eps_vals: list[float] = []
+                for mod, is_a, w, td in pending:
+                    if isinstance(mod, BitLinear):
+                        mod._ensure_cache_buffers(td)
+                        assert mod._cached_sw is not None
+                        sw_dsts.append(mod._cached_sw)
+                    else:
+                        assert is_a is not None
+                        need_i8 = (
+                            (mod.use_int8_mm_a or mod.use_fp8_mm_a)
+                            if is_a
+                            else (mod.use_int8_mm_b or mod.use_fp8_mm_b)
+                        )
+                        _, cur_sw, _ = mod._ensure_buffers_one(w, need_i8, td, is_a=is_a)
+                        sw_dsts.append(cur_sw)
+                    inv_numels.append(1.0 / float(max(1, w.numel())))
+                    eps_vals.append(float(mod.eps))
+
+                norms = torch._foreach_norm(ws, 1.0, dtype=torch.float32)
+                meta_key = (len(pending), first_w.device)
+                if (
+                    self._cached_quant_meta_key == meta_key
+                    and self._cached_quant_inv_t is not None
+                    and self._cached_quant_eps_t is not None
+                ):
+                    inv_t = self._cached_quant_inv_t
+                    eps_t = self._cached_quant_eps_t
+                else:
+                    inv_t = torch.tensor(inv_numels, device=first_w.device, dtype=torch.float32)
+                    eps_t = torch.tensor(eps_vals, device=first_w.device, dtype=torch.float32)
+                    if len(pending) >= len(self._cached_quant_modules):
+                        self._cached_quant_meta_key = meta_key
+                        self._cached_quant_inv_t = inv_t
+                        self._cached_quant_eps_t = eps_t
+                scales_vec = torch.maximum(torch.stack(norms).mul_(inv_t), eps_t)
+                torch._foreach_copy_(sw_dsts, list(scales_vec.unbind(0)))
+
+            for mod, is_a, w, td in pending:
+                if isinstance(mod, BitLinear):
+                    mod.refresh_quantized_weight_cache(
+                        compute_dtype=td,
+                        enable_compiled_cache=enable_compiled_cache,
+                        sw_already_populated=True,
+                    )
+                else:
+                    assert is_a is not None
+                    need_i8 = (
+                        (mod.use_int8_mm_a or mod.use_fp8_mm_a)
+                        if is_a
+                        else (mod.use_int8_mm_b or mod.use_fp8_mm_b)
+                    )
+                    mod._refresh_one(w, need_i8, td, is_a=is_a, sw_already_populated=True)
+                    if enable_compiled_cache:
+                        mod._compiled_cache_active = True
+            return len(pending)
+
+        refreshed = 0
+        for mod, is_a, w, td in pending:
+            if isinstance(mod, BitLinear):
+                if mod.refresh_quantized_weight_cache(
+                    compute_dtype=td, enable_compiled_cache=enable_compiled_cache
+                ):
+                    refreshed += 1
+            else:
+                assert is_a is not None
+                need_i8 = (
+                    (mod.use_int8_mm_a or mod.use_fp8_mm_a)
+                    if is_a
+                    else (mod.use_int8_mm_b or mod.use_fp8_mm_b)
+                )
+                if mod._refresh_one(w, need_i8, td, is_a=is_a):
+                    refreshed += 1
+                if enable_compiled_cache:
+                    mod._compiled_cache_active = True
+        return refreshed
+
+    def invalidate_quantized_weight_cache(self) -> None:
+        """Invalidate all pre-quantized weight caches across BitLinear/LowRankBitLinear layers."""
+        for mod in self.modules():
+            if isinstance(mod, (BitLinear, LowRankBitLinear)):
+                mod.invalidate_quantized_weight_cache()
 
     def enable_regional_compile(
         self,
         *,
         dynamic: bool = False,
         backend: Any | None = None,
+        mode: str | None = None,
     ) -> int:
         """Compile shared per-block dispatchers (`compile(ckpt(layer))` & `compile(layer)`).
 
@@ -497,6 +699,8 @@ class DummyQwenHybridModel(nn.Module):
         compile_kwargs: dict[str, Any] = {"fullgraph": False, "dynamic": dynamic}
         if backend is not None:
             compile_kwargs["backend"] = backend
+        elif mode is not None:
+            compile_kwargs["mode"] = mode
 
         def _run_ckpt_block(
             layer: nn.Module,
@@ -844,6 +1048,15 @@ class DummyQwenHybridModel(nn.Module):
             self.gradient_checkpointing and self.training and torch.is_grad_enabled()
         )
         use_regional = self.regional_compile_active and self.training
+        if not torch.compiler.is_compiling() and self.cfg.bitlinear.cache_quantized_weights:
+            cache_dtype = (
+                torch.get_autocast_dtype(hidden.device.type)
+                if torch.is_autocast_enabled()
+                else hidden.dtype
+            )
+            self.refresh_quantized_weight_cache(
+                compute_dtype=cache_dtype, enable_compiled_cache=use_regional
+            )
 
         for idx, layer in enumerate(self.layers):
             use_ckpt = ckpt_enabled_global and (

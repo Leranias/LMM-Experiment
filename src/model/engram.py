@@ -120,7 +120,8 @@ class EngramTable(nn.Module):
             raise ValueError(f"Expected input_ids of shape (B, T), got {tuple(input_ids.shape)}")
 
         bsz, seq_len = input_ids.shape
-        tokens = input_ids.to(torch.int64) + 1  # Shift by +1 so token ID 0 differs from left-pad 0
+        tok_i64 = input_ids if input_ids.dtype == torch.int64 else input_ids.to(torch.int64)
+        tokens = tok_i64 + 1  # Shift by +1 so token ID 0 differs from left-pad 0
 
         max_order = max(self.ngram_orders)
         # Left-pad once with zeros so position t sees (t - k) for k = 0..order-1
@@ -164,7 +165,8 @@ class EngramTable(nn.Module):
 
         # Context-aware scalar gate alpha in (0, 1) with FP32 sum reduction (zero FP32 [B,T,D] copies)
         dot = (q_norm * k_norm).sum(dim=-1, keepdim=True, dtype=torch.float32)
-        gate = torch.sigmoid(dot * (1.0 / math.sqrt(self.hidden_size))).to(v.dtype)
+        gate_fp = torch.sigmoid(dot * (1.0 / math.sqrt(self.hidden_size)))
+        gate = gate_fp if gate_fp.dtype == v.dtype else gate_fp.to(v.dtype)
         return gate * v
 
     def forward(

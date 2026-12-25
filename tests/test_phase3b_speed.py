@@ -19,6 +19,7 @@ from src.model import (
     Int8TernaryLinearFn,
     LowRankBitLinear,
     chunked_linear_cross_entropy,
+    resolve_chunked_ce_chunk_size,
     should_use_int8_mm,
 )
 from scripts.profile_l4 import build_arg_parser, run_profile
@@ -36,7 +37,7 @@ def _build_small_p3b_raw(
     skip_redundant_double_norm: bool = False,
     selective_int8_mm: bool = False,
     use_chunked_ce: bool = False,
-    chunk_size: int = 32,
+    chunk_size: int | str = 32,
     grad_ckpt: bool = False,
     ckpt_ratio: float = 1.0,
     compile_mode: str = "default",
@@ -171,6 +172,230 @@ def test_chunked_linear_ce_zero_dynamo_graph_breaks() -> None:
     assert exp.graph_break_count == 0, f"Unexpected graph breaks: {exp.break_reasons}"
     assert exp.graph_count == 1
     assert ChunkedLinearCrossEntropyFn is not None
+
+    # Also verify chunk_size="auto" produces 0 graph breaks
+    def _fn_auto(x: torch.Tensor, wt: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        return chunked_linear_cross_entropy(x, wt, y, chunk_size="auto", ignore_index=-100)
+
+    torch._dynamo.reset()
+    exp_auto = torch._dynamo.explain(_fn_auto)(h, w, labels)
+    torch._dynamo.reset()
+    assert exp_auto.graph_break_count == 0, f"Unexpected graph breaks for auto: {exp_auto.break_reasons}"
+    assert exp_auto.graph_count == 1
+
+
+@pytest.mark.parametrize("chunk_size", [16, 64, 512, 2048, 4096, "auto"])
+@pytest.mark.parametrize("ignore_index", [-100, 0])
+@pytest.mark.parametrize("use_bias", [False, True])
+def test_chunked_linear_ce_fused_cuda_parity_across_chunk_sizes(
+    chunk_size: int | str,
+    ignore_index: int,
+    use_bias: bool,
+) -> None:
+    """Verify exact FP32 CE parity (loss, grad_h, grad_w, grad_b <= 1e-3) across chunk sizes."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    torch.manual_seed(2026)
+
+    n_tokens, dim, vocab = 2100, 64, 512
+    h_base = torch.randn((n_tokens, dim), device=device, dtype=dtype)
+    w_base = torch.randn((vocab, dim), device=device, dtype=dtype) * 0.05
+    b_base = torch.randn((vocab,), device=device, dtype=dtype) * 0.05
+
+    labels = torch.randint(1, vocab, (n_tokens,), device=device, dtype=torch.long)
+    labels[:32] = ignore_index
+    labels[500:520] = ignore_index
+    labels[-8:] = ignore_index
+
+    h_ref = h_base.clone().requires_grad_(True)
+    w_ref = w_base.clone().requires_grad_(True)
+    b_ref = b_base.clone().requires_grad_(True) if use_bias else None
+    loss_ref = F.cross_entropy(F.linear(h_ref, w_ref, b_ref).float(), labels, ignore_index=ignore_index)
+    (loss_ref * 0.5).backward()
+
+    h_chk = h_base.clone().requires_grad_(True)
+    w_chk = w_base.clone().requires_grad_(True)
+    b_chk = b_base.clone().requires_grad_(True) if use_bias else None
+    loss_chk = chunked_linear_cross_entropy(
+        h_chk,
+        w_chk,
+        labels,
+        chunk_size=chunk_size,
+        ignore_index=ignore_index,
+        bias=b_chk,
+    )
+    (loss_chk * 0.5).backward()
+
+    assert loss_chk.dtype == torch.float32
+    torch.testing.assert_close(loss_chk, loss_ref, rtol=1e-4, atol=1e-3)
+    torch.testing.assert_close(h_chk.grad, h_ref.grad, rtol=1e-2, atol=1e-3)
+    torch.testing.assert_close(w_chk.grad, w_ref.grad, rtol=1e-2, atol=1e-3)
+    if use_bias:
+        assert b_chk is not None and b_ref is not None
+        torch.testing.assert_close(b_chk.grad, b_ref.grad, rtol=1e-2, atol=1e-3)
+
+
+def test_chunked_linear_ce_edge_cases_needs_grad_odd_vocab_and_bf16_all_ignored() -> None:
+    """Verify BF16 all-ignored (with bias), partial needs_input_grad, odd V, and empty N=0."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    torch.manual_seed(99)
+
+    # 1. All-ignored on BF16 CUDA with bias -> exact 0 loss, 0 grads, zero NaN
+    h_ign = torch.randn((32, 32), device=device, dtype=dtype, requires_grad=True)
+    w_ign = torch.randn((256, 32), device=device, dtype=dtype, requires_grad=True)
+    b_ign = torch.randn((256,), device=device, dtype=dtype, requires_grad=True)
+    y_ign = torch.full((32,), -100, device=device, dtype=torch.long)
+    loss_ign = chunked_linear_cross_entropy(h_ign, w_ign, y_ign, chunk_size=16, ignore_index=-100, bias=b_ign)
+    loss_ign.backward()
+    assert torch.isfinite(loss_ign) and float(loss_ign.item()) == 0.0
+    assert h_ign.grad is not None and torch.all(h_ign.grad == 0)
+    assert w_ign.grad is not None and torch.all(w_ign.grad == 0)
+    assert b_ign.grad is not None and torch.all(b_ign.grad == 0)
+
+    # 2. All needs_input_grad subsets (including no-grad forward-only) + odd unaligned vocab sizes
+    for vocab in (1, 7, 129):
+        h0 = torch.randn((20, 16), device=device, dtype=dtype)
+        w0 = torch.randn((vocab, 16), device=device, dtype=dtype) * 0.05
+        b0 = torch.randn((vocab,), device=device, dtype=dtype) * 0.05
+        y0 = torch.randint(0, vocab, (20,), device=device, dtype=torch.long)
+        ref_loss = F.cross_entropy(F.linear(h0, w0, b0).float(), y0)
+
+        for req_h, req_w, req_b in (
+            (False, False, False),
+            (True, False, False),
+            (False, True, False),
+            (False, False, True),
+        ):
+            hi = h0.clone().requires_grad_(req_h)
+            wi = w0.clone().requires_grad_(req_w)
+            bi = b0.clone().requires_grad_(req_b)
+            loss_i = chunked_linear_cross_entropy(hi, wi, y0, chunk_size=8, bias=bi)
+            torch.testing.assert_close(loss_i, ref_loss, rtol=1e-4, atol=1e-3)
+            if req_h or req_w or req_b:
+                loss_i.backward()
+                assert (hi.grad is not None) == req_h
+                assert (wi.grad is not None) == req_w
+                assert (bi.grad is not None) == req_b
+
+    # 3. Empty batch N=0
+    h_empty = torch.empty((0, 16), device=device, dtype=dtype, requires_grad=True)
+    w_empty = torch.randn((64, 16), device=device, dtype=dtype, requires_grad=True)
+    y_empty = torch.empty((0,), device=device, dtype=torch.long)
+    loss_empty = chunked_linear_cross_entropy(h_empty, w_empty, y_empty, chunk_size=16)
+    loss_empty.backward()
+    assert float(loss_empty.item()) == 0.0
+    assert h_empty.grad is not None and h_empty.grad.shape == (0, 16)
+    assert w_empty.grad is not None and torch.all(w_empty.grad == 0)
+
+
+def test_chunked_ce_auto_chunk_size_tiers_config_and_checkpoint_compat() -> None:
+    """Verify 'auto' VRAM-tier chunk sizing, YAML validation, and 100% state_dict parity."""
+    gib = 1024**3
+    cu_dev = torch.device("cuda")
+    v_qwen = 151936
+
+    # A100-80GB / Blackwell-96GB -> 4096 (<= 1.5 GiB fused BF16 transient buffer)
+    assert (
+        resolve_chunked_ce_chunk_size(
+            "auto",
+            n_tokens=12272,
+            vocab_size=v_qwen,
+            device=cu_dev,
+            fused_inplace=True,
+            total_memory_bytes=80 * gib,
+            available_memory_bytes=35 * gib,
+        )
+        == 4096
+    )
+    # L4-24GB / RTX 5090-32GB -> 2048
+    assert (
+        resolve_chunked_ce_chunk_size(
+            "auto",
+            n_tokens=12272,
+            vocab_size=v_qwen,
+            device=cu_dev,
+            fused_inplace=True,
+            total_memory_bytes=24 * gib,
+            available_memory_bytes=12 * gib,
+        )
+        == 2048
+    )
+    # RTX 3060-12GB -> 1024
+    assert (
+        resolve_chunked_ce_chunk_size(
+            "auto",
+            n_tokens=12272,
+            vocab_size=v_qwen,
+            device=cu_dev,
+            fused_inplace=True,
+            total_memory_bytes=12 * gib,
+            available_memory_bytes=6 * gib,
+        )
+        == 1024
+    )
+    # Tight free VRAM dynamically steps down safely instead of OOMing
+    assert (
+        resolve_chunked_ce_chunk_size(
+            "auto",
+            n_tokens=12272,
+            vocab_size=v_qwen,
+            device=cu_dev,
+            fused_inplace=True,
+            total_memory_bytes=12 * gib,
+            available_memory_bytes=int(0.7 * gib),
+        )
+        == 512
+    )
+    # Capped cleanly to n_tokens
+    assert (
+        resolve_chunked_ce_chunk_size(
+            "auto",
+            n_tokens=300,
+            vocab_size=v_qwen,
+            device=cu_dev,
+            fused_inplace=True,
+            total_memory_bytes=80 * gib,
+            available_memory_bytes=40 * gib,
+        )
+        == 300
+    )
+    # Explicit int passthrough & invalid rejections
+    assert (
+        resolve_chunked_ce_chunk_size(2048, n_tokens=12272, vocab_size=v_qwen, device=cu_dev)
+        == 2048
+    )
+    with pytest.raises(ValueError):
+        resolve_chunked_ce_chunk_size("invalid", n_tokens=64, vocab_size=256, device=cu_dev)
+    with pytest.raises(ValueError):
+        resolve_chunked_ce_chunk_size(True, n_tokens=64, vocab_size=256, device=cu_dev)
+
+    # Config parsing + DummyQwenHybridModel setter accept both int >= 16 and "auto"
+    raw_auto = _build_small_p3b_raw(use_chunked_ce=True, chunk_size="auto", num_layers=2, engram_layers=[1])
+    cfg_auto = parse_train_config(raw_auto)
+    assert cfg_auto.training.chunked_ce_chunk_size == "auto"
+
+    raw_int = _build_small_p3b_raw(use_chunked_ce=True, chunk_size=2048, num_layers=2, engram_layers=[1])
+    cfg_int = parse_train_config(raw_int)
+    assert cfg_int.training.chunked_ce_chunk_size == 2048
+
+    for bad_csz in (8, "fast", True):
+        raw_bad = _build_small_p3b_raw(use_chunked_ce=True, chunk_size=bad_csz, num_layers=2, engram_layers=[1])
+        with pytest.raises(ConfigValidationError):
+            parse_train_config(raw_bad)
+
+    # State_dict keys & weight shapes/dtypes are 100% identical across chunk_size=512 vs "auto"
+    torch.manual_seed(11)
+    m_512 = DummyQwenHybridModel(cfg_int.model)
+    m_512.set_chunked_cross_entropy(True, chunk_size=512)
+    m_auto = DummyQwenHybridModel(cfg_auto.model)
+    m_auto.set_chunked_cross_entropy(True, chunk_size="auto")
+    m_auto.load_state_dict(m_512.state_dict())
+    assert list(m_512.state_dict().keys()) == list(m_auto.state_dict().keys())
+    with pytest.raises(ValueError):
+        m_auto.set_chunked_cross_entropy(True, chunk_size="bad")
+    with pytest.raises(ValueError):
+        m_auto.set_chunked_cross_entropy(True, chunk_size=8)
 
 
 # ---------------------------------------------------------------------------

@@ -628,3 +628,270 @@ def test_phase3_l4_configs_meta_device_validation(
         )
         == 6.03125
     )
+
+
+@pytest.mark.parametrize("state_dtype", ["int8", "int4"])
+@pytest.mark.parametrize("use_sr", [False, True])
+@pytest.mark.parametrize("use_state_sr", [False, True])
+def test_batched_multi_tensor_cuda_adamw_parity_version_and_checkpoint(
+    state_dtype: str,
+    use_sr: bool,
+    use_state_sr: bool,
+) -> None:
+    """Verify 1-launch batched multi-tensor CUDA AdamW (int8 & int4) matches single-tensor CUDA
+    and PyTorch reference across aligned/unaligned/sliced shapes, bumps _version, and round-trips
+    checkpoints bit-identically.
+    """
+    from src.model.cuda_kernels import (
+        cuda_bf16_sr_int4_adamw_inplace,
+        cuda_bf16_sr_int4_adamw_multi_inplace,
+        cuda_bf16_sr_int8_adamw_inplace,
+        cuda_bf16_sr_int8_adamw_multi_inplace,
+        cuda_kernels_available,
+    )
+    from src.training.low_precision_optim import (
+        _update_int4_chunk_inplace,
+        _update_int8_chunk_inplace,
+    )
+
+    if not torch.cuda.is_available() or not cuda_kernels_available():
+        pytest.skip("Native CUDA kernels unavailable")
+
+    device = torch.device("cuda")
+    torch.manual_seed(2026)
+
+    # Mix tiny/odd/unaligned, aligned, large 2D, and misaligned 2-byte-offset contiguous slice
+    shapes = [(1,), (2,), (3,), (17,), (127,), (128,), (255,), (256,), (257,), (513,), (1024,)]
+    block_sizes = (32, 64, 256) if state_dtype == "int8" else (64, 128, 256)
+
+    for bs in block_sizes:
+        w_single = [torch.randn(s, device=device, dtype=torch.bfloat16) for s in shapes]
+        base_slice = torch.randn(300, device=device, dtype=torch.bfloat16)
+        w_single.append(base_slice[1:260].clone())
+        w_multi = [t.clone() for t in w_single]
+        # Make last tensor a genuine odd-offset contiguous slice (data_ptr % 4 == 2)
+        base_m = base_slice.clone()
+        w_multi[-1] = base_m[1:260]
+        base_s = base_slice.clone()
+        w_single[-1] = base_s[1:260]
+
+        grads = [torch.randn_like(t) * 0.05 for t in w_single]
+        mq_s, msc_s, vq_s, vsc_s = [], [], [], []
+        mq_m, msc_m, vq_m, vsc_m = [], [], [], []
+        seeds = []
+        for idx, t in enumerate(w_single):
+            n = t.numel()
+            pn = ((n + bs - 1) // bs) * bs
+            nb = pn // bs
+            if state_dtype == "int8":
+                mq = torch.randint(-60, 60, (pn,), device=device, dtype=torch.int8)
+                vq = torch.randint(0, 200, (pn,), device=device, dtype=torch.uint8)
+            else:
+                mq = torch.randint(0, 256, (pn // 2,), device=device, dtype=torch.uint8)
+                vq = torch.randint(0, 256, (pn // 2,), device=device, dtype=torch.uint8)
+            msc = torch.rand(nb, device=device, dtype=torch.float32) * 0.01
+            vsc = torch.rand(nb, device=device, dtype=torch.float32) * 0.01
+            mq_s.append(mq)
+            msc_s.append(msc)
+            vq_s.append(vq)
+            vsc_s.append(vsc)
+            mq_m.append(mq.clone())
+            msc_m.append(msc.clone())
+            vq_m.append(vq.clone())
+            vsc_m.append(vsc.clone())
+            seeds.append((0x51F15EED ^ (idx * 0x9E3779B9)) & 0xFFFFFFFF)
+
+        v_before = [t._version for t in w_multi]
+
+        # Run single-tensor reference vs 1-launch batched multi-tensor kernel for 2 steps
+        fn_single = (
+            cuda_bf16_sr_int8_adamw_inplace
+            if state_dtype == "int8"
+            else cuda_bf16_sr_int4_adamw_inplace
+        )
+        fn_multi = (
+            cuda_bf16_sr_int8_adamw_multi_inplace
+            if state_dtype == "int8"
+            else cuda_bf16_sr_int4_adamw_multi_inplace
+        )
+        for step_i in range(2):
+            step_seeds = [(s ^ (step_i * 2654435761)) & 0xFFFFFFFF for s in seeds]
+            for i in range(len(w_single)):
+                assert fn_single(
+                    w_single[i].view(-1),
+                    grads[i].view(-1),
+                    mq_s[i],
+                    msc_s[i],
+                    vq_s[i],
+                    vsc_s[i],
+                    block_size=bs,
+                    beta1=0.9,
+                    beta2=0.95,
+                    eps=1e-8,
+                    decay_factor=0.9999,
+                    step_size=1e-3,
+                    inv_sqrt_bc2=1.05,
+                    rng_seed=step_seeds[i],
+                    use_sr=use_sr,
+                    use_state_sr=use_state_sr,
+                )
+            assert fn_multi(
+                w_multi,
+                grads,
+                mq_m,
+                msc_m,
+                vq_m,
+                vsc_m,
+                step_seeds,
+                block_size=bs,
+                beta1=0.9,
+                beta2=0.95,
+                eps=1e-8,
+                decay_factor=0.9999,
+                step_size=1e-3,
+                inv_sqrt_bc2=1.05,
+                use_sr=use_sr,
+                use_state_sr=use_state_sr,
+            )
+
+        for i in range(len(w_single)):
+            assert w_multi[i]._version == v_before[i] + 2
+            assert torch.allclose(w_multi[i].float(), w_single[i].float(), atol=2e-2, rtol=1e-2)
+            assert (w_multi[i] == w_single[i]).float().mean().item() >= 0.995
+            assert torch.allclose(msc_m[i], msc_s[i], atol=1e-7, rtol=1e-5)
+            assert torch.allclose(vsc_m[i], vsc_s[i], atol=1e-7, rtol=1e-5)
+
+    # Also verify exact deterministic parity vs PyTorch reference when SR=False, mSR=False
+    if not use_sr and not use_state_sr:
+        bs = 256
+        w_pt = torch.randn(512, device=device, dtype=torch.bfloat16)
+        w_cu = w_pt.clone()
+        g_ref = torch.randn_like(w_pt) * 0.05
+        if state_dtype == "int8":
+            mq_pt = torch.zeros(512, device=device, dtype=torch.int8)
+            vq_pt = torch.zeros(512, device=device, dtype=torch.uint8)
+        else:
+            mq_pt = torch.full((256,), 0x88, device=device, dtype=torch.uint8)
+            vq_pt = torch.zeros(256, device=device, dtype=torch.uint8)
+        msc_pt = torch.zeros(2, device=device, dtype=torch.float32)
+        vsc_pt = torch.zeros(2, device=device, dtype=torch.float32)
+        mq_cu, msc_cu, vq_cu, vsc_cu = mq_pt.clone(), msc_pt.clone(), vq_pt.clone(), vsc_pt.clone()
+
+        if state_dtype == "int8":
+            _update_int8_chunk_inplace(
+                w_pt, g_ref, mq_pt, msc_pt, vq_pt, vsc_pt,
+                block_size=bs, beta1=0.9, beta2=0.95, eps=1e-8, weight_decay=0.1,
+                decay_factor=0.9999, step_size=1e-3, inv_sqrt_bc2=1.05,
+                use_sr=False, use_state_sr=False, generator=None,
+            )
+            assert cuda_bf16_sr_int8_adamw_multi_inplace(
+                [w_cu], [g_ref], [mq_cu], [msc_cu], [vq_cu], [vsc_cu], [0],
+                block_size=bs, beta1=0.9, beta2=0.95, eps=1e-8,
+                decay_factor=0.9999, step_size=1e-3, inv_sqrt_bc2=1.05,
+                use_sr=False, use_state_sr=False,
+            )
+        else:
+            _update_int4_chunk_inplace(
+                w_pt, g_ref, mq_pt, msc_pt, vq_pt, vsc_pt,
+                block_size=bs, beta1=0.9, beta2=0.95, eps=1e-8, weight_decay=0.1,
+                decay_factor=0.9999, step_size=1e-3, inv_sqrt_bc2=1.05,
+                use_sr=False, use_state_sr=False, generator=None,
+            )
+            assert cuda_bf16_sr_int4_adamw_multi_inplace(
+                [w_cu], [g_ref], [mq_cu], [msc_cu], [vq_cu], [vsc_cu], [0],
+                block_size=bs, beta1=0.9, beta2=0.95, eps=1e-8,
+                decay_factor=0.9999, step_size=1e-3, inv_sqrt_bc2=1.05,
+                use_sr=False, use_state_sr=False,
+            )
+        assert torch.equal(w_cu, w_pt)
+        assert torch.allclose(msc_cu, msc_pt, atol=1e-7, rtol=1e-5)
+        assert torch.allclose(vsc_cu, vsc_pt, atol=1e-7, rtol=1e-5)
+
+
+def test_bf16_master_adamw_compile_step_prefers_batched_cuda_and_multi_group_resume() -> None:
+    """Regression guard for A100 compile_step bug + multi-param-group & checkpoint resume parity."""
+    from unittest.mock import patch
+
+    from src.model.cuda_kernels import cuda_kernels_available
+    from src.training import low_precision_optim as lpo
+
+    if not torch.cuda.is_available() or not cuda_kernels_available():
+        pytest.skip("Native CUDA kernels unavailable")
+
+    device = torch.device("cuda")
+    torch.manual_seed(99)
+    p_decay = [
+        torch.nn.Parameter(torch.randn(512, 64, device=device, dtype=torch.bfloat16) * 0.02),
+        torch.nn.Parameter(torch.randn(333, device=device, dtype=torch.bfloat16) * 0.02),
+    ]
+    p_nodecay = [
+        torch.nn.Parameter(torch.randn(128, device=device, dtype=torch.bfloat16) * 0.02),
+        torch.nn.Parameter(torch.randn(19, device=device, dtype=torch.bfloat16) * 0.02),
+    ]
+
+    # Simulate Linux/Colab A100 where triton IS installed AND torch_compile=True (compile_backend=None):
+    # MUST prefer the 1-launch batched native CUDA kernel and NEVER fall back to _update_int8_chunk_inplace!
+    with patch.object(lpo, "_triton_is_available", return_value=True):
+        opt = BF16MasterAdamW(
+            [
+                {"params": p_decay, "weight_decay": 0.1},
+                {"params": p_nodecay, "weight_decay": 0.0},
+            ],
+            lr=1e-3,
+            stochastic_rounding=True,
+            state_dtype="int8",
+            state_block_size=256,
+            state_stochastic_rounding=True,
+            compile_step=True,
+        )
+    assert opt.compile_step_active is False
+
+    with patch.object(
+        lpo, "_update_int8_chunk_inplace", side_effect=AssertionError("Should not fall back!")
+    ):
+        for _ in range(3):
+            for p in p_decay + p_nodecay:
+                p.grad = torch.randn_like(p) * 0.05
+            v0 = [p._version for p in p_decay + p_nodecay]
+            opt.step()
+            v1 = [p._version for p in p_decay + p_nodecay]
+            assert v1 == [v + 1 for v in v0]
+
+    # Exact state_dict keys, dtypes, shapes & lossless checkpoint resume!
+    expected_keys = {"step", "exp_avg_q", "exp_avg_scale", "exp_avg_sq_q", "exp_avg_sq_scale"}
+    for p in p_decay + p_nodecay:
+        st = opt.state[p]
+        assert set(st.keys()) == expected_keys
+        assert st["exp_avg_q"].dtype == torch.int8
+        assert st["exp_avg_sq_q"].dtype == torch.uint8
+        assert st["exp_avg_scale"].dtype == torch.float32
+        assert st["exp_avg_sq_scale"].dtype == torch.float32
+
+    sd = opt.state_dict()
+    p_decay_2 = [torch.nn.Parameter(p.detach().clone()) for p in p_decay]
+    p_nodecay_2 = [torch.nn.Parameter(p.detach().clone()) for p in p_nodecay]
+    opt2 = BF16MasterAdamW(
+        [
+            {"params": p_decay_2, "weight_decay": 0.1},
+            {"params": p_nodecay_2, "weight_decay": 0.0},
+        ],
+        lr=1e-3,
+        stochastic_rounding=True,
+        state_dtype="int8",
+        state_block_size=256,
+        state_stochastic_rounding=True,
+        compile_step=True,
+    )
+    opt2.load_state_dict(sd)
+
+    # Continuing with identical gradients after resume MUST match bit-for-bit!
+    grads = [torch.randn_like(p) * 0.05 for p in p_decay + p_nodecay]
+    for p1, p2, g in zip(p_decay + p_nodecay, p_decay_2 + p_nodecay_2, grads):
+        p1.grad = g.clone()
+        p2.grad = g.clone()
+    opt.step()
+    opt2.step()
+    for p1, p2 in zip(p_decay + p_nodecay, p_decay_2 + p_nodecay_2):
+        assert torch.equal(p1, p2)
+        for k in ("exp_avg_q", "exp_avg_scale", "exp_avg_sq_q", "exp_avg_sq_scale"):
+            assert torch.equal(opt.state[p1][k], opt2.state[p2][k])

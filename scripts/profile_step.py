@@ -40,6 +40,7 @@ from src.data.streaming import (
     load_qwen_tokenizer,
     open_streaming_text_source,
 )
+from src.model.chunked_ce import resolve_chunked_ce_chunk_size
 from src.model.dummy_model import DummyQwenHybridModel
 from src.training.low_precision_optim import BF16MasterAdamW, estimate_static_bytes_per_param
 from src.training.low_vram_modes import (
@@ -112,6 +113,8 @@ def _run_one_training_step(
     device: torch.device,
     eos_id_int: int,
     record_events: bool,
+    uses_cudagraphs: bool = False,
+    cache_compute_dtype: torch.dtype | None = None,
 ) -> dict[str, float]:
     """Execute one full training step (incl. grad_accum, clipping, optimizer & scheduler).
 
@@ -130,7 +133,7 @@ def _run_one_training_step(
     if isinstance(optimizer, (PureGPULOMOOptimizer, FP8E4M3MasterEngine)):
         optimizer.begin_step()
     if not cfg.training.in_backward_step:
-        optimizer.zero_grad(set_to_none=True)
+        optimizer.zero_grad(set_to_none=not uses_cudagraphs)
     for eng in cpu_engrams:
         eng.clear_pending_grads()
 
@@ -144,7 +147,25 @@ def _run_one_training_step(
     fwd_cpu_ms = 0.0
     bwd_cpu_ms = 0.0
 
+    if cfg.model.bitlinear.cache_quantized_weights:
+        if record_events and is_cuda:
+            ev_r0 = torch.cuda.Event(enable_timing=True)
+            ev_r1 = torch.cuda.Event(enable_timing=True)
+            ev_r0.record()
+        t_r0 = time.perf_counter()
+        raw_model.refresh_quantized_weight_cache(
+            compute_dtype=cache_compute_dtype,
+            enable_compiled_cache=True,
+        )
+        if record_events and is_cuda:
+            ev_r1.record()
+            fwd_pairs.append((ev_r0, ev_r1))
+        elif record_events:
+            fwd_cpu_ms += (time.perf_counter() - t_r0) * 1e3
+
     for _ in range(cfg.training.grad_accum_steps):
+        if uses_cudagraphs:
+            torch.compiler.cudagraph_mark_step_begin()
         # 1. Data / H2D
         if record_events and is_cuda:
             ev_d0 = torch.cuda.Event(enable_timing=True)
@@ -454,11 +475,36 @@ def run_profile(
     scheduler = _build_scheduler(optimizer, cfg)
 
     compile_desc = "off"
+    uses_cudagraphs = False
     if cfg.training.torch_compile:
-        if cfg.training.compile_mode == "regional":
+        cmode = cfg.training.compile_mode
+        if cmode == "regional":
             n_blks = raw_model.enable_regional_compile(dynamic=False)
             compile_desc = f"regional(blocks={n_blks}, dynamic=False)"
             model: nn.Module = raw_model
+        elif cmode == "regional_cudagraphs":
+            n_blks = raw_model.enable_regional_compile(dynamic=False, mode="reduce-overhead")
+            uses_cudagraphs = n_blks > 0 and is_cuda
+            compile_desc = f"regional_cudagraphs(blocks={n_blks}, mode=reduce-overhead, dynamic=False)"
+            model = raw_model
+        elif cmode == "max_autotune_no_cudagraphs":
+            n_blks = raw_model.enable_regional_compile(
+                dynamic=False, mode="max-autotune-no-cudagraphs"
+            )
+            compile_desc = f"max_autotune_no_cudagraphs(blocks={n_blks}, dynamic=False)"
+            model = raw_model
+        elif cmode == "reduce_overhead":
+            if cfg.model.backend == "mla":
+                model = torch.compile(
+                    raw_model, fullgraph=False, dynamic=False, mode="reduce-overhead"
+                )  # type: ignore[assignment]
+                uses_cudagraphs = is_cuda
+                compile_desc = "full_model_mla(mode=reduce-overhead, dynamic=False)"
+            else:
+                n_blks = raw_model.enable_regional_compile(dynamic=False, mode="reduce-overhead")
+                uses_cudagraphs = n_blks > 0 and is_cuda
+                compile_desc = f"regional_reduce_overhead(blocks={n_blks}, dynamic=False)"
+                model = raw_model
         elif cfg.model.backend == "mla":
             model = torch.compile(raw_model, fullgraph=False, dynamic=False)  # type: ignore[assignment]
             compile_desc = "full_model_mla(dynamic=False)"
@@ -468,6 +514,15 @@ def run_profile(
             model = raw_model
     else:
         model = raw_model
+
+    if uses_cudagraphs and not cfg.training.in_backward_step:
+        for param in raw_model.parameters():
+            if param.requires_grad and param.grad is None:
+                param.grad = torch.zeros_like(param)
+
+    cache_compute_dtype = (
+        cfg.precision.torch_autocast_dtype() if cfg.precision.use_autocast else expected_master
+    )
 
     prefetch_stream: PrefetchWindowStream | None = None
     if synthetic:
@@ -528,12 +583,28 @@ def run_profile(
         f"{static_bpp:.2f} B/P) | Opt={opt_tag} | LOMO={cfg.training.in_backward_step} | "
         f"CPUEngram={cfg.model.engram.offload_to_cpu}"
     )
+    if cfg.training.use_chunked_cross_entropy and cfg.training.chunked_ce_chunk_size == "auto":
+        ce_tokens = cfg.training.batch_size * (
+            (cfg.data.context_len + cfg.data.target_len - 1)
+            if cfg.data.train_on_context
+            else (cfg.data.target_len - 1)
+        )
+        resolved_ce_csz = resolve_chunked_ce_chunk_size(
+            "auto",
+            n_tokens=ce_tokens,
+            vocab_size=cfg.model.vocab_size,
+            device=device,
+            dtype=cache_compute_dtype,
+        )
+        chunked_ce_csz_label = f"auto->{resolved_ce_csz}"
+    else:
+        chunked_ce_csz_label = str(cfg.training.chunked_ce_chunk_size)
     print(
         f"[Profile] BS={cfg.training.batch_size} x GA={cfg.training.grad_accum_steps} | "
         f"Window={cfg.data.context_len}+{cfg.data.target_len} "
         f"(train_on_ctx={cfg.data.train_on_context}) | "
         f"GradCkpt={cfg.training.gradient_checkpointing}({len(ckpt_layers)}/{cfg.model.num_layers}) | "
-        f"LigerCE={liger_active} | ChunkedCE={cfg.training.use_chunked_cross_entropy} | "
+        f"LigerCE={liger_active} | ChunkedCE={cfg.training.use_chunked_cross_entropy}(csz={chunked_ce_csz_label}) | "
         f"Compile={compile_desc}"
     )
     print(
@@ -577,6 +648,8 @@ def run_profile(
                 device=device,
                 eos_id_int=eos_id_int,
                 record_events=False,
+                uses_cudagraphs=uses_cudagraphs,
+                cache_compute_dtype=cache_compute_dtype,
             )
             if w_idx == 1 or w_idx == warmup_steps:
                 _sync_device(device)
@@ -604,6 +677,8 @@ def run_profile(
                 device=device,
                 eos_id_int=eos_id_int,
                 record_events=True,
+                uses_cudagraphs=uses_cudagraphs,
+                cache_compute_dtype=cache_compute_dtype,
             )
             step_records.append(rec)
             print(

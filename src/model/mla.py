@@ -23,8 +23,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .bitlinear import RMSNorm
-from .triton_kernels import fused_rope_single
+from .bitlinear import RMSNorm, prequantize_shared_act
+from .triton_kernels import (
+    fused_mla_kv_assemble,
+    fused_mla_q_rope_transpose,
+    fused_rope_single,
+)
 
 # Compressed per-layer cache tuple: (c_kv: [B, L, kv_lora_rank], k_rope: [B, 1, L, qk_rope_head_dim])
 MLAKVCache: TypeAlias = tuple[torch.Tensor, torch.Tensor]
@@ -140,50 +144,85 @@ class MultiHeadLatentAttention(nn.Module):
         bsz, seq_len, _ = x.shape
         past_len = past_kv[0].shape[1] if past_kv is not None else 0
 
-        cos_step = cos[past_len : past_len + seq_len]
-        sin_step = sin[past_len : past_len + seq_len]
+        if past_len == 0 and cos.shape[0] == seq_len:
+            cos_step = cos
+            sin_step = sin
+        else:
+            cos_step = cos[past_len : past_len + seq_len]
+            sin_step = sin[past_len : past_len + seq_len]
 
-        # 1. Compressed Query -> (q_nope, q_rope)
-        c_q = self.q_norm(self.w_dq(x))
-        q_all = (
-            self.w_uq(c_q)
-            .view(bsz, seq_len, self.num_heads, self.qk_head_dim)
-            .transpose(1, 2)
+        # 0. Quantize shared normalized input `x` ONCE when w_dq & w_dkv skip input norm
+        shared_prequant = (
+            prequantize_shared_act(
+                x, eps=self.w_dq.eps, use_triton=self.w_dq.use_triton_kernels
+            )
+            if (
+                getattr(self.w_dq, "accepts_prequant_act", False)
+                and getattr(self.w_dkv, "accepts_prequant_act", False)
+                and self.w_dq.eps == self.w_dkv.eps
+                and self.w_dq.use_triton_kernels == self.w_dkv.use_triton_kernels
+            )
+            else None
         )
-        q_nope, q_rope_raw = torch.split(
-            q_all, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
+
+        # 1. Compressed Query -> fused (B, H, T, d_nope + d_rope)
+        dq_out = (
+            self.w_dq(x, prequant_act=shared_prequant)
+            if shared_prequant is not None
+            else self.w_dq(x)
         )
-        q_rope = apply_rope_1tensor(q_rope_raw, cos_step, sin_step)
-        q = torch.cat([q_nope, q_rope], dim=-1)  # (B, H, T, d_nope + d_rope)
+        if getattr(self.w_uq, "accepts_fused_in_norm", False) and dq_out.is_cuda:
+            q_proj_out = self.w_uq(dq_out, fused_in_norm=self.q_norm)
+        else:
+            c_q = self.q_norm(dq_out)
+            q_proj_out = self.w_uq(c_q)
+        q_raw = q_proj_out.view(bsz, seq_len, self.num_heads, self.qk_head_dim)
+        q = fused_mla_q_rope_transpose(
+            q_raw, cos_step, sin_step, self.qk_nope_head_dim, self.qk_rope_head_dim
+        )
 
         # 2. Compressed Latent KV + Decoupled Shared k_rope
-        c_kv_new = self.kv_norm(self.w_dkv(x))  # (B, T, kv_lora_rank)
+        dkv_out = (
+            self.w_dkv(x, prequant_act=shared_prequant)
+            if shared_prequant is not None
+            else self.w_dkv(x)
+        )
         if not torch.is_autocast_enabled() and self.w_kr.weight.dtype != x.dtype:
             k_rope_proj = F.linear(x, self.w_kr.weight.to(x.dtype))
         else:
             k_rope_proj = self.w_kr(x)
-        k_rope_raw = k_rope_proj.view(bsz, seq_len, 1, self.qk_rope_head_dim).transpose(1, 2)
+        # Single head dim=1 -> unsqueeze(1) gives contiguous (B, 1, T, d_rope) with zero transpose!
+        k_rope_raw = k_rope_proj.unsqueeze(1)
         k_rope_new = apply_rope_1tensor(k_rope_raw, cos_step, sin_step)  # (B, 1, T, d_rope)
 
-        if past_kv is not None:
-            c_kv = torch.cat([past_kv[0], c_kv_new], dim=1)
-            k_rope = torch.cat([past_kv[1], k_rope_new], dim=2)
-        else:
-            c_kv = c_kv_new
+        # 3. Up-project latent c_kv -> fused contiguous (k, v) (fusing kv_norm when uncached)
+        if past_kv is None and not use_cache:
             k_rope = k_rope_new
+            present_kv: MLAKVCache | None = None
+            kv_len = seq_len
+            if getattr(self.w_ukv, "accepts_fused_in_norm", False) and dkv_out.is_cuda:
+                kv_proj_out = self.w_ukv(dkv_out, fused_in_norm=self.kv_norm)
+            else:
+                c_kv = self.kv_norm(dkv_out)
+                kv_proj_out = self.w_ukv(c_kv)
+        else:
+            c_kv_new = self.kv_norm(dkv_out)  # (B, T, kv_lora_rank)
+            if past_kv is not None:
+                c_kv = torch.cat([past_kv[0], c_kv_new], dim=1)
+                k_rope = torch.cat([past_kv[1], k_rope_new], dim=2)
+            else:
+                c_kv = c_kv_new
+                k_rope = k_rope_new
+            present_kv = (c_kv, k_rope) if use_cache else None
+            kv_len = c_kv.shape[1]
+            kv_proj_out = self.w_ukv(c_kv)
 
-        present_kv: MLAKVCache | None = (c_kv, k_rope) if use_cache else None
-
-        # 3. Up-project latent c_kv -> per-head k_nope & v
-        kv_len = c_kv.shape[1]
-        kv_all = (
-            self.w_ukv(c_kv)
-            .view(bsz, kv_len, self.num_heads, self.qk_nope_head_dim + self.v_head_dim)
-            .transpose(1, 2)
+        kv_raw = kv_proj_out.view(
+            bsz, kv_len, self.num_heads, self.qk_nope_head_dim + self.v_head_dim
         )
-        k_nope, v = torch.split(kv_all, [self.qk_nope_head_dim, self.v_head_dim], dim=-1)
-        k_rope_expanded = k_rope.to(k_nope.dtype).expand(-1, self.num_heads, -1, -1)
-        k = torch.cat([k_nope, k_rope_expanded], dim=-1)  # (B, H, L_kv, d_nope + d_rope)
+        k, v = fused_mla_kv_assemble(
+            kv_raw, k_rope, self.qk_nope_head_dim, self.qk_rope_head_dim, self.v_head_dim
+        )
 
         # Ensure uniform dtype across (q, k, v) for native FlashAttention / Efficient SDPA
         if k.dtype != q.dtype:

@@ -36,7 +36,13 @@ ALLOWED_MAMBA_BACKENDS = {"pytorch_ssm", "mamba_ssm"}
 ALLOWED_MODEL_BACKENDS = {"hybrid_mamba", "mla"}
 ALLOWED_OPTIMIZERS = {"adamw", "adamw8bit", "adamw_fused"}
 ALLOWED_LR_SCHEDULES = {"cosine", "constant"}
-ALLOWED_COMPILE_MODES = {"default", "regional"}
+ALLOWED_COMPILE_MODES = {
+    "default",
+    "regional",
+    "reduce_overhead",
+    "regional_cudagraphs",
+    "max_autotune_no_cudagraphs",
+}
 MAX_SAVE_TOTAL_LIMIT = 2
 
 
@@ -226,7 +232,7 @@ class TrainLoopConfig:
     gradient_checkpointing_mode: str = "block"
     use_liger_cross_entropy: bool = False
     use_chunked_cross_entropy: bool = False
-    chunked_ce_chunk_size: int = 512
+    chunked_ce_chunk_size: int | str = 512
     torch_compile: bool = False
     compile_mode: str = "default"
     in_backward_step: bool = False
@@ -817,11 +823,28 @@ def parse_train_config(raw: dict[str, Any]) -> TrainExperimentConfig:
             "training.use_chunked_cross_entropy=true cannot both be enabled simultaneously."
         )
 
-    chunked_ce_chunk_size = int(t_raw.get("chunked_ce_chunk_size", 512))
-    if chunked_ce_chunk_size < 16:
+    raw_chunk_size = t_raw.get("chunked_ce_chunk_size", 512)
+    if isinstance(raw_chunk_size, bool):
         raise ConfigValidationError(
-            f"Invalid training.chunked_ce_chunk_size={chunked_ce_chunk_size}. Must be >= 16."
+            f"Invalid training.chunked_ce_chunk_size={raw_chunk_size!r}. Must be an integer >= 16 or 'auto'."
         )
+    if isinstance(raw_chunk_size, str):
+        if raw_chunk_size.strip().lower() != "auto":
+            raise ConfigValidationError(
+                f"Invalid training.chunked_ce_chunk_size={raw_chunk_size!r}. Must be an integer >= 16 or 'auto'."
+            )
+        chunked_ce_chunk_size: int | str = "auto"
+    else:
+        try:
+            chunked_ce_chunk_size = int(raw_chunk_size)
+        except (TypeError, ValueError) as exc:
+            raise ConfigValidationError(
+                f"Invalid training.chunked_ce_chunk_size={raw_chunk_size!r}. Must be an integer >= 16 or 'auto'."
+            ) from exc
+        if chunked_ce_chunk_size < 16:
+            raise ConfigValidationError(
+                f"Invalid training.chunked_ce_chunk_size={chunked_ce_chunk_size}. Must be >= 16 or 'auto'."
+            )
 
     compile_mode = str(t_raw.get("compile_mode", "default"))
     if compile_mode not in ALLOWED_COMPILE_MODES:

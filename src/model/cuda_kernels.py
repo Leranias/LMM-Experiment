@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import struct
 import subprocess
 from typing import Any
 
@@ -131,6 +132,30 @@ def _load_or_build_lib() -> ctypes.CDLL | None:
         lib.launch_bf16_sr_int4_adamw.argtypes = adam_args
         lib.launch_bf16_sr_int4_adamw.restype = ctypes.c_int
 
+        adam_multi_args = [
+            ctypes.c_void_p,   # static_dev_ptr
+            ctypes.c_void_p,   # static_host_ptr (optional, NULL when cached)
+            ctypes.c_void_p,   # dyn_dev_ptr
+            ctypes.c_void_p,   # dyn_host_ptr (optional pinned H2D)
+            ctypes.c_int,      # num_tensors
+            ctypes.c_int64,    # total_blocks
+            ctypes.c_int,      # block_size
+            ctypes.c_float,    # beta1
+            ctypes.c_float,    # beta2
+            ctypes.c_float,    # eps
+            ctypes.c_float,    # decay_factor
+            ctypes.c_float,    # step_size
+            ctypes.c_float,    # inv_sqrt_bc2
+            ctypes.c_int,      # use_sr
+            ctypes.c_int,      # use_state_sr
+            ctypes.c_void_p,   # stream_ptr
+        ]
+        lib.launch_bf16_sr_int8_adamw_multi.argtypes = adam_multi_args
+        lib.launch_bf16_sr_int8_adamw_multi.restype = ctypes.c_int
+
+        lib.launch_bf16_sr_int4_adamw_multi.argtypes = adam_multi_args
+        lib.launch_bf16_sr_int4_adamw_multi.restype = ctypes.c_int
+
         lib.launch_quant_act_int8_bf16.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
@@ -184,6 +209,238 @@ def _load_or_build_lib() -> ctypes.CDLL | None:
         ]
         lib.launch_dequant_fp8_e4m3_to_bf16.restype = ctypes.c_int
 
+        lib.launch_quant_ternary_scaled_bf16.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        lib.launch_quant_ternary_scaled_bf16.restype = ctypes.c_int
+
+        lib.launch_quant_act_int8_dequant_bf16.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_float,
+            ctypes.c_void_p,
+        ]
+        lib.launch_quant_act_int8_dequant_bf16.restype = ctypes.c_int
+
+        lib.launch_dequant_act_int8_bf16.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        lib.launch_dequant_act_int8_bf16.restype = ctypes.c_int
+
+        lib.launch_int32_dequant_bf16.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        lib.launch_int32_dequant_bf16.restype = ctypes.c_int
+
+        lib.launch_rope_single_bf16.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        lib.launch_rope_single_bf16.restype = ctypes.c_int
+
+        lib.launch_mla_q_rope_transpose_fwd_bf16.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        lib.launch_mla_q_rope_transpose_fwd_bf16.restype = ctypes.c_int
+
+        lib.launch_mla_q_rope_transpose_bwd_bf16.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_void_p,
+        ]
+        lib.launch_mla_q_rope_transpose_bwd_bf16.restype = ctypes.c_int
+
+        lib.launch_mla_kv_assemble_fwd_bf16.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_void_p,
+        ]
+        lib.launch_mla_kv_assemble_fwd_bf16.restype = ctypes.c_int
+
+        lib.launch_mla_kv_assemble_bwd_bf16.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_void_p,
+        ]
+        lib.launch_mla_kv_assemble_bwd_bf16.restype = ctypes.c_int
+
+        lib.launch_fused_ce_logits_bwd_bf16.argtypes = [
+            ctypes.c_void_p,   # logits_ptr ([C, V] BF16, modified in-place -> dlogits)
+            ctypes.c_void_p,   # labels_ptr ([C] int64)
+            ctypes.c_void_p,   # row_losses_ptr ([C] float32)
+            ctypes.c_void_p,   # inv_valid_ptr (scalar float32 device ptr)
+            ctypes.c_int,      # C
+            ctypes.c_int,      # V
+            ctypes.c_int64,    # ignore_index
+            ctypes.c_int,      # need_grad
+            ctypes.c_void_p,   # stream_ptr
+        ]
+        lib.launch_fused_ce_logits_bwd_bf16.restype = ctypes.c_int
+
+        lib.launch_swiglu_fwd_bf16.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.c_void_p,
+        ]
+        lib.launch_swiglu_fwd_bf16.restype = ctypes.c_int
+
+        lib.launch_swiglu_bwd_bf16.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.c_void_p,
+        ]
+        lib.launch_swiglu_bwd_bf16.restype = ctypes.c_int
+
+        lib.launch_rmsnorm_quant_int8_rstd_bf16.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_void_p,
+        ]
+        lib.launch_rmsnorm_quant_int8_rstd_bf16.restype = ctypes.c_int
+
+        lib.launch_rmsnorm_bwd_scaled_bf16.argtypes = [
+            ctypes.c_void_p,   # dx_raw
+            ctypes.c_void_p,   # sw_ptr
+            ctypes.c_void_p,   # x
+            ctypes.c_void_p,   # w
+            ctypes.c_void_p,   # rstd
+            ctypes.c_void_p,   # dx_out
+            ctypes.c_void_p,   # partial_dw
+            ctypes.c_void_p,   # dw_out
+            ctypes.c_int,      # M
+            ctypes.c_int,      # K
+            ctypes.c_int,      # num_groups
+            ctypes.c_int,      # need_dx
+            ctypes.c_int,      # need_dw
+            ctypes.c_int,      # dw_is_fp32
+            ctypes.c_void_p,   # stream
+        ]
+        lib.launch_rmsnorm_bwd_scaled_bf16.restype = ctypes.c_int
+
+        lib.launch_swiglu_rmsnorm_quant_int8_rstd_bf16.argtypes = [
+            ctypes.c_void_p,   # gate
+            ctypes.c_void_p,   # up
+            ctypes.c_void_p,   # w
+            ctypes.c_void_p,   # y_i8
+            ctypes.c_void_p,   # scales
+            ctypes.c_void_p,   # rstd
+            ctypes.c_int,      # M
+            ctypes.c_int,      # K
+            ctypes.c_float,    # norm_eps
+            ctypes.c_float,    # quant_eps
+            ctypes.c_void_p,   # stream
+        ]
+        lib.launch_swiglu_rmsnorm_quant_int8_rstd_bf16.restype = ctypes.c_int
+
+        lib.launch_swiglu_rmsnorm_bwd_scaled_bf16.argtypes = [
+            ctypes.c_void_p,   # dx_raw
+            ctypes.c_void_p,   # sw_ptr
+            ctypes.c_void_p,   # gate
+            ctypes.c_void_p,   # up
+            ctypes.c_void_p,   # w
+            ctypes.c_void_p,   # rstd
+            ctypes.c_void_p,   # dgate_out
+            ctypes.c_void_p,   # dup_out
+            ctypes.c_void_p,   # partial_dw
+            ctypes.c_void_p,   # dw_out
+            ctypes.c_int,      # M
+            ctypes.c_int,      # K
+            ctypes.c_int,      # num_groups
+            ctypes.c_int,      # need_dg
+            ctypes.c_int,      # need_du
+            ctypes.c_int,      # need_dw
+            ctypes.c_int,      # dw_is_fp32
+            ctypes.c_void_p,   # stream
+        ]
+        lib.launch_swiglu_rmsnorm_bwd_scaled_bf16.restype = ctypes.c_int
+
         _LIB = lib
     except Exception as exc:
         _BUILD_ERROR = f"Failed to load compiled CUDA kernel DLL: {exc}"
@@ -211,6 +468,210 @@ def _bump_tensor_version(t: torch.Tensor) -> None:
         inc([t])
     else:
         t.detach().reshape(-1)[:0].zero_()
+
+
+def _bump_tensor_versions(tensors: list[torch.Tensor]) -> None:
+    """Increment PyTorch's TensorImpl version counters for a batch of tensors in ONE C++ call."""
+    if not tensors:
+        return
+    inc = getattr(torch._C, "_increment_version", None)
+    if inc is not None:
+        inc(tensors)
+    else:
+        for t in tensors:
+            t.detach().reshape(-1)[:0].zero_()
+
+
+class MultiTensorAdamWWorkspace:
+    """Reusable pinned-host + GPU descriptor table cache for 1-launch multi-tensor CUDA AdamW.
+
+    Caches static per-tensor metadata (`block_offsets`, `w_ptrs`, `mq_ptrs`, `msc_ptrs`, `vq_ptrs`,
+    `vsc_ptrs`, `n_elems`) on GPU so steady-state optimizer steps upload ONLY dynamic `g_ptrs` and
+    `rng_seeds` (~12 B/tensor -> ~4-7 KB total) via a single async pinned H2D `cudaMemcpyAsync`.
+    Uses a small ring of pinned host buffers guarded by lightweight `torch.cuda.Event`s so back-to-back
+    async launches never overwrite in-flight DMA staging memory and never stall normal training steps.
+    """
+
+    def __init__(self, device: torch.device, ring_size: int = 4) -> None:
+        self.device = device
+        self._ring_size = max(2, int(ring_size))
+        self._ring_idx = 0
+        self._cap = 0
+
+        self._static_dev: torch.Tensor | None = None
+        self._static_host: torch.Tensor | None = None
+        self._static_mv: memoryview | None = None
+        self._static_event: torch.cuda.Event | None = None
+        self._static_recorded = False
+        self._static_sig: tuple[Any, ...] | None = None
+        self._total_blocks = 0
+
+        self._dyn_dev: torch.Tensor | None = None
+        self._dyn_hosts: list[torch.Tensor] = []
+        self._dyn_mvs: list[memoryview] = []
+        self._dyn_events: list[torch.cuda.Event] = []
+        self._dyn_recorded: list[bool] = []
+
+        self._pack_n = 0
+        self._pack_q: struct.Struct | None = None
+        self._pack_s64: struct.Struct | None = None
+        self._pack_s64_plus1: struct.Struct | None = None
+        self._pack_u32: struct.Struct | None = None
+
+    def _ensure_capacity(self, n: int) -> None:
+        if n <= self._cap:
+            return
+        if (
+            self._static_recorded
+            and self._static_event is not None
+            and not self._static_event.query()
+        ):
+            self._static_event.synchronize()
+        for rec, ev in zip(self._dyn_recorded, self._dyn_events):
+            if rec and not ev.query():
+                ev.synchronize()
+
+        new_cap = max(n, self._cap * 2, 64)
+        static_bytes = (7 * new_cap + 1) * 8
+        dyn_bytes = new_cap * 12
+
+        self._static_dev = torch.empty(static_bytes, device=self.device, dtype=torch.uint8)
+        self._static_host = torch.empty(
+            static_bytes, device="cpu", dtype=torch.uint8, pin_memory=True
+        )
+        self._static_mv = memoryview(
+            (ctypes.c_char * static_bytes).from_address(self._static_host.data_ptr())
+        )
+        self._static_event = torch.cuda.Event(enable_timing=False)
+        self._static_recorded = False
+        self._static_sig = None
+
+        self._dyn_dev = torch.empty(dyn_bytes, device=self.device, dtype=torch.uint8)
+        self._dyn_hosts = []
+        self._dyn_mvs = []
+        self._dyn_events = []
+        self._dyn_recorded = []
+        for _ in range(self._ring_size):
+            h = torch.empty(dyn_bytes, device="cpu", dtype=torch.uint8, pin_memory=True)
+            mv = memoryview((ctypes.c_char * dyn_bytes).from_address(h.data_ptr()))
+            self._dyn_hosts.append(h)
+            self._dyn_mvs.append(mv)
+            self._dyn_events.append(torch.cuda.Event(enable_timing=False))
+            self._dyn_recorded.append(False)
+
+        self._cap = new_cap
+        self._ring_idx = 0
+
+    def prepare(
+        self,
+        params: list[torch.Tensor],
+        grads: list[torch.Tensor],
+        m_qs: list[torch.Tensor],
+        m_scs: list[torch.Tensor],
+        v_qs: list[torch.Tensor],
+        v_scs: list[torch.Tensor],
+        rng_seeds: list[int],
+        block_size: int,
+    ) -> tuple[int, int, int, int, int, int]:
+        """Pack descriptor buffers and return `(static_dev, static_host, dyn_dev, dyn_host, total_blocks, slot)`."""
+        n = len(params)
+        self._ensure_capacity(n)
+        if n != self._pack_n:
+            self._pack_q = struct.Struct(f"<{n}Q")
+            self._pack_s64 = struct.Struct(f"<{n}q")
+            self._pack_s64_plus1 = struct.Struct(f"<{n + 1}q")
+            self._pack_u32 = struct.Struct(f"<{n}I")
+            self._pack_n = n
+
+        assert self._static_dev is not None
+        assert self._static_host is not None
+        assert self._static_mv is not None
+        assert self._dyn_dev is not None
+        assert self._pack_q is not None
+        assert self._pack_s64 is not None
+        assert self._pack_s64_plus1 is not None
+        assert self._pack_u32 is not None
+
+        w_ptrs = [t.data_ptr() for t in params]
+        mq_ptrs = [t.data_ptr() for t in m_qs]
+        msc_ptrs = [t.data_ptr() for t in m_scs]
+        vq_ptrs = [t.data_ptr() for t in v_qs]
+        vsc_ptrs = [t.data_ptr() for t in v_scs]
+        n_elems = [t.numel() for t in params]
+        sig = (block_size, w_ptrs, mq_ptrs, msc_ptrs, vq_ptrs, vsc_ptrs, n_elems)
+
+        if sig != self._static_sig:
+            if (
+                self._static_recorded
+                and self._static_event is not None
+                and not self._static_event.query()
+            ):
+                self._static_event.synchronize()
+            block_offsets = [0]
+            total = 0
+            bs_m1 = block_size - 1
+            for ne in n_elems:
+                total += (ne + bs_m1) // block_size
+                block_offsets.append(total)
+
+            mv = self._static_mv
+            off = 0
+            self._pack_s64_plus1.pack_into(mv, off, *block_offsets)
+            off += (n + 1) * 8
+            self._pack_q.pack_into(mv, off, *w_ptrs)
+            off += n * 8
+            self._pack_q.pack_into(mv, off, *mq_ptrs)
+            off += n * 8
+            self._pack_q.pack_into(mv, off, *msc_ptrs)
+            off += n * 8
+            self._pack_q.pack_into(mv, off, *vq_ptrs)
+            off += n * 8
+            self._pack_q.pack_into(mv, off, *vsc_ptrs)
+            off += n * 8
+            self._pack_s64.pack_into(mv, off, *n_elems)
+
+            self._total_blocks = total
+            self._static_sig = sig
+            static_host_ptr = self._static_host.data_ptr()
+        else:
+            static_host_ptr = 0
+
+        slot = self._ring_idx
+        self._ring_idx = (slot + 1) % self._ring_size
+        if self._dyn_recorded[slot] and not self._dyn_events[slot].query():
+            self._dyn_events[slot].synchronize()
+
+        g_ptrs = [g.data_ptr() for g in grads]
+        dyn_mv = self._dyn_mvs[slot]
+        self._pack_q.pack_into(dyn_mv, 0, *g_ptrs)
+        self._pack_u32.pack_into(dyn_mv, n * 8, *rng_seeds)
+
+        return (
+            self._static_dev.data_ptr(),
+            static_host_ptr,
+            self._dyn_dev.data_ptr(),
+            self._dyn_hosts[slot].data_ptr(),
+            self._total_blocks,
+            slot,
+        )
+
+    def mark_launched(self, stream: torch.cuda.Stream, slot: int, uploaded_static: bool) -> None:
+        self._dyn_events[slot].record(stream)
+        self._dyn_recorded[slot] = True
+        if uploaded_static and self._static_event is not None:
+            self._static_event.record(stream)
+            self._static_recorded = True
+
+
+_DEFAULT_MULTI_WORKSPACES: dict[torch.device, MultiTensorAdamWWorkspace] = {}
+
+
+def _get_default_multi_workspace(device: torch.device) -> MultiTensorAdamWWorkspace:
+    ws = _DEFAULT_MULTI_WORKSPACES.get(device)
+    if ws is None:
+        ws = MultiTensorAdamWWorkspace(device)
+        _DEFAULT_MULTI_WORKSPACES[device] = ws
+    return ws
 
 
 def cuda_bf16_sr_int8_adamw_inplace(
@@ -333,6 +794,186 @@ def cuda_bf16_sr_int4_adamw_inplace(
     if err != 0:
         raise RuntimeError(f"launch_bf16_sr_int4_adamw failed with CUDA error {err}")
     _bump_tensor_version(w)
+    return True
+
+
+def cuda_bf16_sr_int8_adamw_multi_inplace(
+    params: list[torch.Tensor],
+    grads: list[torch.Tensor],
+    m_qs: list[torch.Tensor],
+    m_scs: list[torch.Tensor],
+    v_qs: list[torch.Tensor],
+    v_scs: list[torch.Tensor],
+    rng_seeds: list[int],
+    *,
+    block_size: int,
+    beta1: float,
+    beta2: float,
+    eps: float,
+    decay_factor: float,
+    step_size: float,
+    inv_sqrt_bc2: float,
+    use_sr: bool,
+    use_state_sr: bool,
+    workspace: MultiTensorAdamWWorkspace | None = None,
+) -> bool:
+    """Launch 1-pass batched multi-tensor native CUDA BF16+SR+int8 AdamW in ONE kernel launch."""
+    if (
+        not params
+        or block_size < 32
+        or block_size > 1024
+        or (block_size & (block_size - 1)) != 0
+        or torch.compiler.is_compiling()
+    ):
+        return False
+    device = params[0].device
+    if device.type != "cuda":
+        return False
+    lib = _load_or_build_lib()
+    if lib is None:
+        return False
+
+    ws = workspace if workspace is not None else _get_default_multi_workspace(device)
+    static_dev_ptr, static_host_ptr, dyn_dev_ptr, dyn_host_ptr, total_blocks, slot = ws.prepare(
+        params, grads, m_qs, m_scs, v_qs, v_scs, rng_seeds, block_size
+    )
+    if total_blocks <= 0:
+        return True
+
+    stream_obj = torch.cuda.current_stream(device)
+    if device.index is not None and torch.cuda.current_device() != device.index:
+        with torch.cuda.device(device):
+            err = lib.launch_bf16_sr_int8_adamw_multi(
+                static_dev_ptr,
+                static_host_ptr,
+                dyn_dev_ptr,
+                dyn_host_ptr,
+                len(params),
+                total_blocks,
+                int(block_size),
+                float(beta1),
+                float(beta2),
+                float(eps),
+                float(decay_factor),
+                float(step_size),
+                float(inv_sqrt_bc2),
+                1 if use_sr else 0,
+                1 if use_state_sr else 0,
+                stream_obj.cuda_stream,
+            )
+    else:
+        err = lib.launch_bf16_sr_int8_adamw_multi(
+            static_dev_ptr,
+            static_host_ptr,
+            dyn_dev_ptr,
+            dyn_host_ptr,
+            len(params),
+            total_blocks,
+            int(block_size),
+            float(beta1),
+            float(beta2),
+            float(eps),
+            float(decay_factor),
+            float(step_size),
+            float(inv_sqrt_bc2),
+            1 if use_sr else 0,
+            1 if use_state_sr else 0,
+            stream_obj.cuda_stream,
+        )
+    if err != 0:
+        raise RuntimeError(f"launch_bf16_sr_int8_adamw_multi failed with CUDA error {err}")
+    ws.mark_launched(stream_obj, slot, uploaded_static=(static_host_ptr != 0))
+    _bump_tensor_versions(params)
+    return True
+
+
+def cuda_bf16_sr_int4_adamw_multi_inplace(
+    params: list[torch.Tensor],
+    grads: list[torch.Tensor],
+    m_qs: list[torch.Tensor],
+    m_scs: list[torch.Tensor],
+    v_qs: list[torch.Tensor],
+    v_scs: list[torch.Tensor],
+    rng_seeds: list[int],
+    *,
+    block_size: int,
+    beta1: float,
+    beta2: float,
+    eps: float,
+    decay_factor: float,
+    step_size: float,
+    inv_sqrt_bc2: float,
+    use_sr: bool,
+    use_state_sr: bool,
+    workspace: MultiTensorAdamWWorkspace | None = None,
+) -> bool:
+    """Launch 1-pass batched multi-tensor native CUDA BF16+SR+int4 AdamW in ONE kernel launch."""
+    if (
+        not params
+        or block_size < 64
+        or block_size > 2048
+        or (block_size & (block_size - 1)) != 0
+        or torch.compiler.is_compiling()
+    ):
+        return False
+    device = params[0].device
+    if device.type != "cuda":
+        return False
+    lib = _load_or_build_lib()
+    if lib is None:
+        return False
+
+    ws = workspace if workspace is not None else _get_default_multi_workspace(device)
+    static_dev_ptr, static_host_ptr, dyn_dev_ptr, dyn_host_ptr, total_blocks, slot = ws.prepare(
+        params, grads, m_qs, m_scs, v_qs, v_scs, rng_seeds, block_size
+    )
+    if total_blocks <= 0:
+        return True
+
+    stream_obj = torch.cuda.current_stream(device)
+    if device.index is not None and torch.cuda.current_device() != device.index:
+        with torch.cuda.device(device):
+            err = lib.launch_bf16_sr_int4_adamw_multi(
+                static_dev_ptr,
+                static_host_ptr,
+                dyn_dev_ptr,
+                dyn_host_ptr,
+                len(params),
+                total_blocks,
+                int(block_size),
+                float(beta1),
+                float(beta2),
+                float(eps),
+                float(decay_factor),
+                float(step_size),
+                float(inv_sqrt_bc2),
+                1 if use_sr else 0,
+                1 if use_state_sr else 0,
+                stream_obj.cuda_stream,
+            )
+    else:
+        err = lib.launch_bf16_sr_int4_adamw_multi(
+            static_dev_ptr,
+            static_host_ptr,
+            dyn_dev_ptr,
+            dyn_host_ptr,
+            len(params),
+            total_blocks,
+            int(block_size),
+            float(beta1),
+            float(beta2),
+            float(eps),
+            float(decay_factor),
+            float(step_size),
+            float(inv_sqrt_bc2),
+            1 if use_sr else 0,
+            1 if use_state_sr else 0,
+            stream_obj.cuda_stream,
+        )
+    if err != 0:
+        raise RuntimeError(f"launch_bf16_sr_int4_adamw_multi failed with CUDA error {err}")
+    ws.mark_launched(stream_obj, slot, uploaded_static=(static_host_ptr != 0))
+    _bump_tensor_versions(params)
     return True
 
 
@@ -480,3 +1121,771 @@ def cuda_dequant_fp8_e4m3_to_bf16(
     if err != 0:
         raise RuntimeError(f"launch_dequant_fp8_e4m3_to_bf16 failed with CUDA error {err}")
     return res
+
+
+
+def cuda_quant_ternary_scaled_bf16_inplace(
+    w: torch.Tensor,
+    sw: torch.Tensor,
+    out_w_scaled: torch.Tensor,
+    *,
+    out_w_i8: torch.Tensor | None = None,
+    is_binary: bool = False,
+) -> bool:
+    """1-pass native CUDA ternary/binary quant writing scaled BF16 (and optional int8) in-place."""
+    if (
+        not w.is_cuda
+        or w.dtype != torch.bfloat16
+        or out_w_scaled.dtype != torch.bfloat16
+        or not out_w_scaled.is_contiguous()
+        or (out_w_i8 is not None and (out_w_i8.dtype != torch.int8 or not out_w_i8.is_contiguous()))
+        or torch.compiler.is_compiling()
+    ):
+        return False
+    lib = _load_or_build_lib()
+    if lib is None:
+        return False
+    w_c = w if w.is_contiguous() else w.contiguous()
+    sw_c = sw if sw.is_contiguous() else sw.contiguous()
+    stream = torch.cuda.current_stream(w_c.device).cuda_stream
+    err = lib.launch_quant_ternary_scaled_bf16(
+        w_c.data_ptr(),
+        out_w_i8.data_ptr() if out_w_i8 is not None else 0,
+        out_w_scaled.data_ptr(),
+        sw_c.data_ptr(),
+        int(w_c.numel()),
+        1 if is_binary else 0,
+        stream,
+    )
+    if err != 0:
+        raise RuntimeError(f"launch_quant_ternary_scaled_bf16 failed with CUDA error {err}")
+    return True
+
+
+def cuda_quant_act_int8_dequant_bf16(
+    x_2d: torch.Tensor,
+    eps: float = 1e-5,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """1-pass native CUDA per-token absmax + int8 quant + BF16 dequant for [M, K] BF16."""
+    if (
+        not x_2d.is_cuda
+        or x_2d.dtype != torch.bfloat16
+        or x_2d.ndim != 2
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    lib = _load_or_build_lib()
+    if lib is None:
+        return None
+    x_c = x_2d if x_2d.is_contiguous() else x_2d.contiguous()
+    m, k = x_c.shape
+    y_i8 = torch.empty((m, k), device=x_c.device, dtype=torch.int8)
+    sx = torch.empty((m, 1), device=x_c.device, dtype=torch.float32)
+    x_q = torch.empty((m, k), device=x_c.device, dtype=torch.bfloat16)
+    stream = torch.cuda.current_stream(x_c.device).cuda_stream
+    err = lib.launch_quant_act_int8_dequant_bf16(
+        x_c.data_ptr(), y_i8.data_ptr(), sx.data_ptr(), x_q.data_ptr(), int(m), int(k), float(eps), stream
+    )
+    if err != 0:
+        raise RuntimeError(f"launch_quant_act_int8_dequant_bf16 failed with CUDA error {err}")
+    return y_i8, sx, x_q
+
+
+def cuda_dequant_act_int8_bf16(
+    x_i8: torch.Tensor,
+    sx: torch.Tensor,
+) -> torch.Tensor | None:
+    """1-pass native CUDA per-token int8 + FP32 scale -> BF16 dequantization."""
+    if (
+        not x_i8.is_cuda
+        or x_i8.dtype != torch.int8
+        or x_i8.ndim != 2
+        or sx.dtype != torch.float32
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    lib = _load_or_build_lib()
+    if lib is None:
+        return None
+    x_c = x_i8 if x_i8.is_contiguous() else x_i8.contiguous()
+    sx_c = sx if sx.is_contiguous() else sx.contiguous()
+    m, k = x_c.shape
+    out = torch.empty((m, k), device=x_c.device, dtype=torch.bfloat16)
+    stream = torch.cuda.current_stream(x_c.device).cuda_stream
+    err = lib.launch_dequant_act_int8_bf16(
+        x_c.data_ptr(), sx_c.data_ptr(), out.data_ptr(), int(m), int(k), stream
+    )
+    if err != 0:
+        raise RuntimeError(f"launch_dequant_act_int8_bf16 failed with CUDA error {err}")
+    return out
+
+
+def cuda_int32_dequant_bf16(
+    y_i32: torch.Tensor,
+    sx: torch.Tensor,
+    sw: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """1-pass native CUDA int32 GEMM epilogue: (y_i32 * sx * sw / 127.0 + opt_bias) -> BF16."""
+    if (
+        not y_i32.is_cuda
+        or y_i32.dtype != torch.int32
+        or y_i32.ndim != 2
+        or sx.dtype != torch.float32
+        or sw.dtype != torch.float32
+        or (bias is not None and bias.dtype != torch.bfloat16)
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    lib = _load_or_build_lib()
+    if lib is None:
+        return None
+    y_c = y_i32 if y_i32.is_contiguous() else y_i32.contiguous()
+    sx_c = sx if sx.is_contiguous() else sx.contiguous()
+    sw_c = sw if sw.is_contiguous() else sw.contiguous()
+    b_c = None if bias is None else (bias if bias.is_contiguous() else bias.contiguous())
+    m, n = y_c.shape
+    out = torch.empty((m, n), device=y_c.device, dtype=torch.bfloat16)
+    stream = torch.cuda.current_stream(y_c.device).cuda_stream
+    err = lib.launch_int32_dequant_bf16(
+        y_c.data_ptr(),
+        sx_c.data_ptr(),
+        sw_c.data_ptr(),
+        b_c.data_ptr() if b_c is not None else 0,
+        out.data_ptr(),
+        int(m),
+        int(n),
+        stream,
+    )
+    if err != 0:
+        raise RuntimeError(f"launch_int32_dequant_bf16 failed with CUDA error {err}")
+    return out
+
+
+def cuda_rope_single_bf16(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    is_backward: bool = False,
+) -> torch.Tensor | None:
+    """1-pass native CUDA RoPE on strided 4D (B, H, T, D) BF16 tensor (stride[-1] == 1)."""
+    if (
+        not x.is_cuda
+        or x.dtype != torch.bfloat16
+        or x.ndim != 4
+        or x.stride(3) != 1
+        or (x.shape[3] & 1) != 0
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    lib = _load_or_build_lib()
+    if lib is None:
+        return None
+    cos_c = cos if (cos.dtype == torch.bfloat16 and cos.is_contiguous()) else cos.to(torch.bfloat16).contiguous()
+    sin_c = sin if (sin.dtype == torch.bfloat16 and sin.is_contiguous()) else sin.to(torch.bfloat16).contiguous()
+    b, h, t, d = x.shape
+    out = torch.empty((b, h, t, d), device=x.device, dtype=torch.bfloat16)
+    stream = torch.cuda.current_stream(x.device).cuda_stream
+    err = lib.launch_rope_single_bf16(
+        x.data_ptr(),
+        cos_c.data_ptr(),
+        sin_c.data_ptr(),
+        out.data_ptr(),
+        int(b),
+        int(h),
+        int(t),
+        int(d),
+        int(x.stride(0)),
+        int(x.stride(1)),
+        int(x.stride(2)),
+        1 if is_backward else 0,
+        stream,
+    )
+    if err != 0:
+        raise RuntimeError(f"launch_rope_single_bf16 failed with CUDA error {err}")
+    return out
+
+
+def cuda_mla_q_rope_transpose_fwd_bf16(
+    q_raw: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    d_nope: int,
+    d_rope: int,
+) -> torch.Tensor | None:
+    """1-pass native CUDA MLA Q RoPE + transpose (B, T, H, d_nope+d_rope) -> (B, H, T, d_nope+d_rope)."""
+    if (
+        not q_raw.is_cuda
+        or q_raw.dtype != torch.bfloat16
+        or q_raw.ndim != 4
+        or not q_raw.is_contiguous()
+        or (d_rope & 1) != 0
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    lib = _load_or_build_lib()
+    if lib is None:
+        return None
+    cos_c = cos if (cos.dtype == torch.bfloat16 and cos.is_contiguous()) else cos.to(torch.bfloat16).contiguous()
+    sin_c = sin if (sin.dtype == torch.bfloat16 and sin.is_contiguous()) else sin.to(torch.bfloat16).contiguous()
+    b, t, h, d = q_raw.shape
+    out = torch.empty((b, h, t, d), device=q_raw.device, dtype=torch.bfloat16)
+    stream = torch.cuda.current_stream(q_raw.device).cuda_stream
+    err = lib.launch_mla_q_rope_transpose_fwd_bf16(
+        q_raw.data_ptr(),
+        cos_c.data_ptr(),
+        sin_c.data_ptr(),
+        out.data_ptr(),
+        int(b),
+        int(h),
+        int(t),
+        int(d_nope),
+        int(d_rope),
+        stream,
+    )
+    if err != 0:
+        raise RuntimeError(f"launch_mla_q_rope_transpose_fwd_bf16 failed with CUDA error {err}")
+    return out
+
+
+def cuda_mla_q_rope_transpose_bwd_bf16(
+    dq: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    d_nope: int,
+    d_rope: int,
+) -> torch.Tensor | None:
+    """1-pass native CUDA MLA Q inverse-RoPE + transpose (B, H, T, D) -> (B, T, H, D) contiguous."""
+    if (
+        not dq.is_cuda
+        or dq.dtype != torch.bfloat16
+        or dq.ndim != 4
+        or dq.stride(3) != 1
+        or (d_rope & 1) != 0
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    lib = _load_or_build_lib()
+    if lib is None:
+        return None
+    cos_c = cos if (cos.dtype == torch.bfloat16 and cos.is_contiguous()) else cos.to(torch.bfloat16).contiguous()
+    sin_c = sin if (sin.dtype == torch.bfloat16 and sin.is_contiguous()) else sin.to(torch.bfloat16).contiguous()
+    b, h, t, d = dq.shape
+    out = torch.empty((b, t, h, d), device=dq.device, dtype=torch.bfloat16)
+    stream = torch.cuda.current_stream(dq.device).cuda_stream
+    err = lib.launch_mla_q_rope_transpose_bwd_bf16(
+        dq.data_ptr(),
+        cos_c.data_ptr(),
+        sin_c.data_ptr(),
+        out.data_ptr(),
+        int(b),
+        int(h),
+        int(t),
+        int(d_nope),
+        int(d_rope),
+        int(dq.stride(0)),
+        int(dq.stride(1)),
+        int(dq.stride(2)),
+        stream,
+    )
+    if err != 0:
+        raise RuntimeError(f"launch_mla_q_rope_transpose_bwd_bf16 failed with CUDA error {err}")
+    return out
+
+
+def cuda_mla_kv_assemble_fwd_bf16(
+    kv_raw: torch.Tensor,
+    k_rope: torch.Tensor,
+    d_nope: int,
+    d_rope: int,
+    d_v: int,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """1-pass native CUDA MLA KV assemble (B, L, H, d_nope+d_v) + (B, 1, L, d_rope) -> (k, v)."""
+    if (
+        not kv_raw.is_cuda
+        or kv_raw.dtype != torch.bfloat16
+        or k_rope.dtype != torch.bfloat16
+        or kv_raw.ndim != 4
+        or k_rope.ndim != 4
+        or not kv_raw.is_contiguous()
+        or k_rope.stride(3) != 1
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    lib = _load_or_build_lib()
+    if lib is None:
+        return None
+    b, l_kv, h, _ = kv_raw.shape
+    k_out = torch.empty((b, h, l_kv, d_nope + d_rope), device=kv_raw.device, dtype=torch.bfloat16)
+    v_out = torch.empty((b, h, l_kv, d_v), device=kv_raw.device, dtype=torch.bfloat16)
+    stream = torch.cuda.current_stream(kv_raw.device).cuda_stream
+    err = lib.launch_mla_kv_assemble_fwd_bf16(
+        kv_raw.data_ptr(),
+        k_rope.data_ptr(),
+        k_out.data_ptr(),
+        v_out.data_ptr(),
+        int(b),
+        int(h),
+        int(l_kv),
+        int(d_nope),
+        int(d_rope),
+        int(d_v),
+        int(k_rope.stride(0)),
+        int(k_rope.stride(2)),
+        stream,
+    )
+    if err != 0:
+        raise RuntimeError(f"launch_mla_kv_assemble_fwd_bf16 failed with CUDA error {err}")
+    return k_out, v_out
+
+
+def cuda_mla_kv_assemble_bwd_bf16(
+    dk: torch.Tensor,
+    dv: torch.Tensor,
+    d_nope: int,
+    d_v: int,
+) -> torch.Tensor | None:
+    """1-pass native CUDA MLA KV backward: (dk, dv) [strided 4D] -> dkv_raw (B, L, H, d_nope+d_v)."""
+    if (
+        not dk.is_cuda
+        or dk.dtype != torch.bfloat16
+        or dv.dtype != torch.bfloat16
+        or dk.ndim != 4
+        or dv.ndim != 4
+        or dk.stride(3) != 1
+        or dv.stride(3) != 1
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    lib = _load_or_build_lib()
+    if lib is None:
+        return None
+    b, h, l_kv, _ = dk.shape
+    dkv_raw = torch.empty((b, l_kv, h, d_nope + d_v), device=dk.device, dtype=torch.bfloat16)
+    stream = torch.cuda.current_stream(dk.device).cuda_stream
+    err = lib.launch_mla_kv_assemble_bwd_bf16(
+        dk.data_ptr(),
+        dv.data_ptr(),
+        dkv_raw.data_ptr(),
+        int(b),
+        int(h),
+        int(l_kv),
+        int(d_nope),
+        int(d_v),
+        int(dk.stride(0)),
+        int(dk.stride(1)),
+        int(dk.stride(2)),
+        int(dv.stride(0)),
+        int(dv.stride(1)),
+        int(dv.stride(2)),
+        stream,
+    )
+    if err != 0:
+        raise RuntimeError(f"launch_mla_kv_assemble_bwd_bf16 failed with CUDA error {err}")
+    return dkv_raw
+
+
+
+def cuda_fused_ce_logits_bwd_bf16(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    row_losses: torch.Tensor,
+    inv_valid: torch.Tensor,
+    *,
+    ignore_index: int = -100,
+    need_grad: bool = True,
+) -> bool:
+    """1-pass native CUDA online-LSE CE fwd + in-place BF16 dlogits bwd on contiguous `[C, V]` BF16 logits.
+
+    Computes exact FP32 per-row NLL into `row_losses` (`[C]` float32; 0.0 for ignored rows) and,
+    when `need_grad=True`, overwrites `logits` IN-PLACE with BF16 `(softmax - one_hot) * inv_valid`
+    (or 0.0 for ignored rows), eliminating the `[C, V]` FP32 allocation and all 6 eager HBM passes.
+    Returns False if native CUDA kernel is unavailable or inputs are ineligible.
+    """
+    if (
+        not logits.is_cuda
+        or logits.dtype != torch.bfloat16
+        or logits.ndim != 2
+        or not logits.is_contiguous()
+        or not labels.is_cuda
+        or labels.dtype != torch.long
+        or not labels.is_contiguous()
+        or not row_losses.is_cuda
+        or row_losses.dtype != torch.float32
+        or not row_losses.is_contiguous()
+        or not inv_valid.is_cuda
+        or inv_valid.dtype != torch.float32
+        or not inv_valid.is_contiguous()
+        or torch.compiler.is_compiling()
+    ):
+        return False
+    lib = _load_or_build_lib()
+    if lib is None:
+        return False
+    c_rows, vocab_size = int(logits.shape[0]), int(logits.shape[1])
+    if c_rows == 0 or vocab_size == 0:
+        return True
+    stream = torch.cuda.current_stream(logits.device).cuda_stream
+    err = lib.launch_fused_ce_logits_bwd_bf16(
+        logits.data_ptr(),
+        labels.data_ptr(),
+        row_losses.data_ptr(),
+        inv_valid.data_ptr(),
+        c_rows,
+        vocab_size,
+        int(ignore_index),
+        1 if need_grad else 0,
+        stream,
+    )
+    if err != 0:
+        raise RuntimeError(f"launch_fused_ce_logits_bwd_bf16 failed with CUDA error {err}")
+    return True
+
+
+
+_SM_COUNT_CACHE: dict[int, int] = {}
+
+
+def _get_sm_count(device: torch.device) -> int:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    sm = _SM_COUNT_CACHE.get(idx)
+    if sm is None:
+        sm = int(torch.cuda.get_device_properties(idx).multi_processor_count)
+        _SM_COUNT_CACHE[idx] = sm
+    return sm
+
+
+def cuda_swiglu_fwd_bf16(
+    gate: torch.Tensor,
+    up: torch.Tensor,
+) -> torch.Tensor | None:
+    """128-bit vectorized native CUDA SwiGLU forward `silu(gate) * up` for BF16 CUDA tensors."""
+    if (
+        not gate.is_cuda
+        or not up.is_cuda
+        or gate.dtype != torch.bfloat16
+        or up.dtype != torch.bfloat16
+        or gate.shape != up.shape
+        or gate.numel() == 0
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    lib = _load_or_build_lib()
+    if lib is None:
+        return None
+    g_c = gate.contiguous()
+    u_c = up.contiguous()
+    out = torch.empty_like(g_c)
+    stream = torch.cuda.current_stream(g_c.device).cuda_stream
+    err = lib.launch_swiglu_fwd_bf16(
+        g_c.data_ptr(), u_c.data_ptr(), out.data_ptr(), int(g_c.numel()), stream
+    )
+    if err != 0:
+        raise RuntimeError(f"launch_swiglu_fwd_bf16 failed with CUDA error {err}")
+    return out
+
+
+def cuda_swiglu_bwd_bf16(
+    dy: torch.Tensor,
+    gate: torch.Tensor,
+    up: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """128-bit vectorized native CUDA SwiGLU backward for BF16 CUDA tensors."""
+    if (
+        not dy.is_cuda
+        or not gate.is_cuda
+        or not up.is_cuda
+        or gate.dtype != torch.bfloat16
+        or up.dtype != torch.bfloat16
+        or gate.shape != up.shape
+        or dy.shape != gate.shape
+        or gate.numel() == 0
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    lib = _load_or_build_lib()
+    if lib is None:
+        return None
+    dy_c = (dy if dy.dtype == torch.bfloat16 else dy.to(torch.bfloat16)).contiguous()
+    g_c = gate.contiguous()
+    u_c = up.contiguous()
+    dgate = torch.empty_like(g_c)
+    dup = torch.empty_like(u_c)
+    stream = torch.cuda.current_stream(g_c.device).cuda_stream
+    err = lib.launch_swiglu_bwd_bf16(
+        dy_c.data_ptr(),
+        g_c.data_ptr(),
+        u_c.data_ptr(),
+        dgate.data_ptr(),
+        dup.data_ptr(),
+        int(g_c.numel()),
+        stream,
+    )
+    if err != 0:
+        raise RuntimeError(f"launch_swiglu_bwd_bf16 failed with CUDA error {err}")
+    return dgate, dup
+
+
+def cuda_rmsnorm_quant_int8_rstd_bf16(
+    x_2d: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float = 1e-5,
+    quant_eps: float = 1e-5,
+    *,
+    return_rstd: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None:
+    """1-pass vectorized native CUDA RMSNorm + symmetric INT8 activation quant (+ optional rstd)."""
+    if (
+        not x_2d.is_cuda
+        or not norm_weight.is_cuda
+        or x_2d.dtype != torch.bfloat16
+        or x_2d.ndim != 2
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    lib = _load_or_build_lib()
+    if lib is None:
+        return None
+    x_c = x_2d.contiguous()
+    w_c = (norm_weight if norm_weight.dtype == torch.bfloat16 else norm_weight.to(torch.bfloat16)).contiguous()
+    m, k = x_c.shape
+    y_i8 = torch.empty((m, k), device=x_c.device, dtype=torch.int8)
+    sx = torch.empty((m, 1), device=x_c.device, dtype=torch.float32)
+    rstd = torch.empty((m, 1), device=x_c.device, dtype=torch.float32) if return_rstd else None
+    stream = torch.cuda.current_stream(x_c.device).cuda_stream
+    err = lib.launch_rmsnorm_quant_int8_rstd_bf16(
+        x_c.data_ptr(),
+        w_c.data_ptr(),
+        y_i8.data_ptr(),
+        sx.data_ptr(),
+        rstd.data_ptr() if rstd is not None else 0,
+        int(m),
+        int(k),
+        float(norm_eps),
+        float(quant_eps),
+        stream,
+    )
+    if err != 0:
+        raise RuntimeError(f"launch_rmsnorm_quant_int8_rstd_bf16 failed with CUDA error {err}")
+    return y_i8, sx, rstd
+
+
+def cuda_rmsnorm_bwd_scaled_bf16(
+    dx_raw_2d: torch.Tensor,
+    sw: torch.Tensor | None,
+    x_2d: torch.Tensor,
+    norm_weight: torch.Tensor,
+    rstd: torch.Tensor,
+    *,
+    need_dx: bool = True,
+    need_dw: bool = True,
+    dw_dtype: torch.dtype = torch.bfloat16,
+) -> tuple[torch.Tensor | None, torch.Tensor | None] | None:
+    """1-pass persistent-CTA vectorized CUDA RMSNorm backward with fused scalar `* sw`."""
+    if (
+        not dx_raw_2d.is_cuda
+        or not x_2d.is_cuda
+        or dx_raw_2d.dtype != torch.bfloat16
+        or x_2d.dtype != torch.bfloat16
+        or dx_raw_2d.ndim != 2
+        or x_2d.shape != dx_raw_2d.shape
+        or dw_dtype not in (torch.bfloat16, torch.float32)
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    m, k = x_2d.shape
+    if m == 0 or k == 0 or (k & 7) != 0 or k > 8192:
+        return None
+    lib = _load_or_build_lib()
+    if lib is None:
+        return None
+    dx_raw_c = dx_raw_2d.contiguous()
+    x_c = x_2d.contiguous()
+    w_c = (norm_weight if norm_weight.dtype == torch.bfloat16 else norm_weight.to(torch.bfloat16)).contiguous()
+    rstd_c = (rstd if rstd.dtype == torch.float32 else rstd.to(torch.float32)).contiguous()
+    sw_c = (sw if sw.dtype == torch.float32 else sw.to(torch.float32)).contiguous() if sw is not None else None
+
+    if (
+        (dx_raw_c.data_ptr() & 15) != 0
+        or (x_c.data_ptr() & 15) != 0
+        or (w_c.data_ptr() & 15) != 0
+    ):
+        return None
+
+    sm_count = _get_sm_count(x_c.device)
+    if k <= 512:
+        target_groups = min(m, max(sm_count * 8, 64), 512)
+    elif k <= 2048:
+        target_groups = min(m, max(sm_count * 4, 64), 256)
+    else:
+        target_groups = min(m, max(sm_count * 2, 56), 224)
+
+    dx_out = torch.empty_like(x_c) if need_dx else None
+    partial_dw = (
+        torch.empty((target_groups, k), device=x_c.device, dtype=torch.float32) if need_dw else None
+    )
+    dw_out = torch.empty((k,), device=x_c.device, dtype=dw_dtype) if need_dw else None
+    stream = torch.cuda.current_stream(x_c.device).cuda_stream
+
+    err = lib.launch_rmsnorm_bwd_scaled_bf16(
+        dx_raw_c.data_ptr(),
+        sw_c.data_ptr() if sw_c is not None else 0,
+        x_c.data_ptr(),
+        w_c.data_ptr(),
+        rstd_c.data_ptr(),
+        dx_out.data_ptr() if dx_out is not None else 0,
+        partial_dw.data_ptr() if partial_dw is not None else 0,
+        dw_out.data_ptr() if dw_out is not None else 0,
+        int(m),
+        int(k),
+        int(target_groups),
+        1 if need_dx else 0,
+        1 if need_dw else 0,
+        1 if dw_dtype == torch.float32 else 0,
+        stream,
+    )
+    if err != 0:
+        raise RuntimeError(f"launch_rmsnorm_bwd_scaled_bf16 failed with CUDA error {err}")
+    return dx_out, dw_out
+
+
+def cuda_swiglu_rmsnorm_quant_int8_rstd_bf16(
+    gate_2d: torch.Tensor,
+    up_2d: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float = 1e-5,
+    quant_eps: float = 1e-5,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """1-pass vectorized native CUDA SwiGLU + RMSNorm + INT8 activation quant + rstd."""
+    if (
+        not gate_2d.is_cuda
+        or not up_2d.is_cuda
+        or not norm_weight.is_cuda
+        or gate_2d.dtype != torch.bfloat16
+        or up_2d.dtype != torch.bfloat16
+        or gate_2d.ndim != 2
+        or up_2d.shape != gate_2d.shape
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    m, k = gate_2d.shape
+    if m == 0 or k == 0 or (k & 7) != 0 or k > 8192:
+        return None
+    lib = _load_or_build_lib()
+    if lib is None:
+        return None
+    g_c = gate_2d.contiguous()
+    u_c = up_2d.contiguous()
+    w_c = (norm_weight if norm_weight.dtype == torch.bfloat16 else norm_weight.to(torch.bfloat16)).contiguous()
+    if (g_c.data_ptr() & 15) != 0 or (u_c.data_ptr() & 15) != 0 or (w_c.data_ptr() & 15) != 0:
+        return None
+    y_i8 = torch.empty((m, k), device=g_c.device, dtype=torch.int8)
+    sx = torch.empty((m, 1), device=g_c.device, dtype=torch.float32)
+    rstd = torch.empty((m, 1), device=g_c.device, dtype=torch.float32)
+    stream = torch.cuda.current_stream(g_c.device).cuda_stream
+    err = lib.launch_swiglu_rmsnorm_quant_int8_rstd_bf16(
+        g_c.data_ptr(),
+        u_c.data_ptr(),
+        w_c.data_ptr(),
+        y_i8.data_ptr(),
+        sx.data_ptr(),
+        rstd.data_ptr(),
+        int(m),
+        int(k),
+        float(norm_eps),
+        float(quant_eps),
+        stream,
+    )
+    if err != 0:
+        raise RuntimeError(f"launch_swiglu_rmsnorm_quant_int8_rstd_bf16 failed with CUDA error {err}")
+    return y_i8, sx, rstd
+
+
+def cuda_swiglu_rmsnorm_bwd_scaled_bf16(
+    dx_raw_2d: torch.Tensor,
+    sw: torch.Tensor | None,
+    gate_2d: torch.Tensor,
+    up_2d: torch.Tensor,
+    norm_weight: torch.Tensor,
+    rstd: torch.Tensor,
+    *,
+    need_dg: bool = True,
+    need_du: bool = True,
+    need_dw: bool = True,
+    dw_dtype: torch.dtype = torch.bfloat16,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None] | None:
+    """1-pass persistent-CTA vectorized CUDA fused Scaled-RMSNorm + SwiGLU backward."""
+    if (
+        not dx_raw_2d.is_cuda
+        or not gate_2d.is_cuda
+        or not up_2d.is_cuda
+        or dx_raw_2d.dtype != torch.bfloat16
+        or gate_2d.dtype != torch.bfloat16
+        or up_2d.dtype != torch.bfloat16
+        or dx_raw_2d.ndim != 2
+        or gate_2d.shape != dx_raw_2d.shape
+        or up_2d.shape != dx_raw_2d.shape
+        or dw_dtype not in (torch.bfloat16, torch.float32)
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    m, k = gate_2d.shape
+    if m == 0 or k == 0 or (k & 7) != 0 or k > 8192:
+        return None
+    lib = _load_or_build_lib()
+    if lib is None:
+        return None
+    gr_c = dx_raw_2d.contiguous()
+    g_c = gate_2d.contiguous()
+    u_c = up_2d.contiguous()
+    w_c = (norm_weight if norm_weight.dtype == torch.bfloat16 else norm_weight.to(torch.bfloat16)).contiguous()
+    rstd_c = (rstd if rstd.dtype == torch.float32 else rstd.to(torch.float32)).contiguous()
+    sw_c = (sw if sw.dtype == torch.float32 else sw.to(torch.float32)).contiguous() if sw is not None else None
+    if (
+        (gr_c.data_ptr() & 15) != 0
+        or (g_c.data_ptr() & 15) != 0
+        or (u_c.data_ptr() & 15) != 0
+        or (w_c.data_ptr() & 15) != 0
+    ):
+        return None
+
+    sm_count = _get_sm_count(g_c.device)
+    if k <= 512:
+        target_groups = min(m, max(sm_count * 8, 64), 512)
+    elif k <= 2048:
+        target_groups = min(m, max(sm_count * 4, 64), 256)
+    else:
+        target_groups = min(m, max(sm_count * 2, 56), 224)
+
+    dg_out = torch.empty_like(g_c) if need_dg else None
+    du_out = torch.empty_like(u_c) if need_du else None
+    partial_dw = (
+        torch.empty((target_groups, k), device=g_c.device, dtype=torch.float32) if need_dw else None
+    )
+    dw_out = torch.empty((k,), device=g_c.device, dtype=dw_dtype) if need_dw else None
+    stream = torch.cuda.current_stream(g_c.device).cuda_stream
+
+    err = lib.launch_swiglu_rmsnorm_bwd_scaled_bf16(
+        gr_c.data_ptr(),
+        sw_c.data_ptr() if sw_c is not None else 0,
+        g_c.data_ptr(),
+        u_c.data_ptr(),
+        w_c.data_ptr(),
+        rstd_c.data_ptr(),
+        dg_out.data_ptr() if dg_out is not None else 0,
+        du_out.data_ptr() if du_out is not None else 0,
+        partial_dw.data_ptr() if partial_dw is not None else 0,
+        dw_out.data_ptr() if dw_out is not None else 0,
+        int(m),
+        int(k),
+        int(target_groups),
+        1 if need_dg else 0,
+        1 if need_du else 0,
+        1 if need_dw else 0,
+        1 if dw_dtype == torch.float32 else 0,
+        stream,
+    )
+    if err != 0:
+        raise RuntimeError(f"launch_swiglu_rmsnorm_bwd_scaled_bf16 failed with CUDA error {err}")
+    return dg_out, du_out, dw_out

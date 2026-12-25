@@ -25,8 +25,12 @@ from typing import Any, Literal
 import torch
 
 from src.model.cuda_kernels import (
+    MultiTensorAdamWWorkspace,
     cuda_bf16_sr_int4_adamw_inplace,
+    cuda_bf16_sr_int4_adamw_multi_inplace,
     cuda_bf16_sr_int8_adamw_inplace,
+    cuda_bf16_sr_int8_adamw_multi_inplace,
+    cuda_kernels_available,
 )
 from src.model.triton_kernels import run_triton_bf16_sr_int8_adamw_chunk
 
@@ -508,13 +512,23 @@ class BF16MasterAdamW(torch.optim.Optimizer):
         self.bucket_max_elems = (int(bucket_max_elems) // self.state_block_size) * self.state_block_size
         self._sr_seed = sr_seed
         self._generators: dict[torch.device, torch.Generator] = {}
+        self._multi_tensor_workspaces: dict[
+            tuple[int, torch.device, str, int], MultiTensorAdamWWorkspace
+        ] = {}
 
-        # Optional fullgraph dynamic-shape torch.compile fusion on pure functional _compute_int8_chunk
+        # Optional fullgraph dynamic-shape torch.compile fusion on pure functional _compute_int8_chunk.
+        # When an explicit `compile_backend` is passed (e.g. unit tests with "aot_eager"), honor the
+        # compiled chunk path. Otherwise (`compile_backend is None`), prefer the 1-launch batched
+        # native CUDA kernel whenever CUDA kernels are available rather than falling back to the
+        # bucketed `_foreach_copy_` path.
         self.compile_step_requested = bool(compile_step)
+        self._force_compiled_step = bool(compile_step and compile_backend is not None)
         self.compile_step_active = False
         self._compiled_compute_fn: Any | None = None
         if self.compile_step_requested and self.state_dtype_name == "int8" and sr_seed is None:
-            can_compile = (compile_backend is not None) or _triton_is_available()
+            can_compile = (compile_backend is not None) or (
+                _triton_is_available() and not cuda_kernels_available()
+            )
             if can_compile:
                 compile_kwargs: dict[str, Any] = {"fullgraph": True, "dynamic": True}
                 if compile_backend is not None:
@@ -579,19 +593,21 @@ class BF16MasterAdamW(torch.optim.Optimizer):
                     if self.state_dtype_name == "int8" and sk in int8_expected_dtypes:
                         self.state[p][sk] = sv.to(
                             device=p.device, dtype=int8_expected_dtypes[sk]
-                        )
+                        ).contiguous()
                     elif self.state_dtype_name == "int4" and sk in int4_expected_dtypes:
                         self.state[p][sk] = sv.to(
                             device=p.device, dtype=int4_expected_dtypes[sk]
-                        )
+                        ).contiguous()
                     elif sv.is_floating_point():
                         self.state[p][sk] = sv.to(
                             device=p.device, dtype=self.state_torch_dtype
                         )
+        self._multi_tensor_workspaces.clear()
 
     def _step_int8_group(
         self,
         group: dict[str, Any],
+        group_idx: int = 0,
     ) -> None:
         lr = float(group["lr"])
         beta1, beta2 = group["betas"]
@@ -617,10 +633,10 @@ class BF16MasterAdamW(torch.optim.Optimizer):
                 raise RuntimeError("BF16MasterAdamW does not support sparse gradients.")
 
             state = self.state[p]
-            n = p.numel()
-            padded_n = ((n + bs - 1) // bs) * bs
-            num_blocks = padded_n // bs
             if len(state) == 0:
+                n = p.numel()
+                padded_n = ((n + bs - 1) // bs) * bs
+                num_blocks = padded_n // bs
                 state["step"] = 0
                 state["exp_avg_q"] = torch.zeros(padded_n, device=p.device, dtype=torch.int8)
                 state["exp_avg_scale"] = torch.zeros(num_blocks, device=p.device, dtype=torch.float32)
@@ -638,26 +654,104 @@ class BF16MasterAdamW(torch.optim.Optimizer):
             bias_correction2 = 1.0 - (beta2**step_val)
             step_size = lr / bias_correction1
             inv_sqrt_bc2 = 1.0 / math.sqrt(bias_correction2)
-            gen = self._get_generator(device) if (use_sr or use_state_sr) else None
-
-            small_params: list[torch.Tensor] = []
             base_seed = (self._sr_seed if self._sr_seed is not None else 0x51F15EED) ^ (
                 step_val * 2654435761
             )
 
-            for p_idx, p in enumerate(plist):
+            # Fast Path 0: 1-launch batched multi-tensor native CUDA kernel (zero per-tensor launch
+            # overhead, cached static GPU descriptor table, single async pinned H2D copy, 1 version bump)
+            remaining_entries: list[tuple[int, torch.Tensor]] = []
+            if (
+                device.type == "cuda"
+                and not self._force_compiled_step
+                and 32 <= bs <= 1024
+                and not torch.compiler.is_compiling()
+                and cuda_kernels_available()
+            ):
+                cu_params: list[torch.Tensor] = []
+                cu_grads: list[torch.Tensor] = []
+                cu_mqs: list[torch.Tensor] = []
+                cu_mscs: list[torch.Tensor] = []
+                cu_vqs: list[torch.Tensor] = []
+                cu_vscs: list[torch.Tensor] = []
+                cu_seeds: list[int] = []
+                for p_idx, p in enumerate(plist):
+                    g = p.grad
+                    st = self.state[p]
+                    mq = st["exp_avg_q"]
+                    msc = st["exp_avg_scale"]
+                    vq = st["exp_avg_sq_q"]
+                    vsc = st["exp_avg_sq_scale"]
+                    if (
+                        g is not None
+                        and g.dtype == torch.bfloat16
+                        and p.is_contiguous()
+                        and g.is_contiguous()
+                        and mq.is_contiguous()
+                        and msc.is_contiguous()
+                        and vq.is_contiguous()
+                        and vsc.is_contiguous()
+                        and p.numel() > 0
+                    ):
+                        cu_params.append(p)
+                        cu_grads.append(g)
+                        cu_mqs.append(mq)
+                        cu_mscs.append(msc)
+                        cu_vqs.append(vq)
+                        cu_vscs.append(vsc)
+                        cu_seeds.append((base_seed ^ (p_idx * 0x9E3779B9)) & 0xFFFFFFFF)
+                    else:
+                        remaining_entries.append((p_idx, p))
+
+                if cu_params:
+                    ws_key = (group_idx, device, "int8", bs)
+                    ws = self._multi_tensor_workspaces.get(ws_key)
+                    if ws is None:
+                        ws = MultiTensorAdamWWorkspace(device)
+                        self._multi_tensor_workspaces[ws_key] = ws
+                    ok = cuda_bf16_sr_int8_adamw_multi_inplace(
+                        cu_params,
+                        cu_grads,
+                        cu_mqs,
+                        cu_mscs,
+                        cu_vqs,
+                        cu_vscs,
+                        cu_seeds,
+                        block_size=bs,
+                        beta1=beta1,
+                        beta2=beta2,
+                        eps=eps,
+                        decay_factor=decay_factor,
+                        step_size=step_size,
+                        inv_sqrt_bc2=inv_sqrt_bc2,
+                        use_sr=use_sr,
+                        use_state_sr=use_state_sr,
+                        workspace=ws,
+                    )
+                    if not ok:
+                        remaining_entries = list(enumerate(plist))
+            else:
+                remaining_entries = list(enumerate(plist))
+
+            if not remaining_entries:
+                continue
+
+            gen = self._get_generator(device) if (use_sr or use_state_sr) else None
+            small_params: list[torch.Tensor] = []
+
+            for p_idx, p in remaining_entries:
                 state = self.state[p]
                 n = p.numel()
                 padded_n = state["exp_avg_q"].numel()
                 p_seed = (base_seed ^ (p_idx * 0x9E3779B9)) & 0xFFFFFFFF
 
-                # Fast Path 1: 1-pass native CUDA kernel directly in-place (zero copy, ~20x faster!)
+                # Fast Path 1: 1-pass native CUDA kernel directly in-place (zero copy)
                 if (
                     p.is_cuda
                     and p.is_contiguous()
                     and p.grad is not None
                     and p.grad.is_contiguous()
-                    and not self.compile_step_active
+                    and not self._force_compiled_step
                 ):
                     if cuda_bf16_sr_int8_adamw_inplace(
                         p.view(-1),
@@ -686,7 +780,7 @@ class BF16MasterAdamW(torch.optim.Optimizer):
                     and p.is_contiguous()
                     and p.grad is not None
                     and p.grad.is_contiguous()
-                    and not self.compile_step_active
+                    and not self._force_compiled_step
                     and run_triton_bf16_sr_int8_adamw_chunk(
                         p.view(-1),
                         p.grad.view(-1),
@@ -847,7 +941,7 @@ class BF16MasterAdamW(torch.optim.Optimizer):
                 torch._foreach_copy_(msc_srcs, msc_dst)
                 torch._foreach_copy_(vsc_srcs, vsc_dst)
 
-    def _step_int4_group(self, group: dict[str, Any]) -> None:
+    def _step_int4_group(self, group: dict[str, Any], group_idx: int = 0) -> None:
         lr = float(group["lr"])
         beta1, beta2 = group["betas"]
         eps = float(group["eps"])
@@ -857,6 +951,7 @@ class BF16MasterAdamW(torch.optim.Optimizer):
         use_sr = self.stochastic_rounding
         use_state_sr = self.state_stochastic_rounding
 
+        buckets_by_key: dict[tuple[torch.device, int], list[tuple[int, torch.Tensor]]] = {}
         for p_idx, p in enumerate(group["params"]):
             if p.grad is None:
                 continue
@@ -869,11 +964,11 @@ class BF16MasterAdamW(torch.optim.Optimizer):
                 raise RuntimeError("BF16MasterAdamW does not support sparse gradients.")
 
             state = self.state[p]
-            n = p.numel()
-            padded_n = ((n + bs - 1) // bs) * bs
-            num_blocks = padded_n // bs
-            packed_bytes = padded_n // 2
             if len(state) == 0:
+                n = p.numel()
+                padded_n = ((n + bs - 1) // bs) * bs
+                num_blocks = padded_n // bs
+                packed_bytes = padded_n // 2
                 state["step"] = 0
                 # 0x88 encodes two signed zeros (+8 shifted) for m_t; 0x00 encodes two zeros for v_t
                 state["exp_avg_q"] = torch.full((packed_bytes,), 0x88, device=p.device, dtype=torch.uint8)
@@ -883,24 +978,127 @@ class BF16MasterAdamW(torch.optim.Optimizer):
 
             state["step"] += 1
             step_val = int(state["step"])
+            buckets_by_key.setdefault((p.device, step_val), []).append((p_idx, p))
+
+        for (device, step_val), entries in buckets_by_key.items():
             bias_correction1 = 1.0 - (beta1**step_val)
             bias_correction2 = 1.0 - (beta2**step_val)
             step_size = lr / bias_correction1
             inv_sqrt_bc2 = 1.0 / math.sqrt(bias_correction2)
+            base_seed = (self._sr_seed if self._sr_seed is not None else 0x51F15EED) ^ (
+                step_val * 2654435761
+            )
 
-            p_seed = (
-                (self._sr_seed if self._sr_seed is not None else 0x51F15EED)
-                ^ (step_val * 2654435761)
-                ^ (p_idx * 0x9E3779B9)
-            ) & 0xFFFFFFFF
-
+            remaining_entries: list[tuple[int, torch.Tensor]] = []
             if (
-                p.is_cuda
-                and p.is_contiguous()
-                and p.grad.is_contiguous()
-                and cuda_bf16_sr_int4_adamw_inplace(
-                    p.view(-1),
-                    p.grad.view(-1),
+                device.type == "cuda"
+                and 64 <= bs <= 2048
+                and (bs % 2 == 0)
+                and not torch.compiler.is_compiling()
+                and cuda_kernels_available()
+            ):
+                cu_params: list[torch.Tensor] = []
+                cu_grads: list[torch.Tensor] = []
+                cu_mqs: list[torch.Tensor] = []
+                cu_mscs: list[torch.Tensor] = []
+                cu_vqs: list[torch.Tensor] = []
+                cu_vscs: list[torch.Tensor] = []
+                cu_seeds: list[int] = []
+                for p_idx, p in entries:
+                    g = p.grad
+                    st = self.state[p]
+                    mq = st["exp_avg_q"]
+                    msc = st["exp_avg_scale"]
+                    vq = st["exp_avg_sq_q"]
+                    vsc = st["exp_avg_sq_scale"]
+                    if (
+                        g is not None
+                        and g.dtype == torch.bfloat16
+                        and p.is_contiguous()
+                        and g.is_contiguous()
+                        and mq.is_contiguous()
+                        and msc.is_contiguous()
+                        and vq.is_contiguous()
+                        and vsc.is_contiguous()
+                        and p.numel() > 0
+                    ):
+                        cu_params.append(p)
+                        cu_grads.append(g)
+                        cu_mqs.append(mq)
+                        cu_mscs.append(msc)
+                        cu_vqs.append(vq)
+                        cu_vscs.append(vsc)
+                        cu_seeds.append((base_seed ^ (p_idx * 0x9E3779B9)) & 0xFFFFFFFF)
+                    else:
+                        remaining_entries.append((p_idx, p))
+
+                if cu_params:
+                    ws_key = (group_idx, device, "int4", bs)
+                    ws = self._multi_tensor_workspaces.get(ws_key)
+                    if ws is None:
+                        ws = MultiTensorAdamWWorkspace(device)
+                        self._multi_tensor_workspaces[ws_key] = ws
+                    ok = cuda_bf16_sr_int4_adamw_multi_inplace(
+                        cu_params,
+                        cu_grads,
+                        cu_mqs,
+                        cu_mscs,
+                        cu_vqs,
+                        cu_vscs,
+                        cu_seeds,
+                        block_size=bs,
+                        beta1=beta1,
+                        beta2=beta2,
+                        eps=eps,
+                        decay_factor=decay_factor,
+                        step_size=step_size,
+                        inv_sqrt_bc2=inv_sqrt_bc2,
+                        use_sr=use_sr,
+                        use_state_sr=use_state_sr,
+                        workspace=ws,
+                    )
+                    if not ok:
+                        remaining_entries = entries
+            else:
+                remaining_entries = entries
+
+            for p_idx, p in remaining_entries:
+                assert p.grad is not None
+                state = self.state[p]
+                p_seed = (base_seed ^ (p_idx * 0x9E3779B9)) & 0xFFFFFFFF
+
+                if (
+                    p.is_cuda
+                    and p.is_contiguous()
+                    and p.grad.is_contiguous()
+                    and cuda_bf16_sr_int4_adamw_inplace(
+                        p.view(-1),
+                        p.grad.view(-1),
+                        state["exp_avg_q"],
+                        state["exp_avg_scale"],
+                        state["exp_avg_sq_q"],
+                        state["exp_avg_sq_scale"],
+                        block_size=bs,
+                        beta1=beta1,
+                        beta2=beta2,
+                        eps=eps,
+                        decay_factor=decay_factor,
+                        step_size=step_size,
+                        inv_sqrt_bc2=inv_sqrt_bc2,
+                        rng_seed=p_seed,
+                        use_sr=use_sr,
+                        use_state_sr=use_state_sr,
+                    )
+                ):
+                    continue
+
+                # Pure-PyTorch fallback (CPU or non-contiguous)
+                gen = self._get_generator(p.device) if (use_sr or use_state_sr) else None
+                p_flat = p.reshape(-1)
+                g_flat = p.grad.reshape(-1)
+                _update_int4_chunk_inplace(
+                    p_flat,
+                    g_flat,
                     state["exp_avg_q"],
                     state["exp_avg_scale"],
                     state["exp_avg_sq_q"],
@@ -909,39 +1107,14 @@ class BF16MasterAdamW(torch.optim.Optimizer):
                     beta1=beta1,
                     beta2=beta2,
                     eps=eps,
+                    weight_decay=weight_decay,
                     decay_factor=decay_factor,
                     step_size=step_size,
                     inv_sqrt_bc2=inv_sqrt_bc2,
-                    rng_seed=p_seed,
                     use_sr=use_sr,
                     use_state_sr=use_state_sr,
+                    generator=gen,
                 )
-            ):
-                continue
-
-            # Pure-PyTorch fallback (CPU or non-contiguous)
-            gen = self._get_generator(p.device) if (use_sr or use_state_sr) else None
-            p_flat = p.reshape(-1)
-            g_flat = p.grad.reshape(-1)
-            _update_int4_chunk_inplace(
-                p_flat,
-                g_flat,
-                state["exp_avg_q"],
-                state["exp_avg_scale"],
-                state["exp_avg_sq_q"],
-                state["exp_avg_sq_scale"],
-                block_size=bs,
-                beta1=beta1,
-                beta2=beta2,
-                eps=eps,
-                weight_decay=weight_decay,
-                decay_factor=decay_factor,
-                step_size=step_size,
-                inv_sqrt_bc2=inv_sqrt_bc2,
-                use_sr=use_sr,
-                use_state_sr=use_state_sr,
-                generator=gen,
-            )
 
     @torch.no_grad()
     def step(self, closure: Any | None = None) -> torch.Tensor | None:
@@ -952,12 +1125,12 @@ class BF16MasterAdamW(torch.optim.Optimizer):
                 loss = closure()
 
         if self.state_dtype_name == "int8":
-            for group in self.param_groups:
-                self._step_int8_group(group)
+            for group_idx, group in enumerate(self.param_groups):
+                self._step_int8_group(group, group_idx)
             return loss
         if self.state_dtype_name == "int4":
-            for group in self.param_groups:
-                self._step_int4_group(group)
+            for group_idx, group in enumerate(self.param_groups):
+                self._step_int4_group(group, group_idx)
             return loss
 
         use_sr = self.stochastic_rounding

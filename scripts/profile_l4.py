@@ -624,7 +624,13 @@ def _apply_cli_overrides(
         if tr.torch_compile:
             tr = replace(tr, torch_compile=False)
             overrides.append("torch_compile=False")
-    elif compile_mode_req in ("default", "regional"):
+    elif compile_mode_req in (
+        "default",
+        "regional",
+        "reduce_overhead",
+        "regional_cudagraphs",
+        "max_autotune_no_cudagraphs",
+    ):
         if (not tr.torch_compile) or (tr.compile_mode != compile_mode_req):
             tr = replace(tr, torch_compile=True, compile_mode=compile_mode_req)
             overrides.append(f"torch_compile=True, compile_mode={compile_mode_req}")
@@ -695,9 +701,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--compile-mode",
         type=str,
-        choices=("off", "regional", "default"),
+        choices=(
+            "off",
+            "regional",
+            "default",
+            "reduce_overhead",
+            "regional_cudagraphs",
+            "max_autotune_no_cudagraphs",
+        ),
         default=None,
-        help="Override compile mode (off | regional | default).",
+        help="Override compile mode (off | regional | default | reduce_overhead | regional_cudagraphs | max_autotune_no_cudagraphs).",
     )
     parser.add_argument("--compile", action="store_true", help="Enable torch.compile (respects config compile_mode).")
     parser.add_argument("--no-compile", action="store_true", help="Alias for --compile-mode off.")
@@ -838,10 +851,22 @@ def run_profile(args: argparse.Namespace) -> dict[str, Any]:
             print(f"  Break: {reason}")
 
     # 4. Activate Compile Mode (exact match with trainer.py)
+    uses_cudagraphs = False
     if cfg.training.torch_compile:
-        if cfg.training.compile_mode == "regional":
+        cmode = cfg.training.compile_mode
+        if cmode == "regional":
             raw_model.enable_regional_compile(dynamic=False)
             model: nn.Module = raw_model
+        elif cmode == "regional_cudagraphs":
+            raw_model.enable_regional_compile(dynamic=False, mode="reduce-overhead")
+            uses_cudagraphs = is_cuda
+            model = raw_model
+        elif cmode == "max_autotune_no_cudagraphs":
+            raw_model.enable_regional_compile(dynamic=False, mode="max-autotune-no-cudagraphs")
+            model = raw_model
+        elif cmode == "reduce_overhead" and cfg.model.backend == "mla":
+            model = torch.compile(raw_model, fullgraph=False, dynamic=False, mode="reduce-overhead")  # type: ignore[assignment]
+            uses_cudagraphs = is_cuda
         elif cfg.model.backend == "mla":
             model = torch.compile(raw_model, fullgraph=False, dynamic=False)  # type: ignore[assignment]
         else:
@@ -849,6 +874,11 @@ def run_profile(args: argparse.Namespace) -> dict[str, Any]:
             model = raw_model
     else:
         model = raw_model
+
+    if uses_cudagraphs:
+        for param in raw_model.parameters():
+            if param.requires_grad and param.grad is None:
+                param.grad = torch.zeros_like(param)
 
     # 5. Data Stream (zero side effects)
     if args.data_mode == "streaming":
@@ -928,7 +958,12 @@ def run_profile(args: argparse.Namespace) -> dict[str, Any]:
 
             with prof_ctx as prof:
                 t_wall_start = time.perf_counter()
-                optimizer.zero_grad(set_to_none=True)
+                optimizer.zero_grad(set_to_none=not uses_cudagraphs)
+                if cfg.model.bitlinear.cache_quantized_weights:
+                    raw_model.refresh_quantized_weight_cache(
+                        compute_dtype=autocast_dtype if use_amp else expected_master,
+                        enable_compiled_cache=True,
+                    )
 
                 if is_cuda:
                     ev_step_s = torch.cuda.Event(enable_timing=True)
@@ -959,6 +994,8 @@ def run_profile(args: argparse.Namespace) -> dict[str, Any]:
                 loss_accum_t = torch.zeros((), device=device, dtype=torch.float32)
 
                 for m_idx in range(accum_steps):
+                    if uses_cudagraphs:
+                        torch.compiler.cudagraph_mark_step_begin()
                     t_d0 = time.perf_counter()
                     if is_cuda:
                         micro_events[m_idx][0].record()

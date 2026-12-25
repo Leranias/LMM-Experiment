@@ -31,6 +31,7 @@ from src.data.streaming import (
     load_qwen_tokenizer,
     open_streaming_text_source,
 )
+from src.model.chunked_ce import resolve_chunked_ce_chunk_size
 from src.model.dummy_model import (
     DummyQwenHybridModel,
     QUANTIZED_LINEAR_PROJ_NAMES,
@@ -225,19 +226,33 @@ def _check_and_clip_grads(
 ) -> dict[str, Any]:
     """Fused 1-sync gradient finiteness check, norm measurement, extra scalar readout, and clipping.
 
-    Packs gradient total norm + optional loss/aux scalars into a SINGLE CPU-GPU sync per step
-    (1 `.tolist()` call instead of 2-3 separate `.item()` stalls), falling back to per-layer
-    inspection ONLY if total_norm is non-finite (NaN/Inf).
+    Packs gradient total norm + optional loss/aux scalars (+ per-tensor norms on logging steps)
+    into a SINGLE CPU-GPU sync per step (1 `.tolist()` call instead of 2-3 separate stalls),
+    leaving `torch._foreach_mul_` fully asynchronous and falling back to per-layer inspection
+    ONLY if total_norm is non-finite (NaN/Inf).
     """
-    names: list[str] = []
+    names: list[str] | None = [] if compute_module_breakdown else None
     grads: list[torch.Tensor] = []
-    for name, param in model.named_parameters():
-        if param.requires_grad and param.grad is not None:
-            names.append(name)
-            grads.append(param.grad)
+    if names is not None:
+        for name, param in model.named_parameters():
+            if param.requires_grad and param.grad is not None:
+                names.append(name)
+                grads.append(param.grad)
+    else:
+        for param in model.parameters():
+            if param.requires_grad and param.grad is not None:
+                grads.append(param.grad)
 
     if not grads:
-        extra_vals = [float(t.item()) for t in (extra_scalars or [])]
+        if extra_scalars:
+            extra_vals = [
+                float(v)
+                for v in torch.stack([t.to(torch.float32).reshape(()) for t in extra_scalars])
+                .cpu()
+                .tolist()
+            ]
+        else:
+            extra_vals = []
         total_norm = math.sqrt(max(0.0, extra_sq_norm))
         clip_coef = (
             max_norm / (total_norm + 1e-6)
@@ -258,15 +273,27 @@ def _check_and_clip_grads(
     norms_fp32 = torch.stack(per_tensor_norms)
     total_norm_t = torch.linalg.vector_norm(norms_fp32, ord=2.0)
 
-    # Single CPU-GPU sync per step combining total_norm + any loss/aux scalars
-    if extra_scalars:
+    # Single CPU-GPU sync per step combining total_norm + extra_scalars + optional breakdown norms
+    n_extra = len(extra_scalars) if extra_scalars else 0
+    if compute_module_breakdown:
+        parts = [total_norm_t.reshape(1)]
+        if extra_scalars:
+            parts.append(torch.stack([t.to(torch.float32).reshape(()) for t in extra_scalars]))
+        parts.append(norms_fp32)
+        synced = torch.cat(parts, dim=0).cpu().tolist()
+        gpu_norm = float(synced[0])
+        extra_vals = [float(v) for v in synced[1 : 1 + n_extra]]
+        per_tensor_norm_vals = synced[1 + n_extra :]
+    elif extra_scalars:
         sync_vec = torch.stack([total_norm_t] + [t.to(torch.float32).reshape(()) for t in extra_scalars])
         synced = sync_vec.cpu().tolist()
         gpu_norm = float(synced[0])
         extra_vals = [float(v) for v in synced[1:]]
+        per_tensor_norm_vals = []
     else:
         gpu_norm = float(total_norm_t.item())
         extra_vals = []
+        per_tensor_norm_vals = []
 
     total_norm = (
         math.sqrt(gpu_norm * gpu_norm + extra_sq_norm)
@@ -275,7 +302,11 @@ def _check_and_clip_grads(
     )
 
     if not math.isfinite(total_norm):
-        bad = [n for n, g in zip(names, grads) if not torch.isfinite(g).all()]
+        bad = [
+            name
+            for name, param in model.named_parameters()
+            if param.requires_grad and param.grad is not None and not torch.isfinite(param.grad).all()
+        ]
         raise RuntimeError(
             f"Non-finite (NaN/Inf) gradients detected in {len(bad)} layers: {bad[:10]}. "
             "Aborting without modifying config per AGENTS.md."
@@ -298,9 +329,9 @@ def _check_and_clip_grads(
             "clip_coef": clip_coef,
         }
 
-    # Single bulk D2H transfer ONLY on logging steps
+    assert names is not None
     sq: dict[str, float] = {"bitlinear": 0.0, "engram": 0.0, "mamba_adapter": 0.0, "other": 0.0}
-    for name, n_val in zip(names, norms_fp32.cpu().tolist()):
+    for name, n_val in zip(names, per_tensor_norm_vals):
         sq[_classify_param(name)] += n_val * n_val
     return {
         "total": total_norm,
@@ -408,12 +439,51 @@ def train_streaming(
 
     compiled_submodules = 0
     compile_mode_desc = "off"
+    uses_cudagraphs = False
     if cfg.training.torch_compile:
-        if cfg.training.compile_mode == "regional":
+        cmode = cfg.training.compile_mode
+        if cmode == "regional":
             compiled_blocks = raw_model.enable_regional_compile(dynamic=False)
             compile_active = compiled_blocks > 0
             compile_mode_desc = f"regional(blocks={compiled_blocks}), dynamic=False"
             model: nn.Module = raw_model
+        elif cmode == "regional_cudagraphs":
+            compiled_blocks = raw_model.enable_regional_compile(
+                dynamic=False, mode="reduce-overhead"
+            )
+            compile_active = compiled_blocks > 0
+            uses_cudagraphs = compile_active and device.type == "cuda"
+            compile_mode_desc = (
+                f"regional_cudagraphs(blocks={compiled_blocks}, mode=reduce-overhead), dynamic=False"
+            )
+            model = raw_model
+        elif cmode == "max_autotune_no_cudagraphs":
+            compiled_blocks = raw_model.enable_regional_compile(
+                dynamic=False, mode="max-autotune-no-cudagraphs"
+            )
+            compile_active = compiled_blocks > 0
+            compile_mode_desc = (
+                f"max_autotune_no_cudagraphs(blocks={compiled_blocks}), dynamic=False"
+            )
+            model = raw_model
+        elif cmode == "reduce_overhead":
+            if cfg.model.backend == "mla":
+                model = torch.compile(
+                    raw_model, fullgraph=False, dynamic=False, mode="reduce-overhead"
+                )  # type: ignore[assignment]
+                compile_active = True
+                uses_cudagraphs = device.type == "cuda"
+                compile_mode_desc = "full_model_mla(mode=reduce-overhead), dynamic=False"
+            else:
+                compiled_blocks = raw_model.enable_regional_compile(
+                    dynamic=False, mode="reduce-overhead"
+                )
+                compile_active = compiled_blocks > 0
+                uses_cudagraphs = compile_active and device.type == "cuda"
+                compile_mode_desc = (
+                    f"regional_reduce_overhead(blocks={compiled_blocks}), dynamic=False"
+                )
+                model = raw_model
         elif cfg.model.backend == "mla":
             # MLA has zero mamba_ssm custom C++ kernel graph breaks, so full-model static compile works cleanly
             model = torch.compile(raw_model, fullgraph=False, dynamic=False)  # type: ignore[assignment]
@@ -544,13 +614,34 @@ def train_streaming(
             )
         else:
             opt_label = cfg.training.optimizer
+        if cfg.training.use_chunked_cross_entropy and cfg.training.chunked_ce_chunk_size == "auto":
+            ce_tokens = cfg.training.batch_size * (
+                (cfg.data.context_len + cfg.data.target_len - 1)
+                if cfg.data.train_on_context
+                else (cfg.data.target_len - 1)
+            )
+            ce_dtype = (
+                cfg.precision.torch_autocast_dtype()
+                if cfg.precision.use_autocast
+                else expected_master
+            )
+            resolved_ce_csz = resolve_chunked_ce_chunk_size(
+                "auto",
+                n_tokens=ce_tokens,
+                vocab_size=cfg.model.vocab_size,
+                device=device,
+                dtype=ce_dtype,
+            )
+            chunked_ce_csz_label = f"auto->{resolved_ce_csz}"
+        else:
+            chunked_ce_csz_label = str(cfg.training.chunked_ce_chunk_size)
         print(
             f"[Speed] Arch={cfg.model.backend} | Master={cfg.precision.master_dtype} "
             f"(SR={cfg.precision.stochastic_rounding}, {static_bpp:.2f} B/param static) | "
             f"Opt={opt_label} | InBackwardLOMO={cfg.training.in_backward_step} | "
             f"EngramCPUOffload={cfg.model.engram.offload_to_cpu} | "
             f"LigerCE={liger_active} (req={cfg.training.use_liger_cross_entropy}) | "
-            f"ChunkedCE={cfg.training.use_chunked_cross_entropy}(csz={cfg.training.chunked_ce_chunk_size}) | "
+            f"ChunkedCE={cfg.training.use_chunked_cross_entropy}(csz={chunked_ce_csz_label}) | "
             f"CkptRatio={cfg.training.gradient_checkpointing_ratio:.2f}({len(ckpt_layers)}/{cfg.model.num_layers}) | "
             f"Compile={compile_active} (CompileMode={cfg.training.compile_mode}, {compile_mode_desc}) | "
             f"Prefetch={prefetch_stream is not None} | "
@@ -582,6 +673,15 @@ def train_streaming(
     step_tps: list[float] = []
     peak_vram_mb = 0.0
 
+    if uses_cudagraphs and not cfg.training.in_backward_step:
+        # Pre-allocate persistent .grad buffers so AccumulateGrad never aliases CUDAGraph
+        # static output pools across GA >= 2 microbatches.
+        for param in raw_model.parameters():
+            if param.requires_grad and param.grad is None:
+                param.grad = torch.zeros_like(param)
+
+    cache_compute_dtype = autocast_dtype if use_amp else expected_master
+
     model.train()
     try:
         for step in range(start_step + 1, effective_end_step + 1):
@@ -592,15 +692,23 @@ def train_streaming(
             if isinstance(optimizer, (PureGPULOMOOptimizer, FP8E4M3MasterEngine)):
                 optimizer.begin_step()
             if not cfg.training.in_backward_step:
-                optimizer.zero_grad(set_to_none=True)
+                optimizer.zero_grad(set_to_none=not uses_cudagraphs)
             for eng in cpu_engrams:
                 eng.clear_pending_grads()
+
+            if cfg.model.bitlinear.cache_quantized_weights:
+                raw_model.refresh_quantized_weight_cache(
+                    compute_dtype=cache_compute_dtype,
+                    enable_compiled_cache=True,
+                )
 
             loss_accum_t = torch.zeros((), device=device, dtype=torch.float32)
             aux_accum_t: torch.Tensor | None = None
             inv_accum = 1.0 / float(cfg.training.grad_accum_steps)
 
             for _ in range(cfg.training.grad_accum_steps):
+                if uses_cudagraphs:
+                    torch.compiler.cudagraph_mark_step_begin()
                 amp_ctx = (
                     torch.amp.autocast(device_type=device.type, dtype=autocast_dtype)
                     if use_amp
