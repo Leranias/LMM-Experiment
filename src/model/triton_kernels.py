@@ -379,29 +379,40 @@ def fp8_ternary_linear_fwd(
     bias: torch.Tensor | None,
     eps: float,
     out_dtype: torch.dtype,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> torch.Tensor:
     """Ada/Hopper/Blackwell FP8 (`torch._scaled_mm`) matmul using BF16 master weights' ternary codes.
 
     Quantizes activations per-tensor to FP8 E4M3 (`scale_a`) and maps ternary int8 codes `{-1, 0, +1}`
-    losslessly to FP8 E4M3 (`scale_b = sw`). Strictly requires `cc >= (8, 9)` and dims mult-16.
-    Returns `(y_2d, x_i8_saved, sx_saved)` so backward keeps exact int8-saved VRAM efficiency.
+    via `bf16` -> `fp8_e4m3fn` (`scale_b = sw`; Triton/Inductor does not support direct `int8 -> fp8`
+    casts, and ternary codes `{-1, 0, +1}` are exact in both BF16 and FP8 E4M3).
+    Strictly requires `cc >= (8, 9)` and dims mult-16.
     """
     fp8_max = 448.0
+    x_f = x_2d if x_2d.is_floating_point() else x_2d.to(torch.bfloat16)
     # Per-tensor scale for _scaled_mm compatibility across sm_89 / sm_90 / sm_100 / sm_120
-    amax_x = x_2d.abs().amax().to(torch.float32).clamp_(min=eps)
+    amax_x = x_f.abs().amax().to(torch.float32).clamp_(min=eps)
     scale_a = (amax_x / fp8_max).reshape(())
-    x_fp8 = (x_2d * (fp8_max / amax_x).to(x_2d.dtype)).clamp_(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
-    # Ternary {-1, 0, +1} are EXACT in FP8 E4M3 with zero precision loss!
-    w_fp8_t = w_i8.to(torch.float8_e4m3fn).t()
+    x_fp8 = (
+        (x_f * (fp8_max / amax_x).to(x_f.dtype))
+        .clamp_(-fp8_max, fp8_max)
+        .to(torch.float8_e4m3fn)
+        .contiguous()
+    )
+    # Ternary {-1, 0, +1} are EXACT in BF16 and FP8 E4M3; intermediate BF16 cast avoids
+    # TorchInductor/Triton `AssertionError: cannot cast int8 to fp8e4nv`.
+    w_fp8_t = w_i8.contiguous().to(torch.bfloat16).to(torch.float8_e4m3fn).t()
     scale_b = sw.to(torch.float32).reshape(())
+    use_fused_bias = bias is not None and out_dtype in (torch.bfloat16, torch.float16)
     y_2d = torch._scaled_mm(
         x_fp8,
         w_fp8_t,
         scale_a=scale_a,
         scale_b=scale_b,
         out_dtype=out_dtype,
-        bias=bias.to(out_dtype) if bias is not None else None,
+        bias=bias.to(out_dtype) if use_fused_bias else None,
     )
+    if bias is not None and not use_fused_bias:
+        y_2d = y_2d + bias.to(out_dtype)
     return y_2d
 
 

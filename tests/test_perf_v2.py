@@ -591,3 +591,36 @@ def test_timestamped_hierarchical_logging_resume_and_compare_runs(tmp_path: Path
     rows_pref = load_run_rows(tmp_path / "runs", prefix="hier_test_")
     assert len(rows_pref) == 1
     assert "hier_test_run" in rows_pref[0].run_name
+
+
+def test_fp8_ternary_linear_casts_int8_via_bf16_for_triton_inductor() -> None:
+    """Regression guard: Triton/Inductor rejects direct int8 -> float8_e4m3fn casts."""
+    import inspect
+    from unittest.mock import patch
+
+    from src.model.triton_kernels import fp8_ternary_linear_fwd
+
+    src = inspect.getsource(fp8_ternary_linear_fwd)
+    assert "w_i8.to(torch.float8_e4m3fn)" not in src
+    assert ".to(torch.bfloat16).to(torch.float8_e4m3fn)" in src
+
+    # Verify exact ternary {-1, 0, +1} preservation & column-major layout passed to _scaled_mm
+    captured: dict[str, torch.Tensor] = {}
+
+    def _fake_scaled_mm(a: torch.Tensor, b: torch.Tensor, **kwargs: object) -> torch.Tensor:
+        captured["a"] = a
+        captured["b"] = b
+        return torch.zeros((a.shape[0], b.shape[1]), dtype=kwargs["out_dtype"])  # type: ignore[arg-type]
+
+    x = torch.randn(32, 32, dtype=torch.bfloat16)
+    w_i8 = torch.randint(-1, 2, (48, 32), dtype=torch.int8)
+    sw = torch.tensor(0.25, dtype=torch.float32)
+
+    with patch.object(torch, "_scaled_mm", side_effect=_fake_scaled_mm):
+        y = fp8_ternary_linear_fwd(x, w_i8, sw, bias=None, eps=1e-5, out_dtype=torch.bfloat16)
+
+    assert y.shape == (32, 48)
+    assert captured["a"].dtype == torch.float8_e4m3fn and captured["a"].is_contiguous()
+    assert captured["b"].dtype == torch.float8_e4m3fn and captured["b"].shape == (32, 48)
+    assert captured["b"].stride() == (1, 32)  # exact column-major layout for cuBLASLt _scaled_mm
+    assert torch.equal(captured["b"].t().to(torch.bfloat16).to(torch.int8), w_i8)
