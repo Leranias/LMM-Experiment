@@ -391,7 +391,8 @@ class LowRankBitLinear(nn.Module):
             if cur_w_fp8 is not None and cur_w_i8 is not None:
                 cur_w_fp8.copy_(cur_w_i8.to(torch.bfloat16).to(torch.float8_e4m3fn))
                 if cur_w_fp8_t is not None:
-                    cur_w_fp8_t.copy_(cur_w_fp8.t())
+                    if not cuda_transpose_i8_2d_inplace(cur_w_fp8, cur_w_fp8_t):
+                        cur_w_fp8_t.copy_(cur_w_fp8.t())
 
         if is_a:
             self._cache_key_a = key

@@ -1794,13 +1794,17 @@ def test_fp8_backward_config_validation_cublaslt_contract_20step_drift_and_resum
     monkeypatch.setattr(torch, "_scaled_mm", orig_scaled_mm)
     torch._dynamo.reset()
     scaled_mm_counts = {"fwd": 0, "bwd": 0}
+    transpose_op_counts = {"fwd": 0, "bwd": 0}
 
     def _inspect_graph(gm: torch.fx.GraphModule, key: str) -> Any:
         for node in gm.graph.nodes:
-            if "_scaled_mm" in str(node.target):
+            target_s = str(node.target)
+            if node.op == "call_function" and "_scaled_mm" in target_s:
                 scaled_mm_counts[key] += 1
+            if node.op == "call_function" and "transpose_1byte_2d" in target_s:
+                transpose_op_counts[key] += 1
             # Guard against direct int8 -> fp8 casts in Inductor/Triton graphs
-            if node.op == "call_function" and "_to_copy" in str(node.target):
+            if node.op == "call_function" and "_to_copy" in target_s:
                 dst_dt = node.kwargs.get("dtype")
                 if dst_dt in (torch.float8_e4m3fn, torch.float8_e5m2) and node.args:
                     arg_val = getattr(node.args[0], "meta", {}).get("val")
@@ -1808,6 +1812,18 @@ def test_fp8_backward_config_validation_cublaslt_contract_20step_drift_and_resum
                         assert arg_val.dtype != torch.int8, (
                             f"Direct int8 -> {dst_dt} cast found in {key} FX graph!"
                         )
+            # Regression guard (PyTorch #210854 / Triton #13052 on sm_89 CUDA 12.x ptxas):
+            # Inductor MUST NOT see aten.clone(aten.t(fp8)) which triggers horizontal fusion
+            # of row-major + transposed FP8 stores into a single Triton kernel!
+            if node.op == "call_function" and "aten.clone" in target_s and node.args:
+                val = getattr(node, "meta", {}).get("val")
+                if val is not None and val.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+                    src_node = node.args[0]
+                    assert "aten.t" not in str(getattr(src_node, "target", "")), (
+                        f"Inline transposed FP8 clone found in {key} FX graph ({node.name} <- "
+                        f"{src_node.name}); must use opaque lmm::transpose_1byte_2d to prevent "
+                        f"sm_89 dual-layout Triton/ptxas NaN miscompilation!"
+                    )
         return make_boxed_func(gm.forward)
 
     def _aot_backend(gm: torch.fx.GraphModule, ex_inputs: list[torch.Tensor]) -> Any:
@@ -1831,6 +1847,9 @@ def test_fp8_backward_config_validation_cublaslt_contract_20step_drift_and_resum
     # Each Inner block has 8 LowRankBitLinear projections x 2 (A & B) = 16 FP8 GEMMs -> 48 fwd, 96 bwd!
     assert scaled_mm_counts["fwd"] == 48, f"Expected 48 fwd _scaled_mm, got {scaled_mm_counts}"
     assert scaled_mm_counts["bwd"] == 96, f"Expected 96 bwd _scaled_mm, got {scaled_mm_counts}"
+    assert transpose_op_counts["bwd"] == 96, (
+        f"Expected 96 opaque lmm::transpose_1byte_2d calls in bwd (dy_t + x_t per layer), got {transpose_op_counts}"
+    )
     torch._dynamo.reset()
 
     # 5. Verify in-place FP8 weight cache pointer stability & regional_cudagraphs compatibility
@@ -1882,4 +1901,204 @@ def test_fp8_backward_config_validation_cublaslt_contract_20step_drift_and_resum
             fp8_ptrs_after.append((mod._cached_wa_fp8.data_ptr(), mod._cached_wa_fp8_t.data_ptr()))
             fp8_ptrs_after.append((mod._cached_wb_fp8.data_ptr(), mod._cached_wb_fp8_t.data_ptr()))
     assert fp8_ptrs_after == fp8_ptrs_before
+    torch._dynamo.reset()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for sm_89 FP8 transpose regression test")
+def test_fp8_transpose_1byte_2d_bit_exact_cudagraphs_and_no_dual_layout_fusion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test for sm_89 (L4) FP8 backward NaN bug (PyTorch #210854 / Triton #13052).
+
+    Verifies:
+      1. `cuda_transpose_1byte_2d` is 100% bit-exact (all 256 byte values incl. 0x7F/0xFF/0x7C)
+         for float8_e4m3fn, float8_e5m2, int8, uint8 on 1B w_o/gate_proj shapes & odd shapes,
+         both with native CUDA C kernel and with no-nvcc eager uint8 fallback.
+      2. `cuda_transpose_i8_2d_inplace` works in-place on float8_e4m3fn preserving `data_ptr`.
+      3. `LowRankBitLinear` (both cached and uncached weights) emits ZERO inline `aten.clone(aten.t(fp8))`
+         nodes under AOTAutograd `fullgraph=True`, routing every FP8 transpose through the opaque
+         `lmm::transpose_1byte_2d` custom op so TorchInductor cannot horizontally fuse row-major
+         and transposed FP8 stores on sm_89.
+      4. `LowRankBitLinear` (`w_o` & `gate_proj` topologies) runs cleanly under `backend='cudagraphs'`
+         with `GA=4` for both `e5m2` and `e4m3`, with zero NaN/Inf gradients and exact eager parity.
+    """
+    from functorch.compile import make_boxed_func
+    from torch._functorch.aot_autograd import aot_module_simplified
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from src.model import bitlinear as bl_mod
+    from src.model import cuda_kernels as ck_mod
+    from src.model import sub1bit as s1_mod
+    from src.model import triton_kernels as tk_mod
+
+    device = torch.device("cuda")
+    real_fp8_hw = tk_mod.supports_fp8_matmul(device)
+
+    # 1. Bit-exact 1-byte transpose parity (all 256 byte values, 1B w_o/gate_proj & odd shapes)
+    for dt in (torch.float8_e4m3fn, torch.float8_e5m2, torch.int8, torch.uint8):
+        for r, c in ((6144, 384), (6144, 576), (37, 131), (16, 16)):
+            raw_u8 = torch.arange(r * c, device=device, dtype=torch.int64).remainder(256).to(torch.uint8).view(r, c)
+            src = raw_u8.view(dt)
+            out_cu = ck_mod.cuda_transpose_1byte_2d(src)
+            assert out_cu.shape == (c, r) and out_cu.dtype == dt and out_cu.is_contiguous()
+            assert torch.equal(out_cu.view(torch.uint8), raw_u8.t().contiguous())
+
+    # Verify no-nvcc fallback produces identical bit-exact results
+    with monkeypatch.context() as mp:
+        mp.setattr(ck_mod, "_load_or_build_lib", lambda: None)
+        raw_u8 = torch.arange(256 * 19, device=device, dtype=torch.int64).remainder(256).to(torch.uint8).view(19, 256)
+        for dt in (torch.float8_e4m3fn, torch.float8_e5m2):
+            out_fb = ck_mod.cuda_transpose_1byte_2d(raw_u8.view(dt))
+            assert out_fb.shape == (256, 19) and out_fb.dtype == dt and out_fb.is_contiguous()
+            assert torch.equal(out_fb.view(torch.uint8), raw_u8.t().contiguous())
+
+    # 2. In-place 1-byte transpose works on float8_e4m3fn preserving data_ptr
+    if ck_mod.cuda_kernels_available():
+        src_fp8 = torch.randint(-1, 2, (384, 2048), device=device, dtype=torch.int8).to(torch.bfloat16).to(torch.float8_e4m3fn)
+        dst_fp8 = torch.empty((2048, 384), device=device, dtype=torch.float8_e4m3fn)
+        ptr0 = dst_fp8.data_ptr()
+        assert ck_mod.cuda_transpose_i8_2d_inplace(src_fp8, dst_fp8)
+        assert dst_fp8.data_ptr() == ptr0
+        assert torch.equal(dst_fp8.view(torch.uint8), src_fp8.view(torch.uint8).t().contiguous())
+
+    # 3. Verify ZERO inline transposed FP8 clone in BOTH cached and uncached LowRankBitLinear (e5m2 & e4m3)
+    monkeypatch.setattr(tk_mod, "supports_fp8_matmul", lambda _d=None: True)
+    monkeypatch.setattr(bl_mod, "supports_fp8_matmul", lambda _d=None: True)
+    monkeypatch.setattr(s1_mod, "supports_fp8_matmul", lambda _d=None: True)
+
+    for cache_w in (True, False):
+        for gdtype in ("e5m2", "e4m3"):
+            torch._dynamo.reset()
+            lr = s1_mod.LowRankBitLinear(
+                2048,
+                2048,
+                target_bits=0.56,
+                rank_align=64,
+                skip_input_norm=False,
+                fast_ternary_autograd=True,
+                cache_quantized_weights=cache_w,
+                matmul_backend="fp8",
+                fp8_backward=True,
+                fp8_grad_dtype=gdtype,
+            ).to(device=device, dtype=torch.bfloat16)
+            if cache_w:
+                lr.refresh_quantized_weight_cache(torch.bfloat16, enable_compiled_cache=True)
+            x = torch.randn(2, 64, 2048, device=device, dtype=torch.bfloat16, requires_grad=True)
+
+            stats = {"fwd_tr": 0, "bwd_tr": 0, "bwd_mm": 0}
+
+            def _check(gm: torch.fx.GraphModule, phase: str) -> Any:
+                for node in gm.graph.nodes:
+                    ts = str(node.target)
+                    if node.op == "call_function" and "transpose_1byte_2d" in ts:
+                        stats[f"{phase}_tr"] += 1
+                    if node.op == "call_function" and phase == "bwd" and "_scaled_mm" in ts:
+                        stats["bwd_mm"] += 1
+                    if node.op == "call_function" and "aten.clone" in ts and node.args:
+                        val = getattr(node, "meta", {}).get("val")
+                        if val is not None and val.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+                            src_t = str(getattr(node.args[0], "target", ""))
+                            assert "aten.t" not in src_t, (
+                                f"Forbidden transposed FP8 clone in {phase} (cache_w={cache_w}, {gdtype})"
+                            )
+                return make_boxed_func(gm.forward)
+
+            with FakeTensorMode(allow_non_fake_inputs=True) as fm:
+                fx = fm.from_tensor(x)
+                comp = torch.compile(
+                    lr,
+                    backend=lambda gm, ex: aot_module_simplified(
+                        gm,
+                        ex,
+                        fw_compiler=lambda g, _e: _check(g, "fwd"),
+                        bw_compiler=lambda g, _e: _check(g, "bwd"),
+                    ),
+                    fullgraph=True,
+                    dynamic=False,
+                )
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    fy = comp(fx)
+                fy.sum().backward()
+
+            assert stats["bwd_mm"] == 4
+            if cache_w:
+                assert stats["fwd_tr"] == 0 and stats["bwd_tr"] == 4
+            else:
+                # AOTAutograd min-cut partitioner may place w_a_t / w_b_t in fwd or bwd
+                assert stats["fwd_tr"] + stats["bwd_tr"] == 6
+            torch._dynamo.reset()
+
+    # 4. Live GA=4 CUDAGraph parity on LowRankBitLinear (w_o shape) for both e5m2 & e4m3
+    orig_scaled_mm = torch._scaled_mm
+
+    def _emu_scaled_mm(
+        a: torch.Tensor,
+        b: torch.Tensor,
+        *,
+        scale_a: torch.Tensor,
+        scale_b: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        scale_result: torch.Tensor | None = None,
+        out_dtype: torch.dtype | None = None,
+        use_fast_accum: bool = False,
+    ) -> torch.Tensor:
+        assert a.is_contiguous() and b.stride(0) == 1 and b.t().is_contiguous()
+        out = (a.float() @ b.float()) * (scale_a.float() * scale_b.float())
+        if bias is not None:
+            out = out + bias.float()
+        return out.to(out_dtype or torch.bfloat16)
+
+    monkeypatch.setattr(torch, "_scaled_mm", orig_scaled_mm if real_fp8_hw else _emu_scaled_mm)
+    for gdtype in ("e5m2", "e4m3"):
+        torch._dynamo.reset()
+        torch.manual_seed(123)
+        lr_e = s1_mod.LowRankBitLinear(
+            512,
+            512,
+            target_bits=0.56,
+            rank_align=64,
+            skip_input_norm=False,
+            fast_ternary_autograd=True,
+            cache_quantized_weights=True,
+            matmul_backend="fp8",
+            fp8_backward=True,
+            fp8_grad_dtype=gdtype,
+        ).to(device=device, dtype=torch.bfloat16)
+        lr_c = s1_mod.LowRankBitLinear(
+            512,
+            512,
+            target_bits=0.56,
+            rank_align=64,
+            skip_input_norm=False,
+            fast_ternary_autograd=True,
+            cache_quantized_weights=True,
+            matmul_backend="fp8",
+            fp8_backward=True,
+            fp8_grad_dtype=gdtype,
+        ).to(device=device, dtype=torch.bfloat16)
+        lr_c.load_state_dict(lr_e.state_dict())
+        for p in lr_c.parameters():
+            if p.requires_grad:
+                p.grad = torch.zeros_like(p)
+        lr_e.refresh_quantized_weight_cache(torch.bfloat16, enable_compiled_cache=True)
+        lr_c.refresh_quantized_weight_cache(torch.bfloat16, enable_compiled_cache=True)
+        if real_fp8_hw and tk_mod.TRITON_AVAILABLE:
+            lr_cg = torch.compile(lr_c, mode="reduce-overhead", fullgraph=True, dynamic=False)
+        else:
+            lr_cg = torch.compile(lr_c, backend="cudagraphs", fullgraph=True, dynamic=False)
+
+        xs = [torch.randn(2, 64, 512, device=device, dtype=torch.bfloat16) for _ in range(4)]
+        for x_mb in xs:
+            torch.compiler.cudagraph_mark_step_begin()
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                ye = lr_e(x_mb)
+                yc = lr_cg(x_mb)
+            (ye.float().pow(2).mean() * 0.25).backward()
+            (yc.float().pow(2).mean() * 0.25).backward()
+
+        for (ne, pe), (_, pc) in zip(lr_e.named_parameters(), lr_c.named_parameters()):
+            assert pe.grad is not None and pc.grad is not None
+            assert torch.isfinite(pc.grad).all(), f"Non-finite grad in {ne} ({gdtype})"
+            assert torch.allclose(pc.grad.float(), pe.grad.float(), atol=1e-3, rtol=1e-3), (
+                f"CUDAGraph GA=4 grad mismatch on {ne} ({gdtype})"
+            )
     torch._dynamo.reset()

@@ -43,6 +43,7 @@ from .cuda_kernels import (
     cuda_swiglu_fwd_bf16,
     cuda_swiglu_rmsnorm_bwd_scaled_bf16,
     cuda_swiglu_rmsnorm_quant_int8_rstd_bf16,
+    cuda_transpose_1byte_2d,
 )
 
 try:
@@ -1494,12 +1495,16 @@ def fp8_ternary_linear_bwd_dw(
 ) -> torch.Tensor:
     """Ada/Hopper/Blackwell FP8 (`torch._scaled_mm`) backward `dW = dY^T @ X`.
 
-    `dy_fp8.t().contiguous()` is `[N, M]` row-major (`float8_e5m2` or `float8_e4m3fn`);
-    `x_fp8.t().contiguous().t()` is `[M, K]` column-major (`float8_e4m3fn`) as required by cuBLASLt.
+    Uses the opaque `lmm::transpose_1byte_2d` custom op (32x32 shared-memory CUDA C kernel
+    with eager `uint8` fallback) instead of inline `dy_fp8.t().contiguous()` so TorchInductor
+    cannot horizontally fuse the row-major `dy_fp8` store (feeding `dX`) with the transposed
+    `dy_t` store (feeding `dW`) into one dual-layout Triton kernel (preventing the sm_89
+    CUDA 12.x `ptxas` NaN miscompilation tracked in PyTorch #210854 / Triton #13052 while
+    preserving 0 Dynamo graph breaks and full `regional_cudagraphs` compatibility).
     Uses `use_fast_accum=False` for full FP32 accumulation precision in backward.
     """
-    dy_t = dy_fp8.t().contiguous()
-    x_col = x_fp8.t().contiguous().t()
+    dy_t = cuda_transpose_1byte_2d(dy_fp8)
+    x_col = cuda_transpose_1byte_2d(x_fp8).t()
     return torch._scaled_mm(
         dy_t,
         x_col,

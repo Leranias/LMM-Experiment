@@ -2024,12 +2024,12 @@ def cuda_swiglu_rmsnorm_bwd_scaled_bf16(
 
 
 def cuda_transpose_i8_2d_inplace(src: torch.Tensor, dst: torch.Tensor) -> bool:
-    """Fast 32x32 shared-memory int8 transpose `src [R, C] -> dst [C, R]` in-place (preserves data_ptr)."""
+    """Fast 32x32 shared-memory 1-byte transpose `src [R, C] -> dst [C, R]` in-place (preserves data_ptr)."""
     if (
         not src.is_cuda
         or not dst.is_cuda
-        or src.dtype != torch.int8
-        or dst.dtype != torch.int8
+        or src.element_size() != 1
+        or dst.dtype != src.dtype
         or src.ndim != 2
         or dst.ndim != 2
         or not src.is_contiguous()
@@ -2050,6 +2050,28 @@ def cuda_transpose_i8_2d_inplace(src: torch.Tensor, dst: torch.Tensor) -> bool:
         raise RuntimeError(f"launch_transpose_i8_2d failed with CUDA error {err}")
     _bump_tensor_version(dst)
     return True
+
+
+def _run_transpose_1byte_2d_impl(src: torch.Tensor) -> torch.Tensor:
+    """Pure 1-byte bit-exact 2D transpose `[R, C] -> [C, R]` contiguous (int8/uint8/fp8).
+
+    Prefers the bank-conflict-free 32x32 shared-memory CUDA C kernel (`launch_transpose_i8_2d`)
+    and falls back to eager `uint8` transpose when `nvcc` is unavailable or on CPU.
+    """
+    src_c = src if src.is_contiguous() else src.contiguous()
+    r, c = int(src_c.shape[0]), int(src_c.shape[1])
+    if r == 0 or c == 0:
+        return torch.empty((c, r), device=src_c.device, dtype=src_c.dtype)
+    if src_c.is_cuda:
+        lib = _load_or_build_lib()
+        if lib is not None:
+            out = torch.empty((c, r), device=src_c.device, dtype=src_c.dtype)
+            stream = torch.cuda.current_stream(src_c.device).cuda_stream
+            err = lib.launch_transpose_i8_2d(src_c.data_ptr(), out.data_ptr(), r, c, stream)
+            if err != 0:
+                raise RuntimeError(f"launch_transpose_i8_2d failed with CUDA error {err}")
+            return out
+    return src_c.view(torch.uint8).t().contiguous().view(src_c.dtype)
 
 
 def _run_sm80_int8_gemm_epilogue_bf16_impl(
@@ -2121,6 +2143,36 @@ if _HAS_TORCH_CUSTOM_OP:
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         return torch.empty((a_i8.shape[0], b_i8.shape[0]), device=a_i8.device, dtype=torch.bfloat16)
+
+    @torch.library.custom_op(
+        "lmm::transpose_1byte_2d",
+        mutates_args=(),
+        schema="(Tensor src) -> Tensor",
+    )
+    def _transpose_1byte_2d_op(src: torch.Tensor) -> torch.Tensor:
+        return _run_transpose_1byte_2d_impl(src)
+
+    @_transpose_1byte_2d_op.register_fake
+    def _transpose_1byte_2d_fake(src: torch.Tensor) -> torch.Tensor:
+        return torch.empty((src.shape[1], src.shape[0]), device=src.device, dtype=src.dtype)
+
+
+def cuda_transpose_1byte_2d(src: torch.Tensor) -> torch.Tensor:
+    """Opaque, compile-safe, CUDAGraph-safe 1-byte 2D transpose `[R, C] -> [C, R]` contiguous.
+
+    Supports `float8_e4m3fn`, `float8_e5m2`, `int8`, and `uint8`. Under `torch.compile`, dispatches
+    through `@torch.library.custom_op("lmm::transpose_1byte_2d")` so TorchInductor cannot
+    horizontally fuse row-major FP8 stores with transposed FP8 stores into a single Triton kernel
+    (avoiding the sm_89 CUDA 12.x `ptxas` miscompilation — PyTorch #210854 / Triton #13052 —
+    while keeping 0 Dynamo graph breaks and full `regional_cudagraphs` compatibility).
+    """
+    if src.ndim != 2 or src.element_size() != 1:
+        raise ValueError(
+            f"cuda_transpose_1byte_2d requires a 2D 1-byte tensor, got shape={tuple(src.shape)} dtype={src.dtype}."
+        )
+    if torch.compiler.is_compiling() and _HAS_TORCH_CUSTOM_OP:
+        return _transpose_1byte_2d_op(src)
+    return _run_transpose_1byte_2d_impl(src)
 
 
 def cuda_sm80_int8_gemm_epilogue_bf16(

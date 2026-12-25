@@ -20,6 +20,7 @@ import torch.nn.functional as F
 from .cuda_kernels import (
     cuda_rmsnorm_bwd_scaled_bf16,
     cuda_sm80_int8_gemm_epilogue_bf16,
+    cuda_transpose_1byte_2d,
     cuda_transpose_i8_2d_inplace,
     sm80_int8_gemm_available,
 )
@@ -384,10 +385,12 @@ class FastTernaryLinearFn(torch.autograd.Function):
             if cached_w_fp8_t is not None:
                 w_fp8_t = cached_w_fp8_t
             elif cached_w_fp8 is not None:
-                w_fp8_t = cached_w_fp8.t().contiguous()
+                w_fp8_t = cuda_transpose_1byte_2d(cached_w_fp8)
             else:
                 assert w_i8 is not None
-                w_fp8_t = w_i8.contiguous().to(torch.bfloat16).to(torch.float8_e4m3fn).t().contiguous()
+                w_fp8_t = cuda_transpose_1byte_2d(
+                    w_i8.contiguous().to(torch.bfloat16).to(torch.float8_e4m3fn)
+                )
             ctx.save_for_backward(x_fp8_saved, sx_fp8_saved, w_fp8_t, sw)
             ctx.use_fp8_bwd = True
             ctx.fp8_saved_act = True
@@ -1360,7 +1363,8 @@ class BitLinear(nn.Module):
                     self._cached_w_i8.to(torch.bfloat16).to(torch.float8_e4m3fn)
                 )
                 if self._cached_w_fp8_t is not None:
-                    self._cached_w_fp8_t.copy_(self._cached_w_fp8.t())
+                    if not cuda_transpose_i8_2d_inplace(self._cached_w_fp8, self._cached_w_fp8_t):
+                        self._cached_w_fp8_t.copy_(self._cached_w_fp8.t())
 
         self._cache_key = key
         if enable_compiled_cache:
