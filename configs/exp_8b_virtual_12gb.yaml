@@ -1,0 +1,126 @@
+# Experimental Ultra-Low-VRAM Feasibility Config (Research Fork: exp/ultra-low-vram-8b)
+# Target Hardware: Local NVIDIA RTX 3060 (12 GB VRAM) + 32 GB System RAM
+# Scale: 4.19B real parameters / 10.12B virtual parameters | EffBits = 0.6069
+#   - Linear (2-bit GPU + BF16/INT4 in CPU RAM): 3.68B params -> ~878 MiB VRAM / ~10.4 GB RAM
+#   - Engram (sparse CPU-offloaded tables):      383M params  -> ~0 MiB VRAM   / ~2.1 GB RAM
+#   - Embeddings + Norms + k_rope (GPU INT4):    124M params  -> ~595 MiB VRAM
+#   - Gradients (In-Backward LOMO, GA=1):        ~0 MiB persistent GPU VRAM (~40 MiB single-layer transient)
+#
+# RULE: Isolated research fork only (exp/ultra-low-vram-8b); never silently alters main configs.
+
+seed: 42
+
+precision:
+  master_dtype: bf16
+  autocast_dtype: bf16
+  use_autocast: true
+  stochastic_rounding: true
+  optimizer_state_dtype: int4
+  optimizer_state_block_size: 256
+  optimizer_state_stochastic_rounding: true
+
+model:
+  backend: "mla"
+  vocab_size: 151936                        # Qwen2.5 factorized tied embeddings (768 <-> 4608)
+  embed_dim: 768
+  hidden_size: 4608
+  num_layers: 40
+  num_heads: 36
+  num_kv_heads: 36
+  intermediate_size: 14336
+  max_seq_len: 1024
+  rms_norm_eps: 1.0e-6
+  rope_theta: 10000.0
+  tie_word_embeddings: true
+
+  mla:
+    num_heads: 36
+    kv_lora_rank: 512                       # 512 + 32 = 544 vs 9216 full MHA (94.1% KV-cache savings)
+    q_lora_rank: 1536
+    qk_nope_head_dim: 96                    # 96 + 32 = 128 native FlashAttention-2 head dim
+    qk_rope_head_dim: 32
+    v_head_dim: 128
+
+  bitlinear:
+    enabled: true
+    mode: "lowrank_bitlinear"
+    target_bits: 0.56
+    edge_blocks_quant_mode: "bitlinear"     # Block 0 & 39 = 1.58-Bit, Inner 1..38 = 0.56-Bit -> EffBits = 0.6069
+    rank_align: 64
+    skip_redundant_double_norm: true
+    selective_int8_mm: true
+    fast_ternary_autograd: true
+    cache_quantized_weights: false          # 2-bit packed weights live directly on GPU (0.25 B/param)
+    matmul_backend: "auto"
+    use_triton_kernels: true
+    eps: 1.0e-5
+
+  engram:
+    enabled: true
+    layer_indices: [3, 7, 11, 15, 19, 23, 27, 31, 35, 39]
+    table_size: 65536
+    ngram_orders: [2, 3]
+    num_heads: 4
+    head_dim: 64
+    conv_kernel_size: 4
+
+  mamba_adapter:
+    enabled: false
+    backend: "pytorch_ssm"
+    num_layers: 1
+    d_state: 16
+    d_conv: 4
+    expand: 2
+    num_memory_tokens: 1
+
+data:
+  dataset_name: "HuggingFaceFW/fineweb-edu"
+  dataset_config: "sample-10BT"
+  split: "train"
+  text_column: "text"
+  tokenizer_name: "Qwen/Qwen2.5-0.5B"
+  streaming: true                           # HARD RULE: Must always remain true
+  shuffle_buffer_size: 1000
+  context_len: 128
+  target_len: 384                           # 512 full supervised window (train_on_context=true)
+  train_on_context: true
+  mask_doc_boundaries: true
+  reset_attention_at_eos: false
+
+training:
+  device: "cuda"
+  optimizer: "adamw_fused"
+  gradient_checkpointing: true
+  gradient_checkpointing_ratio: 1.0
+  gradient_checkpointing_mode: "block"
+  use_liger_cross_entropy: false
+  use_chunked_cross_entropy: true
+  chunked_ce_chunk_size: 256
+  torch_compile: false
+  compile_mode: "regional"
+  learning_rate: 1.5e-4
+  min_learning_rate: 1.5e-5
+  weight_decay: 0.05
+  betas: [0.9, 0.95]
+  grad_clip_norm: 1.0
+  max_steps: 10                             # Feasibility probe: 10 real training steps on RTX 3060 12 GB
+  batch_size: 1
+  grad_accum_steps: 1                       # Pure LOMO (in-backward layer update, 0 persistent grad VRAM/RAM)
+  warmup_steps: 3
+  lr_schedule: "cosine"
+
+checkpoint:
+  dir: "checkpoints/exp_8b_virtual_12gb"
+  save_every_steps: 999999                  # Probe config; set e.g. 500 for real runs
+  save_total_limit: 2                       # HARD RULE: Must never exceed 2
+  resume_from_checkpoint: false
+
+logging:
+  output_dir: "runs"
+  run_name: "exp_8b_virtual_12gb"
+  timestamped_naming: true
+  log_every_steps: 1
+  write_csv: true
+  write_jsonl: true
+
+generation: null
