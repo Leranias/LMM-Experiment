@@ -23,3 +23,9 @@ Diese Regeln sind **NICHT VERHANDELBAR** und gelten verbindlich für jede Sessio
 ## 5. Git-Disziplin & Modell-Auswahl
 - Nach jedem lauffähigen Meilenstein wird sauber committed, damit kaputte Experimente sofort zurückgerollt werden können.
 - Für dieses Projekt wird ausschließlich ein Gemini-Modell in Antigravity verwendet.
+
+## 6. Public-Repo Secret- & Privacy-Schutz (Zero-Leak-Regel)
+- Dieses Repository ist **öffentlich (Public)** auf GitHub (`Leranias/LMM-Experiment`).
+- **Niemals** Tokens (`GITHUB_TOKEN`, `HF_TOKEN`, API-Keys), Passwörter, Private Keys, echte E-Mail-Adressen oder persönliche lokale Systempfade in Code, Configs, Notebooks, Docs oder Log-/Summary-Dateien committen.
+- Alle generierten Logs/Summaries, die ins Repo wandern, dürfen ausschließlich **repo-relative Pfade** enthalten; Git-Commits erfolgen ausschließlich unter der verifizierten GitHub-Noreply-Identität (`Leranias <151139865+Leranias@users.noreply.github.com>`).
+- Ein lokaler `.git/hooks/pre-commit`-Guard prüft jeden Commit vorab automatisch und blockiert bei Verdacht hart (niemals per `--no-verify` umgehen!).
