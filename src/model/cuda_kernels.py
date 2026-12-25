@@ -152,6 +152,38 @@ def _load_or_build_lib() -> ctypes.CDLL | None:
         ]
         lib.launch_quant_ternary_bf16.restype = ctypes.c_int
 
+        lib.launch_fp8_e4m3_sr_int4_adamw.argtypes = [
+            ctypes.c_void_p,   # w_fp8
+            ctypes.c_void_p,   # g
+            ctypes.c_void_p,   # mq
+            ctypes.c_void_p,   # msc
+            ctypes.c_void_p,   # vq
+            ctypes.c_void_p,   # vsc
+            ctypes.c_int64,    # n_elems
+            ctypes.c_int,      # block_size
+            ctypes.c_float,    # beta1
+            ctypes.c_float,    # beta2
+            ctypes.c_float,    # eps
+            ctypes.c_float,    # decay_factor
+            ctypes.c_float,    # step_size
+            ctypes.c_float,    # inv_sqrt_bc2
+            ctypes.c_float,    # w_scale
+            ctypes.c_uint32,   # rng_seed
+            ctypes.c_int,      # use_sr
+            ctypes.c_int,      # use_state_sr
+            ctypes.c_void_p,   # stream
+        ]
+        lib.launch_fp8_e4m3_sr_int4_adamw.restype = ctypes.c_int
+
+        lib.launch_dequant_fp8_e4m3_to_bf16.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.c_float,
+            ctypes.c_void_p,
+        ]
+        lib.launch_dequant_fp8_e4m3_to_bf16.restype = ctypes.c_int
+
         _LIB = lib
     except Exception as exc:
         _BUILD_ERROR = f"Failed to load compiled CUDA kernel DLL: {exc}"
@@ -358,3 +390,93 @@ def cuda_quant_ternary_bf16(
     if err != 0:
         raise RuntimeError(f"launch_quant_ternary_bf16 failed with CUDA error {err}")
     return out
+
+
+def cuda_fp8_e4m3_sr_int4_adamw_inplace(
+    w_fp8_u8: torch.Tensor,
+    g: torch.Tensor,
+    m_q_packed: torch.Tensor,
+    m_sc: torch.Tensor,
+    v_q_packed: torch.Tensor,
+    v_sc: torch.Tensor,
+    *,
+    block_size: int,
+    beta1: float,
+    beta2: float,
+    eps: float,
+    decay_factor: float,
+    step_size: float,
+    inv_sqrt_bc2: float,
+    rng_seed: int,
+    use_sr: bool = True,
+    use_state_sr: bool = True,
+    w_scale: float = 1.0,
+) -> bool:
+    """1-pass native CUDA FP8 E4M3FN master weight + IEEE-754 SR + INT4 states (2.03 B/param)."""
+    if (
+        not w_fp8_u8.is_cuda
+        or w_fp8_u8.dtype not in (torch.uint8, torch.float8_e4m3fn)
+        or g.dtype != torch.bfloat16
+        or not w_fp8_u8.is_contiguous()
+        or not g.is_contiguous()
+        or block_size < 64
+        or block_size > 1024
+        or (block_size % 2 != 0)
+        or torch.compiler.is_compiling()
+    ):
+        return False
+    lib = _load_or_build_lib()
+    if lib is None:
+        return False
+    stream = torch.cuda.current_stream(w_fp8_u8.device).cuda_stream
+    err = lib.launch_fp8_e4m3_sr_int4_adamw(
+        w_fp8_u8.data_ptr(),
+        g.data_ptr(),
+        m_q_packed.data_ptr(),
+        m_sc.data_ptr(),
+        v_q_packed.data_ptr(),
+        v_sc.data_ptr(),
+        int(w_fp8_u8.numel()),
+        int(block_size),
+        float(beta1),
+        float(beta2),
+        float(eps),
+        float(decay_factor),
+        float(step_size),
+        float(inv_sqrt_bc2),
+        float(w_scale),
+        int(rng_seed) & 0xFFFFFFFF,
+        1 if use_sr else 0,
+        1 if use_state_sr else 0,
+        stream,
+    )
+    if err != 0:
+        raise RuntimeError(f"launch_fp8_e4m3_sr_int4_adamw failed with CUDA error {err}")
+    _bump_tensor_version(w_fp8_u8)
+    return True
+
+
+def cuda_dequant_fp8_e4m3_to_bf16(
+    w_fp8_u8: torch.Tensor,
+    w_scale: float = 1.0,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """1-pass native CUDA FP8 E4M3FN uint8 -> BF16 dequantization (works on sm_86 Ampere+)."""
+    if (
+        not w_fp8_u8.is_cuda
+        or w_fp8_u8.dtype not in (torch.uint8, torch.float8_e4m3fn)
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    lib = _load_or_build_lib()
+    if lib is None:
+        return None
+    w_c = w_fp8_u8.contiguous()
+    res = torch.empty(w_c.shape, device=w_c.device, dtype=torch.bfloat16) if out is None else out
+    stream = torch.cuda.current_stream(w_c.device).cuda_stream
+    err = lib.launch_dequant_fp8_e4m3_to_bf16(
+        w_c.data_ptr(), res.data_ptr(), int(w_c.numel()), float(w_scale), stream
+    )
+    if err != 0:
+        raise RuntimeError(f"launch_dequant_fp8_e4m3_to_bf16 failed with CUDA error {err}")
+    return res

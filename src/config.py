@@ -15,7 +15,12 @@ from typing import Any
 import torch
 import yaml
 
-ALLOWED_MASTER_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}
+ALLOWED_MASTER_DTYPES = {
+    "fp32": torch.float32,
+    "bf16": torch.bfloat16,
+    "fp16": torch.float16,
+    "fp8_e4m3": torch.bfloat16,
+}
 ALLOWED_AUTOCAST_DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
 ALLOWED_OPTIMIZER_STATE_DTYPES = {
     "fp32": torch.float32,
@@ -98,6 +103,7 @@ class EngramConfig:
     num_heads: int
     head_dim: int
     conv_kernel_size: int
+    offload_to_cpu: bool = False
 
 
 @dataclass(frozen=True)
@@ -223,6 +229,8 @@ class TrainLoopConfig:
     chunked_ce_chunk_size: int = 512
     torch_compile: bool = False
     compile_mode: str = "default"
+    in_backward_step: bool = False
+    lomo_per_param_clip: float = 0.35
 
 
 @dataclass(frozen=True)
@@ -307,15 +315,15 @@ def _parse_precision(raw: dict[str, Any]) -> PrecisionConfig:
             f"Invalid precision.optimizer_state_block_size={optimizer_state_block_size}. "
             "Must be a power of 2 >= 16 (e.g. 256, 512, 2048)."
         )
-    if stochastic_rounding and master_dtype != "bf16":
+    if stochastic_rounding and master_dtype not in ("bf16", "fp8_e4m3"):
         raise ConfigValidationError(
-            f"Invalid config: precision.stochastic_rounding=true requires precision.master_dtype='bf16', "
-            f"got master_dtype='{master_dtype}'. Refusing silent no-op per AGENTS.md."
+            f"Invalid config: precision.stochastic_rounding=true requires precision.master_dtype='bf16' "
+            f"(or 'fp8_e4m3'), got master_dtype='{master_dtype}'. Refusing silent no-op per AGENTS.md."
         )
-    if optimizer_state_dtype != "fp32" and master_dtype != "bf16":
+    if optimizer_state_dtype != "fp32" and master_dtype not in ("bf16", "fp8_e4m3"):
         raise ConfigValidationError(
             f"Invalid config: precision.optimizer_state_dtype='{optimizer_state_dtype}' requires "
-            f"precision.master_dtype='bf16', got master_dtype='{master_dtype}'."
+            f"precision.master_dtype in ('bf16', 'fp8_e4m3'), got master_dtype='{master_dtype}'."
         )
     if optimizer_state_stochastic_rounding and optimizer_state_dtype not in ("int8", "int4", "bf16"):
         raise ConfigValidationError(
@@ -323,6 +331,28 @@ def _parse_precision(raw: dict[str, Any]) -> PrecisionConfig:
             f"precision.optimizer_state_dtype in ('int8', 'int4', 'bf16'), got '{optimizer_state_dtype}'. "
             "Refusing silent no-op per AGENTS.md."
         )
+    if master_dtype == "fp8_e4m3":
+        if not stochastic_rounding:
+            raise ConfigValidationError(
+                "Invalid config: precision.master_dtype='fp8_e4m3' requires "
+                "precision.stochastic_rounding=true (FP8 RNE freezes ternary weights). "
+                "Refusing silent fallback per AGENTS.md."
+            )
+        if optimizer_state_dtype != "int4":
+            raise ConfigValidationError(
+                "Invalid config: precision.master_dtype='fp8_e4m3' requires "
+                f"precision.optimizer_state_dtype='int4', got '{optimizer_state_dtype}'."
+            )
+        if not optimizer_state_stochastic_rounding:
+            raise ConfigValidationError(
+                "Invalid config: precision.master_dtype='fp8_e4m3' requires "
+                "precision.optimizer_state_stochastic_rounding=true."
+            )
+        if optimizer_state_block_size < 64 or optimizer_state_block_size > 1024:
+            raise ConfigValidationError(
+                "Invalid config: precision.master_dtype='fp8_e4m3' requires "
+                f"precision.optimizer_state_block_size in [64, 1024], got {optimizer_state_block_size}."
+            )
     return PrecisionConfig(
         master_dtype=master_dtype,
         autocast_dtype=autocast_dtype,
@@ -514,14 +544,21 @@ def _parse_model(raw: dict[str, Any]) -> ModelConfig:
     ngram_orders = tuple(int(n) for n in _require(eg_raw, "ngram_orders", "model.engram"))
     if not ngram_orders or any(n < 1 for n in ngram_orders):
         raise ConfigValidationError("model.engram.ngram_orders must contain positive integers >= 1.")
+    engram_enabled = bool(_require(eg_raw, "enabled", "model.engram"))
+    engram_offload_to_cpu = bool(eg_raw.get("offload_to_cpu", False))
+    if engram_offload_to_cpu and not engram_enabled:
+        raise ConfigValidationError(
+            "Invalid config: model.engram.offload_to_cpu=true requires model.engram.enabled=true."
+        )
     engram = EngramConfig(
-        enabled=bool(_require(eg_raw, "enabled", "model.engram")),
+        enabled=engram_enabled,
         layer_indices=layer_indices,
         table_size=int(_require(eg_raw, "table_size", "model.engram")),
         ngram_orders=ngram_orders,
         num_heads=int(_require(eg_raw, "num_heads", "model.engram")),
         head_dim=int(_require(eg_raw, "head_dim", "model.engram")),
         conv_kernel_size=int(_require(eg_raw, "conv_kernel_size", "model.engram")),
+        offload_to_cpu=engram_offload_to_cpu,
     )
     if engram.table_size < 16 or engram.num_heads < 1 or engram.head_dim < 1:
         raise ConfigValidationError("Invalid Engram table_size / num_heads / head_dim.")
@@ -609,6 +646,14 @@ def parse_config(raw: dict[str, Any]) -> ExperimentConfig:
     seed = int(_require(raw, "seed", "root"))
     precision = _parse_precision(raw)
     model = _parse_model(raw)
+    if precision.master_dtype == "fp8_e4m3":
+        raise ConfigValidationError(
+            "precision.master_dtype='fp8_e4m3' is only supported in streaming training configs (parse_train_config)."
+        )
+    if model.engram.offload_to_cpu:
+        raise ConfigValidationError(
+            "model.engram.offload_to_cpu=true is only supported in streaming training configs (parse_train_config)."
+        )
 
     t_raw = _require(raw, "training", "root")
     optimizer = str(_require(t_raw, "optimizer", "training"))
@@ -784,8 +829,77 @@ def parse_train_config(raw: dict[str, Any]) -> TrainExperimentConfig:
             f"Invalid training.compile_mode='{compile_mode}'. Allowed: {sorted(ALLOWED_COMPILE_MODES)}"
         )
 
+    device_str = str(_require(t_raw, "device", "training"))
+    torch_compile = bool(t_raw.get("torch_compile", False))
+    in_backward_step = bool(t_raw.get("in_backward_step", False))
+    lomo_per_param_clip = float(t_raw.get("lomo_per_param_clip", 0.35))
+    if lomo_per_param_clip < 0.0:
+        raise ConfigValidationError(
+            f"Invalid training.lomo_per_param_clip={lomo_per_param_clip}. Must be >= 0.0."
+        )
+
+    if precision.master_dtype == "fp8_e4m3":
+        if optimizer not in ("adamw", "adamw_fused"):
+            raise ConfigValidationError(
+                "Invalid config: precision.master_dtype='fp8_e4m3' requires "
+                f"training.optimizer in ('adamw', 'adamw_fused'), got '{optimizer}'."
+            )
+        if not model.bitlinear.enabled or model.bitlinear.mode not in (
+            "1.58bit",
+            "1bit",
+            "lowrank_bitlinear",
+        ):
+            raise ConfigValidationError(
+                "Invalid config: precision.master_dtype='fp8_e4m3' requires "
+                "model.bitlinear.enabled=true and mode in ('1.58bit', '1bit', 'lowrank_bitlinear'), "
+                f"got enabled={model.bitlinear.enabled}, mode='{model.bitlinear.mode}'."
+            )
+        if not device_str.startswith("cuda"):
+            raise ConfigValidationError(
+                "Invalid config: precision.master_dtype='fp8_e4m3' requires a CUDA device "
+                f"(training.device='cuda...'), got '{device_str}'. Refusing silent fallback per AGENTS.md."
+            )
+        if torch_compile:
+            raise ConfigValidationError(
+                "Invalid config: precision.master_dtype='fp8_e4m3' is incompatible with "
+                "training.torch_compile=true (uses native CUDA ctypes autograd)."
+            )
+
+    if in_backward_step:
+        if precision.master_dtype not in ("bf16", "fp8_e4m3"):
+            raise ConfigValidationError(
+                "Invalid config: training.in_backward_step=true (LOMO) requires "
+                f"precision.master_dtype in ('bf16', 'fp8_e4m3'), got '{precision.master_dtype}'."
+            )
+        if precision.optimizer_state_dtype not in ("int4", "int8"):
+            raise ConfigValidationError(
+                "Invalid config: training.in_backward_step=true (LOMO) requires "
+                f"precision.optimizer_state_dtype in ('int4', 'int8'), got '{precision.optimizer_state_dtype}'."
+            )
+        if optimizer not in ("adamw", "adamw_fused"):
+            raise ConfigValidationError(
+                "Invalid config: training.in_backward_step=true (LOMO) requires "
+                f"training.optimizer in ('adamw', 'adamw_fused'), got '{optimizer}'."
+            )
+        if grad_accum_steps != 1:
+            raise ConfigValidationError(
+                "Invalid config: training.in_backward_step=true (LOMO) requires "
+                f"training.grad_accum_steps=1, got {grad_accum_steps}."
+            )
+        if torch_compile:
+            raise ConfigValidationError(
+                "Invalid config: training.in_backward_step=true (LOMO) is incompatible with "
+                "training.torch_compile=true."
+            )
+
+    if model.engram.offload_to_cpu and torch_compile:
+        raise ConfigValidationError(
+            "Invalid config: model.engram.offload_to_cpu=true is incompatible with "
+            "training.torch_compile=true."
+        )
+
     training = TrainLoopConfig(
-        device=str(_require(t_raw, "device", "training")),
+        device=device_str,
         optimizer=optimizer,
         learning_rate=float(_require(t_raw, "learning_rate", "training")),
         min_learning_rate=float(_require(t_raw, "min_learning_rate", "training")),
@@ -803,8 +917,10 @@ def parse_train_config(raw: dict[str, Any]) -> TrainExperimentConfig:
         use_liger_cross_entropy=use_liger_cross_entropy,
         use_chunked_cross_entropy=use_chunked_cross_entropy,
         chunked_ce_chunk_size=chunked_ce_chunk_size,
-        torch_compile=bool(t_raw.get("torch_compile", False)),
+        torch_compile=torch_compile,
         compile_mode=compile_mode,
+        in_backward_step=in_backward_step,
+        lomo_per_param_clip=lomo_per_param_clip,
     )
 
     checkpoint = _parse_checkpoint(raw, require_cleanup_flag=False)

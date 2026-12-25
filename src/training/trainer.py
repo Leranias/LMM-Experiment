@@ -38,6 +38,12 @@ from src.model.dummy_model import (
 )
 from src.training.checkpoint import CheckpointManager, unwrap_model
 from src.training.low_precision_optim import BF16MasterAdamW, estimate_static_bytes_per_param
+from src.training.low_vram_modes import (
+    FP8E4M3MasterEngine,
+    PureGPULOMOOptimizer,
+    TrainableCPUOffloadEngram,
+    offload_engram_tables_to_cpu,
+)
 from src.training.metrics import (
     BaselineMetricsLogger,
     StepMetrics,
@@ -74,8 +80,56 @@ def _resolve_device(requested_device: str) -> tuple[torch.device, str]:
     return device, "cpu"
 
 
-def _build_optimizer(model: nn.Module, cfg: TrainExperimentConfig) -> torch.optim.Optimizer:
+def _build_optimizer(
+    model: nn.Module,
+    cfg: TrainExperimentConfig,
+    *,
+    device: torch.device | None = None,
+) -> torch.optim.Optimizer:
     opt_name = cfg.training.optimizer
+    in_backward_step = bool(getattr(cfg.training, "in_backward_step", False))
+    lomo_per_param_clip = float(getattr(cfg.training, "lomo_per_param_clip", 0.35))
+
+    if cfg.precision.master_dtype == "fp8_e4m3":
+        if opt_name not in ("adamw", "adamw_fused"):
+            raise RuntimeError(
+                f"FP8 E4M3 master weights require optimizer 'adamw' or 'adamw_fused', got '{opt_name}'."
+            )
+        target_dev = device if device is not None else next(model.parameters()).device
+        return FP8E4M3MasterEngine(
+            model,
+            device=target_dev,
+            lr=cfg.training.learning_rate,
+            betas=cfg.training.betas,
+            weight_decay=cfg.training.weight_decay,
+            block_size=cfg.precision.optimizer_state_block_size,
+            in_backward_step=in_backward_step,
+            per_param_clip=lomo_per_param_clip,
+            sr_seed=cfg.seed,
+        )
+
+    if in_backward_step:
+        if cfg.precision.master_dtype != "bf16":
+            raise RuntimeError(
+                f"PureGPULOMOOptimizer requires BF16 master weights, got '{cfg.precision.master_dtype}'."
+            )
+        if opt_name not in ("adamw", "adamw_fused"):
+            raise RuntimeError(
+                f"PureGPULOMOOptimizer requires optimizer 'adamw' or 'adamw_fused', got '{opt_name}'."
+            )
+        return PureGPULOMOOptimizer(
+            model.named_parameters(),
+            lr=cfg.training.learning_rate,
+            betas=cfg.training.betas,
+            weight_decay=cfg.training.weight_decay,
+            state_dtype=cfg.precision.optimizer_state_dtype,  # type: ignore[arg-type]
+            block_size=cfg.precision.optimizer_state_block_size,
+            per_param_clip=lomo_per_param_clip,
+            stochastic_rounding=cfg.precision.stochastic_rounding,
+            state_stochastic_rounding=cfg.precision.optimizer_state_stochastic_rounding,
+            sr_seed=cfg.seed,
+        )
+
     if cfg.precision.master_dtype == "bf16":
         if opt_name not in ("adamw", "adamw_fused"):
             raise RuntimeError(
@@ -167,6 +221,7 @@ def _check_and_clip_grads(
     *,
     compute_module_breakdown: bool = False,
     extra_scalars: list[torch.Tensor] | None = None,
+    extra_sq_norm: float = 0.0,
 ) -> dict[str, Any]:
     """Fused 1-sync gradient finiteness check, norm measurement, extra scalar readout, and clipping.
 
@@ -183,12 +238,19 @@ def _check_and_clip_grads(
 
     if not grads:
         extra_vals = [float(t.item()) for t in (extra_scalars or [])]
+        total_norm = math.sqrt(max(0.0, extra_sq_norm))
+        clip_coef = (
+            max_norm / (total_norm + 1e-6)
+            if (max_norm > 0.0 and total_norm > max_norm)
+            else 1.0
+        )
         return {
-            "total": 0.0,
+            "total": total_norm,
             "bitlinear": 0.0,
             "engram": 0.0,
             "mamba_adapter": 0.0,
             "extra_scalars": extra_vals,
+            "clip_coef": clip_coef,
         }
 
     # Single fused multi-tensor CUDA kernel computing exact FP32 L2 norm for every gradient tensor
@@ -200,11 +262,17 @@ def _check_and_clip_grads(
     if extra_scalars:
         sync_vec = torch.stack([total_norm_t] + [t.to(torch.float32).reshape(()) for t in extra_scalars])
         synced = sync_vec.cpu().tolist()
-        total_norm = float(synced[0])
+        gpu_norm = float(synced[0])
         extra_vals = [float(v) for v in synced[1:]]
     else:
-        total_norm = float(total_norm_t.item())
+        gpu_norm = float(total_norm_t.item())
         extra_vals = []
+
+    total_norm = (
+        math.sqrt(gpu_norm * gpu_norm + extra_sq_norm)
+        if (extra_sq_norm > 0.0 and math.isfinite(gpu_norm))
+        else gpu_norm
+    )
 
     if not math.isfinite(total_norm):
         bad = [n for n, g in zip(names, grads) if not torch.isfinite(g).all()]
@@ -213,9 +281,11 @@ def _check_and_clip_grads(
             "Aborting without modifying config per AGENTS.md."
         )
 
+    clip_coef = 1.0
     if max_norm > 0.0:
-        clip_coef = max_norm / (total_norm + 1e-6)
-        if clip_coef < 1.0:
+        cand_coef = max_norm / (total_norm + 1e-6)
+        if cand_coef < 1.0:
+            clip_coef = cand_coef
             torch._foreach_mul_(grads, clip_coef)
 
     if not compute_module_breakdown:
@@ -225,6 +295,7 @@ def _check_and_clip_grads(
             "engram": 0.0,
             "mamba_adapter": 0.0,
             "extra_scalars": extra_vals,
+            "clip_coef": clip_coef,
         }
 
     # Single bulk D2H transfer ONLY on logging steps
@@ -237,6 +308,7 @@ def _check_and_clip_grads(
         "engram": sq["engram"] ** 0.5,
         "mamba_adapter": sq["mamba_adapter"] ** 0.5,
         "extra_scalars": extra_vals,
+        "clip_coef": clip_coef,
     }
 
 
@@ -259,12 +331,22 @@ def train_streaming(
         torch.backends.cudnn.allow_tf32 = True
 
     expected_master = cfg.precision.torch_master_dtype()
-    raw_model = DummyQwenHybridModel(cfg.model).to(device=device)
-    if expected_master != torch.float32:
-        # Cast trainable master weights to expected_master while preserving int64 hash tables,
-        # FP32 RoPE tables, FP32 EMA accumulators, and tied embedding/LM-head parameter identity.
-        for param in raw_model.parameters():
-            param.data = param.data.to(dtype=expected_master)
+    cpu_engrams: list[TrainableCPUOffloadEngram] = []
+    if cfg.model.engram.offload_to_cpu:
+        # Build on CPU first so large Engram tables stay strictly in host RAM and never spike GPU VRAM.
+        raw_model = DummyQwenHybridModel(cfg.model)
+        if expected_master != torch.float32:
+            for param in raw_model.parameters():
+                param.data = param.data.to(dtype=expected_master)
+        cpu_engrams = offload_engram_tables_to_cpu(raw_model)
+        raw_model = raw_model.to(device=device)
+    else:
+        raw_model = DummyQwenHybridModel(cfg.model).to(device=device)
+        if expected_master != torch.float32:
+            # Cast trainable master weights to expected_master while preserving int64 hash tables,
+            # FP32 RoPE tables, FP32 EMA accumulators, and tied embedding/LM-head parameter identity.
+            for param in raw_model.parameters():
+                param.data = param.data.to(dtype=expected_master)
     ckpt_layers = raw_model.set_gradient_checkpointing(
         cfg.training.gradient_checkpointing,
         ratio=cfg.training.gradient_checkpointing_ratio,
@@ -281,7 +363,9 @@ def train_streaming(
                 f"Master weight dtype violation on '{name}': {param.dtype} != {expected_master}"
             )
 
-    optimizer = _build_optimizer(raw_model, cfg)
+    optimizer = _build_optimizer(raw_model, cfg, device=device)
+    if isinstance(optimizer, FP8E4M3MasterEngine):
+        optimizer.verify_fp8_invariants()
     scheduler = _build_scheduler(optimizer, cfg)
     ckpt_mgr = CheckpointManager(
         checkpoint_dir=cfg.checkpoint.dir,
@@ -297,12 +381,15 @@ def train_streaming(
     if cfg.checkpoint.resume_from_checkpoint:
         latest = ckpt_mgr.latest_checkpoint()
         if latest is not None:
+            load_map_location: str | torch.device = (
+                "cpu" if cfg.model.engram.offload_to_cpu else device
+            )
             payload = ckpt_mgr.load(
                 model=raw_model,
                 optimizer=optimizer,
                 scheduler=scheduler,
                 checkpoint_path=latest,
-                map_location=device,
+                map_location=load_map_location,
             )
             start_step = int(payload["step"])
             extra = payload.get("extra_state", {})
@@ -394,6 +481,8 @@ def train_streaming(
                 optimizer_state_dtype=cfg.precision.optimizer_state_dtype,
                 matmul_backend=cfg.model.bitlinear.matmul_backend,
                 optimizer=cfg.training.optimizer,
+                in_backward_step=cfg.training.in_backward_step,
+                engram_cpu_offload=cfg.model.engram.offload_to_cpu,
             )
             active_run_id = build_timestamped_run_id(
                 cfg.logging.run_name, device_name, prec_tag
@@ -434,23 +523,33 @@ def train_streaming(
             optimizer=cfg.training.optimizer,
             optimizer_state_dtype=cfg.precision.optimizer_state_dtype,
             optimizer_state_block_size=cfg.precision.optimizer_state_block_size,
+            in_backward_step=cfg.training.in_backward_step,
         )
-        opt_compile_tag = (
-            f", compile={optimizer.compile_step_active}"
-            if isinstance(optimizer, BF16MasterAdamW)
-            else ""
-        )
-        opt_label = (
-            f"BF16MasterAdamW(sr={cfg.precision.stochastic_rounding}, "
-            f"state={cfg.precision.optimizer_state_dtype}, bs={cfg.precision.optimizer_state_block_size}, "
-            f"m_sr={cfg.precision.optimizer_state_stochastic_rounding}{opt_compile_tag})"
-            if cfg.precision.master_dtype == "bf16"
-            else cfg.training.optimizer
-        )
+        if isinstance(optimizer, FP8E4M3MasterEngine):
+            opt_label = (
+                f"FP8E4M3MasterEngine(sr=True, state=int4+mSR, bs={cfg.precision.optimizer_state_block_size}, "
+                f"lomo={cfg.training.in_backward_step})"
+            )
+        elif isinstance(optimizer, PureGPULOMOOptimizer):
+            opt_label = (
+                f"PureGPULOMOOptimizer(sr={cfg.precision.stochastic_rounding}, "
+                f"state={cfg.precision.optimizer_state_dtype}, bs={cfg.precision.optimizer_state_block_size}, "
+                f"m_sr={cfg.precision.optimizer_state_stochastic_rounding}, clip={cfg.training.lomo_per_param_clip})"
+            )
+        elif isinstance(optimizer, BF16MasterAdamW):
+            opt_label = (
+                f"BF16MasterAdamW(sr={cfg.precision.stochastic_rounding}, "
+                f"state={cfg.precision.optimizer_state_dtype}, bs={cfg.precision.optimizer_state_block_size}, "
+                f"m_sr={cfg.precision.optimizer_state_stochastic_rounding}, compile={optimizer.compile_step_active})"
+            )
+        else:
+            opt_label = cfg.training.optimizer
         print(
             f"[Speed] Arch={cfg.model.backend} | Master={cfg.precision.master_dtype} "
             f"(SR={cfg.precision.stochastic_rounding}, {static_bpp:.2f} B/param static) | "
-            f"Opt={opt_label} | LigerCE={liger_active} (req={cfg.training.use_liger_cross_entropy}) | "
+            f"Opt={opt_label} | InBackwardLOMO={cfg.training.in_backward_step} | "
+            f"EngramCPUOffload={cfg.model.engram.offload_to_cpu} | "
+            f"LigerCE={liger_active} (req={cfg.training.use_liger_cross_entropy}) | "
             f"ChunkedCE={cfg.training.use_chunked_cross_entropy}(csz={cfg.training.chunked_ce_chunk_size}) | "
             f"CkptRatio={cfg.training.gradient_checkpointing_ratio:.2f}({len(ckpt_layers)}/{cfg.model.num_layers}) | "
             f"Compile={compile_active} (CompileMode={cfg.training.compile_mode}, {compile_mode_desc}) | "
@@ -490,7 +589,13 @@ def train_streaming(
             is_log_step = (
                 step == 1 or step % cfg.logging.log_every_steps == 0 or step == effective_end_step
             )
-            optimizer.zero_grad(set_to_none=True)
+            if isinstance(optimizer, (PureGPULOMOOptimizer, FP8E4M3MasterEngine)):
+                optimizer.begin_step()
+            if not cfg.training.in_backward_step:
+                optimizer.zero_grad(set_to_none=True)
+            for eng in cpu_engrams:
+                eng.clear_pending_grads()
+
             loss_accum_t = torch.zeros((), device=device, dtype=torch.float32)
             aux_accum_t: torch.Tensor | None = None
             inv_accum = 1.0 / float(cfg.training.grad_accum_steps)
@@ -546,32 +651,99 @@ def train_streaming(
                     aux_term = aux_loss.detach().float() * inv_accum
                     aux_accum_t = aux_term if aux_accum_t is None else aux_accum_t + aux_term
 
-            # Fuse loss, optional aux_loss, and total grad_norm into ONE CPU-GPU sync per step
+            current_lr = float(optimizer.param_groups[0]["lr"])
             scalars_to_sync = [loss_accum_t] + ([aux_accum_t] if aux_accum_t is not None else [])
-            grad_norms = _check_and_clip_grads(
-                raw_model,
-                cfg.training.grad_clip_norm,
-                compute_module_breakdown=is_log_step,
-                extra_scalars=scalars_to_sync,
-            )
-            synced_scalars = grad_norms["extra_scalars"]
-            accum_loss = float(synced_scalars[0])
-            if not math.isfinite(accum_loss):
-                raise RuntimeError(
-                    f"Non-finite loss ({accum_loss}) at step {step}. "
-                    "Aborting without modifying config per AGENTS.md."
-                )
             accum_aux_loss: float | None = None
-            if aux_accum_t is not None:
-                accum_aux_loss = float(synced_scalars[1])
-                if not math.isfinite(accum_aux_loss):
+
+            if cfg.training.in_backward_step:
+                assert isinstance(optimizer, (PureGPULOMOOptimizer, FP8E4M3MasterEngine))
+                synced_scalars = (
+                    torch.stack([t.to(torch.float32).reshape(()) for t in scalars_to_sync])
+                    .cpu()
+                    .tolist()
+                )
+                accum_loss = float(synced_scalars[0])
+                if not math.isfinite(accum_loss):
                     raise RuntimeError(
-                        f"Non-finite auxiliary loss ({accum_aux_loss}) at step {step}. "
+                        f"Non-finite loss ({accum_loss}) at step {step}. "
                         "Aborting without modifying config per AGENTS.md."
                     )
-            current_lr = float(optimizer.param_groups[0]["lr"])
-            optimizer.step()
-            scheduler.step()
+                if aux_accum_t is not None:
+                    accum_aux_loss = float(synced_scalars[1])
+                    if not math.isfinite(accum_aux_loss):
+                        raise RuntimeError(
+                            f"Non-finite auxiliary loss ({accum_aux_loss}) at step {step}. "
+                            "Aborting without modifying config per AGENTS.md."
+                        )
+                grad_norms: dict[str, Any] = optimizer.pop_step_gnorm_info()
+                if cpu_engrams:
+                    cpu_eng_sq = 0.0
+                    for eng in cpu_engrams:
+                        cpu_eng_sq += eng.step_sparse_cpu(
+                            lr=current_lr,
+                            betas=cfg.training.betas,
+                            eps=1e-8,
+                            weight_decay=cfg.training.weight_decay,
+                            max_norm=cfg.training.lomo_per_param_clip,
+                        )
+                    grad_norms["total"] = math.sqrt(grad_norms["total"] ** 2 + cpu_eng_sq)
+                    grad_norms["engram"] = math.sqrt(grad_norms["engram"] ** 2 + cpu_eng_sq)
+                optimizer.step()
+                scheduler.step()
+            else:
+                prepared_engrams = (
+                    [(eng, eng.prepare_pending_grad()) for eng in cpu_engrams]
+                    if cpu_engrams
+                    else []
+                )
+                cpu_eng_sq = sum(prep[2] for _, prep in prepared_engrams)
+
+                # Fuse loss, optional aux_loss, and total grad_norm into ONE CPU-GPU sync per step
+                if isinstance(optimizer, FP8E4M3MasterEngine):
+                    grad_norms = optimizer.check_and_clip_grads(
+                        cfg.training.grad_clip_norm,
+                        compute_module_breakdown=is_log_step,
+                        extra_scalars=scalars_to_sync,
+                        extra_sq_norm=cpu_eng_sq,
+                    )
+                else:
+                    grad_norms = _check_and_clip_grads(
+                        raw_model,
+                        cfg.training.grad_clip_norm,
+                        compute_module_breakdown=is_log_step,
+                        extra_scalars=scalars_to_sync,
+                        extra_sq_norm=cpu_eng_sq,
+                    )
+                if cpu_eng_sq > 0.0 and is_log_step:
+                    grad_norms["engram"] = math.sqrt(grad_norms["engram"] ** 2 + cpu_eng_sq)
+
+                synced_scalars = grad_norms["extra_scalars"]
+                accum_loss = float(synced_scalars[0])
+                if not math.isfinite(accum_loss):
+                    raise RuntimeError(
+                        f"Non-finite loss ({accum_loss}) at step {step}. "
+                        "Aborting without modifying config per AGENTS.md."
+                    )
+                if aux_accum_t is not None:
+                    accum_aux_loss = float(synced_scalars[1])
+                    if not math.isfinite(accum_aux_loss):
+                        raise RuntimeError(
+                            f"Non-finite auxiliary loss ({accum_aux_loss}) at step {step}. "
+                            "Aborting without modifying config per AGENTS.md."
+                        )
+                optimizer.step()
+                if prepared_engrams:
+                    clip_coef = float(grad_norms.get("clip_coef", 1.0))
+                    for eng, prep in prepared_engrams:
+                        eng.step_sparse_cpu(
+                            lr=current_lr,
+                            betas=cfg.training.betas,
+                            eps=1e-8,
+                            weight_decay=cfg.training.weight_decay,
+                            grad_scale=clip_coef,
+                            prepared=prep,
+                        )
+                scheduler.step()
 
             # Verify master-weight dtype invariant after optimizer update
             for name, param in raw_model.named_parameters():
@@ -579,6 +751,8 @@ def train_streaming(
                     raise AssertionError(
                         f"Post-step master weight dtype drift on '{name}': {param.dtype} != {expected_master}"
                     )
+            if isinstance(optimizer, FP8E4M3MasterEngine):
+                optimizer.verify_fp8_invariants()
 
             if device.type == "cuda" and is_log_step:
                 torch.cuda.synchronize(device)
@@ -670,6 +844,8 @@ def train_streaming(
                         f"({on_disk}/{cfg.checkpoint.save_total_limit} on disk)"
                     )
     finally:
+        if isinstance(optimizer, (PureGPULOMOOptimizer, FP8E4M3MasterEngine)):
+            optimizer.remove_hooks()
         if prefetch_stream is not None:
             prefetch_stream.close()
         if device.type == "cuda":

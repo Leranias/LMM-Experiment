@@ -3,7 +3,7 @@
 An independent, reproducible systems & architecture research repository exploring **0.64-bit Low-Rank ternary language models** (`LowRankBitLinear` + `Multi-Head Latent Attention` + `Engram` N-gram lookup tables) and **low-precision training (`6.03` → `5.03` → `2.05 B/Param`)** on consumer (`RTX 3060 12 GB`) and single-GPU cloud hardware (`L4`, `A100`, `RTX PRO 6000 Blackwell`).
 
 > **Transparency Note (AI-Assisted Development):**  
-> I am an independent developer without a formal CS degree or university cluster. All architectural hypotheses, experimental designs, A/B controls, and ablation decisions in this repository are human-directed; PyTorch, Triton, and native CUDA C implementations were developed iteratively with AI assistance (Gemini / Antigravity). Every claim below is backed by runnable scripts, `132+` automated `pytest` unit tests, and raw hardware measurements—including failed experiments and honest limitations.
+> I am an independent developer without a formal CS degree or university cluster. All architectural hypotheses, experimental designs, A/B controls, and ablation decisions in this repository are human-directed; PyTorch, Triton, and native CUDA C implementations were developed iteratively with AI assistance (Gemini / Antigravity). Every claim below is backed by runnable scripts, `140+` automated `pytest` unit tests, and raw hardware measurements—including failed experiments and honest limitations.
 
 ---
 
@@ -36,6 +36,17 @@ Tested on a single **RTX 3060 (12 GB VRAM) + 32 GB System RAM** (`141 passed, 1 
 
 * **Pure-GPU 1-Byte Master + SR (`2.03–2.05 B/Param`, 2,500-step cosine-decay gate passed):** `FP8 E4M3` without SR froze completely (`0.000%` weight flips at 100 steps). Over a full **2,500-step, `5.12M`-token FineWeb-Edu cosine-decay run (`LR 8e-4 → 3e-5`, `204.8k` held-out val tokens)** on the 40M proxy, both **`FP8 E4M3 + bitwise IEEE-754 SR + INT4` (`2.03 B/Param`, Val `6.6213`, PPL `750.9`, `+7.3%` faster)** and **`Block-INT8 + SR + INT4` (`2.05 B/Param`, Val `6.6357`, PPL `761.8`, `+11.0%` faster)** outperformed `BF16 + SR + INT4` (`3.03 B/Param`, Val `6.6378`, PPL `763.4`) with **lower mean `gnorm`** (`1.72`/`1.74` vs. `1.76`) and **zero late-decay freezing** (`Val` drop Step 2000→2500: `-0.0377` vs. `-0.0367`).
 
+### 5. Opt-In Ultra-Low-VRAM Modes on `main`
+The three verified Pure-GPU / sparse-Engram winners are integrated on `main` as **strictly opt-in YAML flags** (all disabled by default so existing configs such as `configs/p4_1b_v2_maxspeed.yaml` remain 100% bit-identical). Invalid combinations fail loudly via `ConfigValidationError` (zero silent fallbacks):
+
+| Opt-In YAML Flag | Default | Memory Effect | Required / Validated Config Constraints |
+| :--- | :--- | :--- | :--- |
+| `precision.master_dtype: "fp8_e4m3"` | `"bf16"` / `"fp32"` | Linear master weights in raw FP8 E4M3FN + exact IEEE-754 SR + INT4 states (`4.03 B/P`, or **`2.03 B/P`** with LOMO) | `stochastic_rounding: true`, `optimizer_state_dtype: "int4"`, `optimizer_state_stochastic_rounding: true`, `optimizer_state_block_size` in `[64, 1024]`, `optimizer` in `("adamw", "adamw_fused")`, `bitlinear.enabled: true` (`1.58bit`/`1bit`/`lowrank_bitlinear`), `device: "cuda..."`, `torch_compile: false` |
+| `training.in_backward_step: true` *(optional `training.lomo_per_param_clip`, default `0.35`)* | `false` | Pure-GPU LOMO in-backward updates freeing `param.grad` immediately (`-2.0 B/P` grad VRAM; `3.03 B/P` on `bf16+int4`, **`2.03 B/P`** combined with `fp8_e4m3`) | `master_dtype` in `("bf16", "fp8_e4m3")`, `optimizer_state_dtype` in `("int4", "int8")`, `optimizer` in `("adamw", "adamw_fused")`, **`grad_accum_steps: 1`**, `torch_compile: false`, `lomo_per_param_clip >= 0` |
+| `model.engram.offload_to_cpu: true` | `false` | Keeps `EngramTable.embeddings` + sparse moments strictly in host RAM (`0 MiB` VRAM for Engram tables); sparse CPU AdamW on touched rows | `model.engram.enabled: true`, `torch_compile: false` *(combinable with `fp32`, `bf16`, `fp8_e4m3`, and `in_backward_step: true`)* |
+
+All three modes (and their full combination) support rotating checkpoints (`save_total_limit <= 2`), `--resume`, and cached `generate()`. The experimental `2-Bit-on-GPU + RAM-Master` offload engine (Exp 1 / 4.19B–5.26B probes) remains isolated on branch `exp/ultra-low-vram-8b`.
+
 ---
 
 ## Honest Negative Results & Limitations
@@ -59,7 +70,7 @@ git clone https://github.com/Leranias/LMM-Experiment.git
 cd LMM-Experiment
 pip install -r requirements.txt
 
-# Run full unit-test suite (132+ tests, incl. CUDA kernel & SR parity checks)
+# Run full unit-test suite (140+ tests, incl. CUDA kernel, SR, FP8, LOMO & CPU-Engram checks)
 pytest -v
 ```
 

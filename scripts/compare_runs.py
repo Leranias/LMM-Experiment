@@ -39,16 +39,19 @@ class RunRow:
 
 def _extract_master_precision(summary: dict[str, Any]) -> str:
     p_cfg = summary.get("config", {}).get("precision", {})
+    t_cfg = summary.get("config", {}).get("training", {})
     master = str(p_cfg.get("master_dtype", "fp32"))
     sr = bool(p_cfg.get("stochastic_rounding", False))
     opt_state = str(p_cfg.get("optimizer_state_dtype", "fp32"))
     opt_sr = bool(p_cfg.get("optimizer_state_stochastic_rounding", False))
-    if master == "bf16":
+    lomo = bool(t_cfg.get("in_backward_step", False))
+    lomo_suffix = "+LOMO" if lomo else ""
+    if master in ("bf16", "fp8_e4m3"):
         tag = "SR" if sr else "RNE"
         if opt_state != "fp32":
             st_tag = f"{opt_state}+mSR" if opt_sr else opt_state
-            return f"bf16 ({tag}, {st_tag})"
-        return f"bf16 ({tag})"
+            return f"{master} ({tag}, {st_tag}{lomo_suffix})"
+        return f"{master} ({tag}{lomo_suffix})"
     return master
 
 

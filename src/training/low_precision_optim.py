@@ -165,10 +165,17 @@ def estimate_static_bytes_per_param(
     optimizer: str,
     optimizer_state_dtype: str = "fp32",
     optimizer_state_block_size: int = 256,
+    in_backward_step: bool = False,
 ) -> float:
     """Return theoretical static training memory in Bytes/Parameter (weights + grads + Adam states)."""
+    if master_dtype == "fp8_e4m3":
+        weight_bytes = 1.0
+        grad_bytes = 0.0 if in_backward_step else 2.0
+        state_bytes = 1.0 + (8.0 / float(max(1, optimizer_state_block_size)))
+        return weight_bytes + grad_bytes + state_bytes
+
     weight_bytes = 4.0 if master_dtype == "fp32" else 2.0
-    grad_bytes = 4.0 if master_dtype == "fp32" else 2.0
+    grad_bytes = 0.0 if in_backward_step else (4.0 if master_dtype == "fp32" else 2.0)
     if optimizer == "adamw8bit":
         state_bytes = 2.0  # 1B m_t + 1B v_t
     elif master_dtype == "bf16":

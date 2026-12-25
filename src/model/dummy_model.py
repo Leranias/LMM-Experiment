@@ -671,6 +671,21 @@ class DummyQwenHybridModel(nn.Module):
                 counts["embeddings_and_head"] += n
             else:
                 counts["other"] += n
+        # Account for opt-in FP8 E4M3 buffer-backed linear weights and CPU-offloaded Engram tables
+        for module in self.modules():
+            cls_name = type(module).__name__
+            if cls_name == "_FP8E4M3BitLinear":
+                n = int(module.slot.n_elems)
+                counts["total"] += n
+                counts["bitlinear"] += n
+            elif cls_name == "_FP8E4M3LowRank":
+                n = int(module.slot_a.n_elems) + int(module.slot_b.n_elems)
+                counts["total"] += n
+                counts["bitlinear"] += n
+            elif cls_name == "TrainableCPUOffloadEngram":
+                n = int(module.table_cpu.numel())
+                counts["total"] += n
+                counts["engram"] += n
         return counts
 
     def quantization_stats(self) -> dict[str, float | int | str | None]:
@@ -684,14 +699,14 @@ class DummyQwenHybridModel(nn.Module):
         lowrank_layer_count = 0
         for module in self.modules():
             cls_name = type(module).__name__
-            if isinstance(module, BitLinear) or cls_name == "PackedBitLinear":
+            if isinstance(module, BitLinear) or cls_name in ("PackedBitLinear", "_FP8E4M3BitLinear"):
                 n_virt = module.in_features * module.out_features
                 bits = TERNARY_BITS if module.mode == "1.58bit" else 1.0
                 total_virtual += n_virt
                 weighted_index_bits += n_virt * bits
                 weighted_amortized_bits += n_virt * bits
                 bitlinear_layer_count += 1
-            elif isinstance(module, LowRankBitLinear) or cls_name == "PackedLowRankBitLinear":
+            elif isinstance(module, LowRankBitLinear) or cls_name in ("PackedLowRankBitLinear", "_FP8E4M3LowRank"):
                 n_virt = module.virtual_weight_count
                 bits = module.effective_bits_per_param()
                 total_virtual += n_virt

@@ -121,15 +121,21 @@ def build_precision_tag(
     optimizer_state_dtype: str = "fp32",
     matmul_backend: str | None = None,
     optimizer: str | None = None,
+    in_backward_step: bool = False,
+    engram_cpu_offload: bool = False,
 ) -> str:
     """Build a compact precision/optimizer/backend slug (e.g. 'bf16-int8-auto')."""
     parts = [master_dtype.lower()]
-    if master_dtype.lower() == "bf16":
+    if master_dtype.lower() in ("bf16", "fp8_e4m3"):
         parts.append(optimizer_state_dtype.lower())
     elif optimizer:
         parts.append(optimizer.lower())
     if matmul_backend:
         parts.append(matmul_backend.lower())
+    if in_backward_step:
+        parts.append("lomo")
+    if engram_cpu_offload:
+        parts.append("cpueng")
     return _sanitize_slug("-".join(parts))
 
 
