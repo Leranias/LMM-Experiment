@@ -34,8 +34,7 @@ Tested on a single **RTX 3060 (12 GB VRAM) + 32 GB System RAM** (`141 passed, 1 
 | **4.19B / 10.12B** | **LOMO + 2-Bit GPU + CPU-Eng** | **`0.434`** | **`1,739 / 2,780 MiB`** | `13.87 GiB` | `93–100` | `12.29 → 11.00` (10 st.) |
 | **5.26B / 12.55B** | **LOMO + 2-Bit GPU + CPU-Eng** | **`0.403`** | **`2,113 / 3,308 MiB`** | `16.86 GiB` | `75` | `12.38 → 12.04` (3 st.) |
 
-* **Pure-GPU 1-Byte Master + SR (`2.03–2.05 B/Param`, 100 steps):** `FP8 E4M3` without SR froze completely (`0.000%` weight flips). Bitwise IEEE-754 SR thawed FP8 back to BF16 flip rates (`0.113%` vs. `0.115%`), and `Block-INT8 + SR` (`2.05 B/Param`) slightly beat BF16 at 100 steps (`7.4134` vs. `7.4197`), though with elevated `gnorm` (`2.09` vs. `0.85`).  
-  *Status: 2,500-step cosine-decay long-term gate (`BF16+SR` vs. `FP8+SR` vs. `Block-INT8+SR`) is currently running (`[TBD]`).*
+* **Pure-GPU 1-Byte Master + SR (`2.03–2.05 B/Param`, 2,500-step cosine-decay gate passed):** `FP8 E4M3` without SR froze completely (`0.000%` weight flips at 100 steps). Over a full **2,500-step, `5.12M`-token FineWeb-Edu cosine-decay run (`LR 8e-4 → 3e-5`, `204.8k` held-out val tokens)** on the 40M proxy, both **`FP8 E4M3 + bitwise IEEE-754 SR + INT4` (`2.03 B/Param`, Val `6.6213`, PPL `750.9`, `+7.3%` faster)** and **`Block-INT8 + SR + INT4` (`2.05 B/Param`, Val `6.6357`, PPL `761.8`, `+11.0%` faster)** outperformed `BF16 + SR + INT4` (`3.03 B/Param`, Val `6.6378`, PPL `763.4`) with **lower mean `gnorm`** (`1.72`/`1.74` vs. `1.76`) and **zero late-decay freezing** (`Val` drop Step 2000→2500: `-0.0377` vs. `-0.0367`).
 
 ---
 
@@ -48,7 +47,7 @@ To keep expectations grounded, here is what **did not work** or remains unproven
 3. **Liger-Kernel regression (`-22.9%`):** With factorized embeddings (`embed_dim=768, V=151,936`), Liger's chunk heuristic shrank to `32` tokens, streaming `lm_head` `1,536×` per step. Replaced by Pure-PyTorch `ChunkedLinearCE(512)` (`3.3×` faster on L4).
 4. **PyTorch Inference Roofline:** Unfused 2-bit unpacking in PyTorch reads/writes `~2.5 GB/token` instead of `~260 MiB`, capping RTX 3060 decode speed at `~16–19 tok/s`. True `400+ tok/s` requires a fused CUDA/C++ decode kernel (e.g., `llama.cpp` integration).
 5. **Undertrained 1B Base Model & Missing Downstream Evals:** The 1B checkpoint has only seen `~1B` tokens (`~5%` Chinchilla) and lacks a fixed held-out validation set or standard benchmarks (HellaSwag/ARC/MMLU). World knowledge and math are currently weak.
-6. **Short Parity Horizon for `int4`/`fp8`:** While `6.03 B/Param` (`BF16+SR+INT8+mSR`) is verified over 2,000 steps, `5.03 B/Param` (`int4`) and `2.05 B/Param` (`Block-INT8+SR`) are still awaiting full multi-thousand-step cosine-decay verification.
+6. **Scale-Horizon Caveat for `int4`/`fp8`:** `6.03 B/Param` (`BF16+SR+INT8+mSR`) and `2.03–2.05 B/Param` (`FP8/Block-INT8+SR+INT4`) are verified over `2,000–2,500` steps (`4–5.1M` tokens) on the 40M proxy with full cosine decay, but have not yet been stress-tested over multi-billion-token runs at `1B–5B` scale.
 
 ---
 
