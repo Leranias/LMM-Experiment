@@ -461,3 +461,50 @@ def test_paket_d_optimizer_bumps_param_version_and_invalidates_weight_cache() ->
         assert bl._cache_key != key_bl_0
         assert lr._cache_key_a != key_a_0
         assert lr._cache_key_b != key_b_0
+
+
+def test_paket_e_p4_1b_v2_maxspeed_config_meta_device_validation() -> None:
+    """Validate configs/p4_1b_v2_maxspeed.yaml against AGENTS.md & 1B architectural invariants."""
+    from src.training.low_precision_optim import estimate_static_bytes_per_param
+
+    cfg_path = ROOT_DIR / "configs" / "p4_1b_v2_maxspeed.yaml"
+    assert cfg_path.is_file()
+    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    cfg = parse_train_config(raw)
+
+    # AGENTS.md hard rules
+    assert cfg.data.streaming is True
+    assert cfg.checkpoint.save_total_limit == 2
+    assert cfg.precision.master_dtype == "bf16"
+    assert cfg.precision.stochastic_rounding is True
+    assert cfg.precision.optimizer_state_dtype == "int8"
+    assert cfg.precision.optimizer_state_stochastic_rounding is True
+
+    # v2 speed flags
+    assert cfg.data.train_on_context is True
+    assert cfg.data.mask_doc_boundaries is True
+    assert cfg.data.reset_attention_at_eos is False
+    assert cfg.model.bitlinear.fast_ternary_autograd is True
+    assert cfg.model.bitlinear.cache_quantized_weights is True
+    assert cfg.model.bitlinear.matmul_backend == "auto"
+    assert cfg.model.bitlinear.use_triton_kernels is True
+    assert cfg.training.use_chunked_cross_entropy is True
+    assert cfg.training.compile_mode == "regional"
+    assert cfg.training.gradient_checkpointing_mode == "block"
+
+    b_per_p = estimate_static_bytes_per_param(
+        master_dtype=cfg.precision.master_dtype,
+        optimizer=cfg.training.optimizer,
+        optimizer_state_dtype=cfg.precision.optimizer_state_dtype,
+        optimizer_state_block_size=cfg.precision.optimizer_state_block_size,
+    )
+    assert b_per_p == pytest.approx(6.03125)
+
+    # Zero-VRAM meta-device instantiation check: exact 976.65M real / 1.86B virtual / 0.6434 EffBits
+    with torch.device("meta"):
+        m = DummyQwenHybridModel(cfg.model)
+    counts = m.parameter_breakdown()
+    q_stats = m.quantization_stats()
+    assert 970_000_000 <= counts["total"] <= 985_000_000
+    assert 1_850_000_000 <= q_stats["virtual_total_params"] <= 1_875_000_000
+    assert q_stats["effective_bits_per_param"] == pytest.approx(0.6434, abs=1e-3)

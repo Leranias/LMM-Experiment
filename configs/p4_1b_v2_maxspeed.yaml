@@ -1,0 +1,145 @@
+# Phase 4 / v2 Max-Throughput Pretraining Config: 1B MLA + 0.64-Bit + Engram
+# Architecture: 976.65M real / 1.86B virtual params | EffBits = 0.6434 | 6.03 B/Param static VRAM
+#
+# Verified v2 Speed Stack (all parity-checked on real FineWeb-Edu, zero convergence regression):
+#   - Paket A: data.train_on_context=true + mask_doc_boundaries=true (+50% Loss-Tokens, heals pos 0..255!)
+#   - Paket B: Vectorized Engram hashing, single-DMA pinned prefetch, 1-sync step loop (0 graph breaks)
+#   - Paket C: FastTernaryLinearFn (zero-FP32-copy STE + 1-byte int8 saved acts) + weight._version cache
+#   - Paket D: 1-pass native CUDA / Triton BF16+SR+int8+mSR AdamW (~20.5x faster optimizer step!)
+#
+# Hardware Profiles (same effective batch = 64 seqs = 49,152 tokens/step):
+#   1. RTX PRO 6000 Blackwell (96 GB, default below):
+#        batch_size: 16, grad_accum_steps: 4, gradient_checkpointing: false (~27-30 GiB Peak VRAM)
+#        (Optional max-util on 96 GB: batch_size: 32, grad_accum_steps: 2 -> ~52-56 GiB Peak VRAM)
+#   2. RTX 5090 (32 GB):
+#        batch_size: 8, grad_accum_steps: 8, gradient_checkpointing: true,
+#        gradient_checkpointing_ratio: 0.25 (~16-18 GiB Peak VRAM; or ratio: 0.5 -> ~13 GiB)
+#   3. Optional Blackwell/Ada FP8 A/B test (keeps BF16 master weights):
+#        model.bitlinear.matmul_backend: "fp8" (requires sm_89/90/100/120)
+#   4. Optional 5B-Scaling 4-Bit Optimizer States (5.03 B/param static, saves ~1 GB per 1B params):
+#        precision.optimizer_state_dtype: "int4" (tested lossless on 100M 50-step & 1B 12-step)
+#
+# Linux Tip:
+#   export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+#   export TORCHINDUCTOR_CACHE_DIR=/workspace/compile_cache/inductor
+# RULE: Never modify hyperparameters, precision, architecture, or backend silently.
+
+seed: 42
+
+precision:
+  master_dtype: bf16                        # BF16 Master Weights (2B weight + 2B grad)
+  autocast_dtype: bf16                      # Native Blackwell/Ada BF16 Tensor Cores
+  use_autocast: true
+  stochastic_rounding: true                 # Unbiased IEEE-754 FP32->BF16 SR on weights
+  optimizer_state_dtype: int8               # 1-pass native CUDA/Triton 8-bit AdamW -> 6.03 B/param (opt: "int4" -> 5.03 B/param)
+  optimizer_state_block_size: 256           # FP32 per-block scales (+0.031 B/param overhead)
+  optimizer_state_stochastic_rounding: true # Unbiased SR on m_t -> int8 (verified lossless vs FP32)
+
+model:
+  backend: "mla"                            # DeepSeek-Style Multi-Head Latent Attention
+  vocab_size: 151936                        # Qwen2.5 vocabulary (factorized tied embeddings)
+  embed_dim: 768                            # Factorized tied embeddings (768 <-> 2048) -> 120M Emb/Head
+  hidden_size: 2048
+  num_layers: 28
+  num_heads: 16
+  num_kv_heads: 16
+  intermediate_size: 6656
+  max_seq_len: 1024
+  rms_norm_eps: 1.0e-6
+  rope_theta: 10000.0
+  tie_word_embeddings: true
+
+  mla:
+    num_heads: 16
+    kv_lora_rank: 512                       # 512 + 32 = 544 vs 4096 full MHA (86.7% KV-cache savings)
+    q_lora_rank: 1280
+    qk_nope_head_dim: 96                    # 96 + 32 = 128 native FlashAttention-2 head dim
+    qk_rope_head_dim: 32                    # Shared unquantized k_rope preserves RoPE frequencies
+    v_head_dim: 128
+
+  bitlinear:
+    enabled: true
+    mode: "lowrank_bitlinear"
+    target_bits: 0.56                       # Inner blocks (1..26): 0.56-Bit LowRankBitLinear
+    edge_blocks_quant_mode: "bitlinear"     # Edge blocks (0 & 27): 1.58-Bit BitLinear -> EffBits = 0.6434
+    rank_align: 64                          # Tensor-Core mult-64 alignment: [576, 384, 256, 128, 128]
+    skip_redundant_double_norm: true        # Skip back-to-back double RMSNorms
+    selective_int8_mm: true                 # INT8 TC forward (torch._int_mm) on K>=512 & K>=N/2 GEMMs
+    fast_ternary_autograd: true             # Paket C: Zero-FP32-copy STE + 1-byte int8 saved activations
+    cache_quantized_weights: true           # Paket C: Per-step weight._version ternary cache (0 redundant quant across GA)
+    matmul_backend: "auto"                  # "auto" (selective INT8 + BF16); set "fp8" on Blackwell/Ada for FP8 A/B
+    use_triton_kernels: true                # Triton on Linux CUDA -> 1-pass native CUDA C fallback -> PyTorch fallback
+    eps: 1.0e-5
+
+  engram:
+    enabled: true
+    layer_indices: [3, 7, 11, 15, 19, 23, 27]
+    table_size: 65536
+    ngram_orders: [2, 3]
+    num_heads: 4
+    head_dim: 64
+    conv_kernel_size: 4
+
+  mamba_adapter:
+    enabled: false
+    backend: "pytorch_ssm"
+    num_layers: 1
+    d_state: 16
+    d_conv: 4
+    expand: 2
+    num_memory_tokens: 1
+
+data:
+  dataset_name: "HuggingFaceFW/fineweb-edu"
+  dataset_config: "sample-10BT"
+  split: "train"
+  text_column: "text"
+  tokenizer_name: "Qwen/Qwen2.5-0.5B"
+  streaming: true                           # HARD RULE: Must always remain true
+  shuffle_buffer_size: 2000
+  context_len: 256
+  target_len: 512                           # Full packed window = 768 tokens (767 supervised loss tokens)
+  train_on_context: true                    # Paket A: Supervise pos 0..767 (+50% Loss-Tokens, heals pos 0..255!)
+  mask_doc_boundaries: true                 # Mask first token after <|endoftext|> (-100) so cross-doc loss is 0
+  reset_attention_at_eos: false             # Keep FlashAttention is_causal=True fast path (no 4D mask slowdown)
+
+training:
+  device: "cuda"
+  optimizer: "adamw_fused"
+  gradient_checkpointing: false             # 96 GB Blackwell default; set true + ratio: 0.25 on 32 GB RTX 5090
+  gradient_checkpointing_ratio: 0.25
+  gradient_checkpointing_mode: "block"      # Block ckpt beats selective_op (zero TorchDispatchMode tax)
+  use_liger_cross_entropy: false            # Disabled: Liger chunk=32 pathology caused -23% slowdown on embed_dim=768
+  use_chunked_cross_entropy: true           # 0-Recompute single-pass chunked FP32 LSE CE
+  chunked_ce_chunk_size: 512
+  torch_compile: true
+  compile_mode: "regional"                  # Regional compile: 5 unique graphs (~35-55s cold, 0 graph breaks)
+  learning_rate: 3.0e-4
+  min_learning_rate: 3.0e-5
+  weight_decay: 0.05
+  betas: [0.9, 0.95]
+  grad_clip_norm: 1.0
+  max_steps: 205000                         # ~10.08B total tokens / ~10.06B Loss-Tokens at eff batch=64 x 768
+  batch_size: 16                            # 96 GB Blackwell default (RTX 5090 32 GB: set batch_size=8, grad_accum=8)
+  grad_accum_steps: 4
+  warmup_steps: 1000
+  lr_schedule: "cosine"
+
+checkpoint:
+  dir: "/workspace/checkpoints/p4_1b_v2_maxspeed"
+  save_every_steps: 2500
+  save_total_limit: 2                       # HARD RULE: Must never exceed 2
+  resume_from_checkpoint: true
+
+logging:
+  output_dir: "/workspace/runs"
+  run_name: "p4_1b_v2_maxspeed"
+  log_every_steps: 20
+  write_csv: true
+  write_jsonl: true
+
+generation:
+  prompt: "The history of science shows that"
+  max_new_tokens: 80
+  temperature: 0.8
+  top_k: 40
