@@ -47,6 +47,11 @@ def main() -> int:
         help="Optional override for baseline metrics output directory.",
     )
     parser.add_argument(
+        "--timestamped",
+        action="store_true",
+        help="Enable chronological run folder & metric filenames (YYYY-MM-DD_HH-MM_<run>_<GPU>_<prec>).",
+    )
+    parser.add_argument(
         "--stop-at-step",
         type=int,
         default=None,
@@ -76,10 +81,20 @@ def main() -> int:
                     ),
                 ),
             )
-        if args.output_dir is not None:
+        if args.output_dir is not None or args.timestamped:
             cfg = replace(
                 cfg,
-                logging=replace(cfg.logging, output_dir=args.output_dir),
+                logging=replace(
+                    cfg.logging,
+                    output_dir=(
+                        args.output_dir
+                        if args.output_dir is not None
+                        else cfg.logging.output_dir
+                    ),
+                    timestamped_naming=(
+                        True if args.timestamped else cfg.logging.timestamped_naming
+                    ),
+                ),
             )
 
         print(f"[Config] Loaded {config_path}")

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 import subprocess
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -72,6 +73,84 @@ def get_git_commit_hash() -> str:
         return "unknown"
 
 
+def _sanitize_slug(text: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", text.strip())
+    return cleaned.strip("-") or "run"
+
+
+def short_gpu_tag(device_name: str) -> str:
+    """Convert verbose CUDA/CPU device strings into concise, filesystem-safe GPU tags."""
+    raw = device_name.strip()
+    upper = raw.upper()
+    if not raw or upper == "CPU":
+        return "CPU"
+    # Known accelerators in exact priority order
+    patterns: tuple[tuple[str, str], ...] = (
+        (r"RTX\s*PRO\s*6000", "RTXPRO6000"),
+        (r"RTX\s*5090", "RTX5090"),
+        (r"RTX\s*4090", "RTX4090"),
+        (r"RTX\s*3090", "RTX3090"),
+        (r"RTX\s*3060\s*TI", "RTX3060Ti"),
+        (r"RTX\s*3060", "RTX3060"),
+        (r"\bB200\b", "B200"),
+        (r"\bH200\b", "H200"),
+        (r"\bH100\b", "H100"),
+        (r"\bA100\b", "A100"),
+        (r"\bL40S\b", "L40S"),
+        (r"\bL40\b", "L40"),
+        (r"\bL4\b", "L4"),
+        (r"\bT4\b", "T4"),
+        (r"\bV100\b", "V100"),
+    )
+    for pat, tag in patterns:
+        if re.search(pat, upper):
+            return tag
+    # General fallback: strip vendor/edition boilerplate and keep compact alphanumeric token
+    stripped = re.sub(
+        r"\b(NVIDIA|GEFORCE|TESLA|QUADRO|LAPTOP|GPU|SERVER|WORKSTATION|EDITION|PCIE|SXM\d*|HBM\d*|MAX-Q|BLACKWELL)\b",
+        "",
+        upper,
+    )
+    compact = re.sub(r"[^A-Z0-9]+", "", stripped)
+    return compact[:16] if compact else "GPU"
+
+
+def build_precision_tag(
+    *,
+    master_dtype: str,
+    optimizer_state_dtype: str = "fp32",
+    matmul_backend: str | None = None,
+    optimizer: str | None = None,
+) -> str:
+    """Build a compact precision/optimizer/backend slug (e.g. 'bf16-int8-auto')."""
+    parts = [master_dtype.lower()]
+    if master_dtype.lower() == "bf16":
+        parts.append(optimizer_state_dtype.lower())
+    elif optimizer:
+        parts.append(optimizer.lower())
+    if matmul_backend:
+        parts.append(matmul_backend.lower())
+    return _sanitize_slug("-".join(parts))
+
+
+def build_timestamped_run_id(
+    run_name: str,
+    device_name: str,
+    precision_tag: str | None = None,
+    *,
+    now: datetime | None = None,
+) -> str:
+    """Build a chronologically sortable, self-describing run ID for folders and metric files.
+
+    Example: `2026-12-25_10-30_p4_1b_v2_maxspeed_L4_bf16-int8-auto`
+    """
+    ts = (now or datetime.now()).strftime("%Y-%m-%d_%H-%M")
+    parts = [ts, _sanitize_slug(run_name), short_gpu_tag(device_name)]
+    if precision_tag:
+        parts.append(_sanitize_slug(precision_tag))
+    return "_".join(parts)
+
+
 class BaselineMetricsLogger:
     """Writes per-step metrics to CSV/JSONL and a final run summary.json."""
 
@@ -82,12 +161,14 @@ class BaselineMetricsLogger:
         write_csv: bool = True,
         write_jsonl: bool = True,
         append: bool = False,
+        file_prefix: str | None = None,
     ) -> None:
         self.run_dir = Path(output_dir) / run_name
         self.run_dir.mkdir(parents=True, exist_ok=True)
-        self.csv_path = self.run_dir / "metrics.csv"
-        self.jsonl_path = self.run_dir / "metrics.jsonl"
-        self.summary_path = self.run_dir / "summary.json"
+        prefix = f"{_sanitize_slug(file_prefix)}_" if file_prefix else ""
+        self.csv_path = self.run_dir / f"{prefix}metrics.csv"
+        self.jsonl_path = self.run_dir / f"{prefix}metrics.jsonl"
+        self.summary_path = self.run_dir / f"{prefix}summary.json"
         self.write_csv = write_csv
         self.write_jsonl = write_jsonl
         self._records: list[StepMetrics] = []
@@ -126,6 +207,8 @@ class BaselineMetricsLogger:
         peak_vram_mb: float,
         quantization_stats: dict[str, Any] | None = None,
         generated_samples: dict[str, Any] | None = None,
+        run_id: str | None = None,
+        base_run_name: str | None = None,
     ) -> Path:
         """Write final benchmark summary JSON for cross-run comparison."""
         losses = [r.loss for r in self._records]
@@ -135,6 +218,8 @@ class BaselineMetricsLogger:
 
         summary: dict[str, Any] = {
             "run_name": run_name,
+            "run_id": run_id or run_name,
+            "base_run_name": base_run_name or run_name,
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "git_commit": get_git_commit_hash(),
             "device_name": device_name,

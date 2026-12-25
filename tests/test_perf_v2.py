@@ -508,3 +508,86 @@ def test_paket_e_p4_1b_v2_maxspeed_config_meta_device_validation() -> None:
     assert 970_000_000 <= counts["total"] <= 985_000_000
     assert 1_850_000_000 <= q_stats["virtual_total_params"] <= 1_875_000_000
     assert q_stats["effective_bits_per_param"] == pytest.approx(0.6434, abs=1e-3)
+    assert cfg.logging.timestamped_naming is True
+
+
+def test_timestamped_hierarchical_logging_resume_and_compare_runs(tmp_path: Path) -> None:
+    """Verify chronological run_id naming, GPU tags, seamless resume appending, and compare_runs."""
+    from datetime import datetime
+    import json
+
+    from scripts.compare_runs import load_run_rows
+    from src.training.metrics import (
+        build_precision_tag,
+        build_timestamped_run_id,
+        short_gpu_tag,
+    )
+
+    assert short_gpu_tag("NVIDIA L4") == "L4"
+    assert short_gpu_tag("NVIDIA GeForce RTX 3060") == "RTX3060"
+    assert short_gpu_tag("NVIDIA GeForce RTX 5090") == "RTX5090"
+    assert short_gpu_tag("NVIDIA RTX PRO 6000 Blackwell Workstation Edition") == "RTXPRO6000"
+    assert short_gpu_tag("cpu") == "CPU"
+
+    ptag = build_precision_tag(master_dtype="bf16", optimizer_state_dtype="int8", matmul_backend="auto")
+    assert ptag == "bf16-int8-auto"
+    rid = build_timestamped_run_id(
+        "p4_1b_v2_maxspeed",
+        "NVIDIA L4",
+        ptag,
+        now=datetime(2026, 12, 25, 10, 30),
+    )
+    assert rid == "2026-12-25_10-30_p4_1b_v2_maxspeed_L4_bf16-int8-auto"
+
+    # End-to-end 2-phase resume test: Phase 1 (steps 1->2), Phase 2 (resume 2->4) -> SAME folder & CSV!
+    raw = _make_tiny_mla_raw(tmp_path, train_on_context=True)
+    raw["training"]["max_steps"] = 4
+    raw["checkpoint"]["save_every_steps"] = 2
+    raw["checkpoint"]["resume_from_checkpoint"] = True
+    raw["logging"]["run_name"] = "hier_test_run"
+    raw["logging"]["timestamped_naming"] = True
+    raw["logging"]["log_every_steps"] = 1
+    cfg = parse_train_config(raw)
+    records = [{"text": f"Chronological logging test sentence {i} with tokens! " * 3} for i in range(20)]
+
+    r1 = train_streaming(
+        cfg, tokenizer_override=_SimpleMockTok(), records_override=records, stop_at_step=2, verbose=False
+    )
+    assert r1.end_step == 2
+    assert r1.metrics_csv_path.name.endswith("_metrics.csv")
+    assert r1.summary_json_path.name.endswith("_summary.json")
+    assert "hier_test_run_CPU_" in r1.metrics_csv_path.parent.name
+    assert r1.metrics_csv_path.name.startswith(r1.metrics_csv_path.parent.name)
+
+    r2 = train_streaming(
+        cfg, tokenizer_override=_SimpleMockTok(), records_override=records, stop_at_step=4, verbose=False
+    )
+    assert r2.start_step == 2 and r2.end_step == 4
+    # Must resume into the EXACT same timestamped directory & CSV (zero duplicate folders!)
+    assert r2.metrics_csv_path == r1.metrics_csv_path
+    assert r2.summary_json_path == r1.summary_json_path
+    csv_lines = r2.metrics_csv_path.read_text(encoding="utf-8").strip().splitlines()
+    assert len(csv_lines) == 1 + 4  # header + steps 1..4
+    run_dirs = [p for p in (tmp_path / "runs").iterdir() if p.is_dir()]
+    assert len(run_dirs) == 1
+
+    # Add a legacy summary.json alongside and verify compare_runs discovers both & matches prefix!
+    legacy_dir = tmp_path / "runs" / "legacy_run"
+    legacy_dir.mkdir(parents=True)
+    summary_data = json.loads(r2.summary_json_path.read_text(encoding="utf-8"))
+    assert summary_data["base_run_name"] == "hier_test_run"
+    legacy_summary = dict(summary_data)
+    legacy_summary["run_name"] = "legacy_run"
+    legacy_summary["run_id"] = "legacy_run"
+    legacy_summary["base_run_name"] = "legacy_run"
+    legacy_summary["timestamp_utc"] = "2026-01-01T00:00:00+00:00"
+    (legacy_dir / "summary.json").write_text(json.dumps(legacy_summary), encoding="utf-8")
+
+    rows_all = load_run_rows(tmp_path / "runs", sort_by="time")
+    assert len(rows_all) == 2
+    assert rows_all[0].run_name == "legacy_run"  # Chronologically first!
+    assert "hier_test_run" in rows_all[1].run_name
+
+    rows_pref = load_run_rows(tmp_path / "runs", prefix="hier_test_")
+    assert len(rows_pref) == 1
+    assert "hier_test_run" in rows_pref[0].run_name

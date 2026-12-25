@@ -66,7 +66,12 @@ from src.data.sft_streaming import (
 from src.data.streaming import load_qwen_tokenizer
 from src.model.dummy_model import DummyQwenHybridModel
 from src.training.checkpoint import CheckpointManager, _strip_compiled_prefix, unwrap_model
-from src.training.metrics import BaselineMetricsLogger, StepMetrics
+from src.training.metrics import (
+    BaselineMetricsLogger,
+    StepMetrics,
+    build_precision_tag,
+    build_timestamped_run_id,
+)
 from src.training.trainer import (
     _build_optimizer,
     _build_scheduler,
@@ -177,6 +182,7 @@ def parse_sft_config(raw: dict[str, Any]) -> SFTExperimentConfig:
         log_every_steps=log_every,
         write_csv=bool(_require(l_raw, "write_csv", "logging")),
         write_jsonl=bool(_require(l_raw, "write_jsonl", "logging")),
+        timestamped_naming=bool(l_raw.get("timestamped_naming", False)),
     )
 
     generation: GenerationConfig | None = None
@@ -402,6 +408,7 @@ def run_sft(
     total_tokens_seen = 0
     supervised_tokens_seen = 0
     examples_consumed = 0
+    resumed_log_run_id: str | None = None
 
     if has_sft_resume:
         ckpt_state = ckpt_mgr.load_latest(model=model, optimizer=optimizer, scheduler=scheduler, device=device)
@@ -411,6 +418,8 @@ def run_sft(
         total_tokens_seen = int(extra.get("total_tokens_seen", 0))
         supervised_tokens_seen = int(extra.get("supervised_tokens_seen", 0))
         examples_consumed = int(extra.get("examples_consumed", 0))
+        if extra.get("log_run_id"):
+            resumed_log_run_id = str(extra["log_run_id"])
         if verbose:
             print(f"[SFT Resume] Resumed from step {start_step} (examples_consumed={examples_consumed:,})")
 
@@ -433,13 +442,34 @@ def run_sft(
     )
     prefetch = PrefetchSFTBatcher(sft_stream, device=device, prefetch_batches=4) if device.type == "cuda" else None
 
+    if cfg.logging.timestamped_naming:
+        if resumed_log_run_id:
+            active_run_id = resumed_log_run_id
+        else:
+            prec_tag = build_precision_tag(
+                master_dtype=cfg.precision.master_dtype,
+                optimizer_state_dtype=cfg.precision.optimizer_state_dtype,
+                matmul_backend=cfg.model.bitlinear.matmul_backend,
+                optimizer=cfg.training.optimizer,
+            )
+            active_run_id = build_timestamped_run_id(
+                cfg.logging.run_name, device_name, prec_tag
+            )
+        log_file_prefix: str | None = active_run_id
+    else:
+        active_run_id = cfg.logging.run_name
+        log_file_prefix = None
+
     logger = BaselineMetricsLogger(
         output_dir=cfg.logging.output_dir,
-        run_name=cfg.logging.run_name,
+        run_name=active_run_id,
         write_csv=cfg.logging.write_csv,
         write_jsonl=cfg.logging.write_jsonl,
         append=(start_step > 0),
+        file_prefix=log_file_prefix,
     )
+    if verbose and cfg.logging.timestamped_naming:
+        print(f"[SFT Log] RunID={active_run_id} | Metrics={logger.csv_path}")
 
     autocast_dtype = _resolve_autocast_dtype(cfg.precision.autocast_dtype)
     use_amp = cfg.precision.use_autocast and device.type == "cuda"
@@ -571,6 +601,7 @@ def run_sft(
                         "supervised_tokens_seen": supervised_tokens_seen,
                         "examples_consumed": examples_consumed,
                         "base_step": base_info.get("base_step"),
+                        "log_run_id": active_run_id if cfg.logging.timestamped_naming else None,
                     },
                 )
                 on_disk = len(ckpt_mgr.list_checkpoints())
@@ -632,7 +663,9 @@ def run_sft(
             print(f"[SFT Chat Probe | Assistant] {generated_reply}")
 
     summary_path = logger.write_summary(
-        run_name=cfg.logging.run_name,
+        run_name=active_run_id,
+        run_id=active_run_id,
+        base_run_name=cfg.logging.run_name,
         device_name=device_name,
         config_dict=cfg.to_dict(),
         param_counts=param_counts,

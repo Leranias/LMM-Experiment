@@ -142,6 +142,7 @@ checkpoint:
 logging:
   output_dir: "/content/drive/MyDrive/LMM_Experiment/runs"
   run_name: "sft_1b_chatml"
+  timestamped_naming: true                  # Chronological folder & file names: YYYY-MM-DD_HH-MM_<run>_<GPU>_<prec>
   log_every_steps: 10
   write_csv: true
   write_jsonl: true

@@ -234,6 +234,7 @@ class LoggingConfig:
     log_every_steps: int
     write_csv: bool
     write_jsonl: bool
+    timestamped_naming: bool = False
 
 
 @dataclass(frozen=True)
@@ -819,6 +820,7 @@ def parse_train_config(raw: dict[str, Any]) -> TrainExperimentConfig:
         log_every_steps=log_every,
         write_csv=bool(_require(l_raw, "write_csv", "logging")),
         write_jsonl=bool(_require(l_raw, "write_jsonl", "logging")),
+        timestamped_naming=bool(l_raw.get("timestamped_naming", False)),
     )
 
     # Optional end-of-run text generation block (strictly validated when present)

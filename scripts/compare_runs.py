@@ -33,6 +33,8 @@ class RunRow:
     tokens_per_sec: float
     peak_vram_mb: float
     generated_samples: dict[str, Any] | None = None
+    timestamp_utc: str = ""
+    device_name: str = ""
 
 
 def _extract_master_precision(summary: dict[str, Any]) -> str:
@@ -91,32 +93,46 @@ def load_run_rows(
     baseline_name: str = "m2_local_158bit_baseline",
     prefix: str | None = None,
     run_names: list[str] | None = None,
+    sort_by: str = "bitrate",
 ) -> list[RunRow]:
-    """Load summary.json files in runs_dir (optionally filtered by prefix or explicit run_names)."""
+    """Load summary JSON files in runs_dir (supports both */summary.json and */*_summary.json)."""
     root = Path(runs_dir)
     if not root.exists():
         raise FileNotFoundError(f"Runs directory not found: {root}")
 
     allowed_names = set(run_names) if run_names else None
+    seen_dirs: set[Path] = set()
+    candidate_paths: list[Path] = []
+    for pattern in ("*/*_summary.json", "*/summary.json"):
+        for path in sorted(root.glob(pattern)):
+            if path.parent not in seen_dirs:
+                seen_dirs.add(path.parent)
+                candidate_paths.append(path)
+    candidate_paths.sort(key=lambda p: p.parent.name)
+
     summaries: list[dict[str, Any]] = []
-    for path in sorted(root.glob("*/summary.json")):
+    for path in candidate_paths:
         data = json.loads(path.read_text(encoding="utf-8"))
         name = str(data.get("run_name", ""))
-        if allowed_names is not None and name not in allowed_names:
+        run_id = str(data.get("run_id", name))
+        base_name = str(data.get("base_run_name", name))
+        candidates = {name, run_id, base_name}
+        if allowed_names is not None and not (candidates & allowed_names):
             continue
-        if prefix and not name.startswith(prefix):
+        if prefix and not any(c.startswith(prefix) for c in candidates):
             continue
         summaries.append(data)
 
     if not summaries:
         raise FileNotFoundError(
-            f"No matching */summary.json files found under {root} "
+            f"No matching */summary.json or */*_summary.json files found under {root} "
             f"(prefix={prefix!r}, run_names={run_names!r})"
         )
 
     baseline_loss: float | None = None
     for s in summaries:
-        if s.get("run_name") == baseline_name and s.get("mean_loss_last_10") is not None:
+        s_names = {str(s.get("run_name", "")), str(s.get("run_id", "")), str(s.get("base_run_name", ""))}
+        if baseline_name in s_names and s.get("mean_loss_last_10") is not None:
             baseline_loss = float(s["mean_loss_last_10"])
             break
 
@@ -162,11 +178,16 @@ def load_run_rows(
                 tokens_per_sec=float(s["mean_tokens_per_sec"]),
                 peak_vram_mb=float(s["peak_vram_mb"]),
                 generated_samples=s.get("generated_samples"),
+                timestamp_utc=str(s.get("timestamp_utc", "")),
+                device_name=str(s.get("device_name", "")),
             )
         )
 
-    # Sort: highest effective bitrate first, then Engram ON before OFF, then mode/name
-    rows.sort(key=lambda r: (-round(r.effective_bits, 2), not r.engram_enabled, r.mode, r.run_name))
+    if sort_by == "time":
+        rows.sort(key=lambda r: (r.timestamp_utc, r.run_name))
+    else:
+        # Sort: highest effective bitrate first, then Engram ON before OFF, then mode/name
+        rows.sort(key=lambda r: (-round(r.effective_bits, 2), not r.engram_enabled, r.mode, r.run_name))
     return rows
 
 
@@ -290,6 +311,13 @@ def main() -> int:
         action="store_true",
         help="Also print generated text samples stored in summary.json.",
     )
+    parser.add_argument(
+        "--sort",
+        type=str,
+        choices=("bitrate", "time"),
+        default="bitrate",
+        help="Sort order: 'bitrate' (default) or 'time' (chronological hierarchy).",
+    )
     args = parser.parse_args()
 
     rows = load_run_rows(
@@ -297,6 +325,7 @@ def main() -> int:
         baseline_name=args.baseline,
         prefix=args.prefix,
         run_names=args.runs,
+        sort_by=args.sort,
     )
     print(format_table(rows, markdown=args.markdown, show_samples=args.show_samples))
     return 0

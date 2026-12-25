@@ -38,7 +38,12 @@ from src.model.dummy_model import (
 )
 from src.training.checkpoint import CheckpointManager, unwrap_model
 from src.training.low_precision_optim import BF16MasterAdamW, estimate_static_bytes_per_param
-from src.training.metrics import BaselineMetricsLogger, StepMetrics
+from src.training.metrics import (
+    BaselineMetricsLogger,
+    StepMetrics,
+    build_precision_tag,
+    build_timestamped_run_id,
+)
 
 
 @dataclass
@@ -287,6 +292,7 @@ def train_streaming(
     total_tokens_seen = 0
     windows_consumed = 0
     docs_consumed = 0
+    resumed_log_run_id: str | None = None
 
     if cfg.checkpoint.resume_from_checkpoint:
         latest = ckpt_mgr.latest_checkpoint()
@@ -303,6 +309,8 @@ def train_streaming(
             total_tokens_seen = int(extra.get("total_tokens_seen", 0))
             windows_consumed = int(extra.get("windows_consumed", 0))
             docs_consumed = int(extra.get("docs_consumed", 0))
+            if extra.get("log_run_id"):
+                resumed_log_run_id = str(extra["log_run_id"])
             if verbose:
                 print(
                     f"[Resume] Loaded checkpoint {latest} (step={start_step}, "
@@ -377,13 +385,34 @@ def train_streaming(
         else cfg.training.max_steps
     )
 
+    if cfg.logging.timestamped_naming:
+        if resumed_log_run_id:
+            active_run_id = resumed_log_run_id
+        else:
+            prec_tag = build_precision_tag(
+                master_dtype=cfg.precision.master_dtype,
+                optimizer_state_dtype=cfg.precision.optimizer_state_dtype,
+                matmul_backend=cfg.model.bitlinear.matmul_backend,
+                optimizer=cfg.training.optimizer,
+            )
+            active_run_id = build_timestamped_run_id(
+                cfg.logging.run_name, device_name, prec_tag
+            )
+        log_file_prefix: str | None = active_run_id
+    else:
+        active_run_id = cfg.logging.run_name
+        log_file_prefix = None
+
     logger = BaselineMetricsLogger(
         output_dir=cfg.logging.output_dir,
-        run_name=cfg.logging.run_name,
+        run_name=active_run_id,
         write_csv=cfg.logging.write_csv,
         write_jsonl=cfg.logging.write_jsonl,
         append=(start_step > 0),
+        file_prefix=log_file_prefix,
     )
+    if verbose and cfg.logging.timestamped_naming:
+        print(f"[Log] RunID={active_run_id} | Metrics={logger.csv_path}")
 
     param_counts = raw_model.parameter_breakdown()
     init_q_stats = raw_model.quantization_stats()
@@ -630,6 +659,7 @@ def train_streaming(
                         "total_tokens_seen": total_tokens_seen,
                         "windows_consumed": stream.windows_consumed,
                         "docs_consumed": stream.docs_consumed,
+                        "log_run_id": active_run_id if cfg.logging.timestamped_naming else None,
                     },
                 )
                 on_disk = len(ckpt_mgr.list_checkpoints())
@@ -709,7 +739,9 @@ def train_streaming(
             print(f"[Sample | T={g_cfg.temperature}]    {sampled_text}")
 
     summary_path = logger.write_summary(
-        run_name=cfg.logging.run_name,
+        run_name=active_run_id,
+        run_id=active_run_id,
+        base_run_name=cfg.logging.run_name,
         device_name=device_name,
         config_dict=cfg.to_dict(),
         param_counts=param_counts,

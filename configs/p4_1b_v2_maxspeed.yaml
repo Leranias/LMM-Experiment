@@ -134,6 +134,7 @@ checkpoint:
 logging:
   output_dir: "/workspace/runs"
   run_name: "p4_1b_v2_maxspeed"
+  timestamped_naming: true                  # Chronological folder & file names: YYYY-MM-DD_HH-MM_<run>_<GPU>_<prec>
   log_every_steps: 20
   write_csv: true
   write_jsonl: true
