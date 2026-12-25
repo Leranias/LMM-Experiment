@@ -43,7 +43,7 @@ from src.model.packed import (
 )
 from src.training.checkpoint import _strip_compiled_prefix
 
-DEFAULT_CHECKPOINT = r"C:\Users\danie\Downloads\1b First 40k TrainingsRun.pt"
+DEFAULT_CHECKPOINT = "checkpoints/checkpoint.pt"
 DEFAULT_CONFIG = "configs/p3b_1b_l4_tier2.yaml"
 
 

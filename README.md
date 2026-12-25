@@ -58,7 +58,7 @@ To keep expectations grounded, here is what **did not work** or remains unproven
 ```bash
 git clone https://github.com/Leranias/LMM-Experiment.git
 cd LMM-Experiment
-pip install torch transformers datasets accelerate safetensors einops pyyaml pytest
+pip install -r requirements.txt
 
 # Run full unit-test suite (132+ tests, incl. CUDA kernel & SR parity checks)
 pytest -v
@@ -87,3 +87,10 @@ python scripts/run_ultra_low_vram_probe.py --config configs/exp_8b_virtual_12gb.
 ## Detailed Reports
 * [`docs/BENCHMARK_SPEED_V2.md`](docs/BENCHMARK_SPEED_V2.md) — Full profiling breakdown, kernel benchmarks, and RunPod cost projections (`$11.77–$13.79 / 1B Loss-Tokens` on RTX 5090).
 * [`docs/RESEARCH_ULTRA_LOW_VRAM.md`](https://github.com/Leranias/LMM-Experiment/blob/exp/ultra-low-vram-8b/docs/RESEARCH_ULTRA_LOW_VRAM.md) — Experiments 1, 2, 3 and 4.19B/5.26B memory ceilings on RTX 3060 12 GB (on branch `exp/ultra-low-vram-8b`).
+
+---
+
+## License & Third-Party Notices
+* **Repository Code:** Licensed under the [Apache License 2.0](LICENSE) (provided `"AS IS"`, without warranty or liability).
+* **External Datasets & Tokenizers:** This repository does **not** redistribute third-party datasets or pretrained weights. Training scripts stream data and load tokenizers directly from Hugging Face under their respective licenses (e.g., `Qwen/Qwen2.5-0.5B` tokenizer: Apache-2.0; `HuggingFaceFW/fineweb-edu`: ODC-By 1.0; `HuggingFaceTB/smoltalk2`: Apache-2.0). Users are responsible for complying with the licenses of any external datasets or models they choose to use.
+

@@ -1,0 +1,10 @@
+# Core dependencies for LMM-Experiment (Sub-1-Bit MLA + Engram + Low-Precision Training)
+# Install PyTorch matching your CUDA toolkit first if needed: https://pytorch.org/get-started/locally/
+torch>=2.4.0
+transformers>=4.45.0
+datasets>=3.0.0
+accelerate>=0.34.0
+safetensors>=0.4.5
+einops>=0.8.0
+pyyaml>=6.0
+pytest>=8.0.0
