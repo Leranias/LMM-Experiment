@@ -17,7 +17,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .cuda_kernels import cuda_rmsnorm_bwd_scaled_bf16
+from .cuda_kernels import (
+    cuda_rmsnorm_bwd_scaled_bf16,
+    cuda_sm80_int8_gemm_epilogue_bf16,
+    cuda_transpose_i8_2d_inplace,
+    sm80_int8_gemm_available,
+)
 from .triton_kernels import (
     fp8_ternary_linear_fwd,
     fused_dequant_act_int8,
@@ -73,6 +78,16 @@ def should_use_int8_mm(in_features: int, out_features: int) -> bool:
         in_features >= 512
         and in_features >= (out_features // 2)
         and (in_features % 8 == 0)
+        and (out_features % 8 == 0)
+    )
+
+
+def should_use_fused_int8_gemm(in_features: int, out_features: int) -> bool:
+    """Return True when sm_80+ fused-epilogue INT8 Tensor Core GEMM beats BF16 (0 INT32 HBM)."""
+    return (
+        in_features >= 256
+        and out_features >= 128
+        and (in_features % 32 == 0)
         and (out_features % 8 == 0)
     )
 
@@ -202,6 +217,9 @@ class FastTernaryLinearFn(torch.autograd.Function):
         cached_w_scaled: torch.Tensor | None = None,
         prequant_x_i8: torch.Tensor | None = None,
         prequant_sx: torch.Tensor | None = None,
+        use_fused_int8_fwd: bool = False,
+        use_int8_bwd_dx: bool = False,
+        cached_w_i8_t: torch.Tensor | None = None,
     ) -> torch.Tensor:
         orig_shape = x.shape
         out_dtype = (
@@ -230,13 +248,33 @@ class FastTernaryLinearFn(torch.autograd.Function):
             and (n % 16 == 0)
             and supports_fp8_matmul(x.device)
         )
+        sm80_ok = (
+            (use_fused_int8_fwd or use_int8_bwd_dx)
+            and x.is_cuda
+            and out_dtype == torch.bfloat16
+            and m > 16
+            and sm80_int8_gemm_available(x.device)
+        )
+        run_fused_int8 = (
+            (not run_fp8)
+            and use_fused_int8_fwd
+            and sm80_ok
+            and should_use_fused_int8_gemm(k, n)
+        )
         run_int8 = (
             (not run_fp8)
+            and (not run_fused_int8)
             and use_int8_fwd
             and x.is_cuda
             and m > 16
             and (k % 8 == 0)
             and (n % 8 == 0)
+        )
+        run_bwd_dx_int8 = (
+            (not run_fp8)
+            and use_int8_bwd_dx
+            and sm80_ok
+            and should_use_fused_int8_gemm(n, k)
         )
 
         w_i8: torch.Tensor | None = cached_w_i8
@@ -257,6 +295,27 @@ class FastTernaryLinearFn(torch.autograd.Function):
                     w_c, eps=eps, is_binary=is_binary, use_triton=use_triton
                 )
             y_2d = fp8_ternary_linear_fwd(x_c, w_i8, sw, bias, eps, out_dtype)
+        elif run_fused_int8:
+            if has_prequant:
+                assert prequant_x_i8 is not None and prequant_sx is not None
+                x_i8, sx = prequant_x_i8, prequant_sx
+            else:
+                assert x_c is not None
+                x_i8, sx = fused_quant_act_int8(x_c, eps=eps, use_triton=use_triton)
+            if w_i8 is None or sw is None:
+                w_c = weight if weight.dtype == out_dtype else weight.to(out_dtype)
+                w_i8, sw = fused_quant_ternary_int8(
+                    w_c, eps=eps, is_binary=is_binary, use_triton=use_triton
+                )
+            b_q = None if bias is None else (bias if bias.dtype == out_dtype else bias.to(out_dtype))
+            y_fused = cuda_sm80_int8_gemm_epilogue_bf16(x_i8, w_i8, sx, sw, b_q)
+            if y_fused is not None:
+                y_2d = y_fused
+            else:
+                y_i32 = torch._int_mm(x_i8, w_i8.t())
+                y_2d = fused_int32_dequant_epilogue(
+                    y_i32, sx, sw, bias, out_dtype, use_triton=use_triton
+                )
         elif run_int8:
             if has_prequant:
                 assert prequant_x_i8 is not None and prequant_sx is not None
@@ -304,13 +363,26 @@ class FastTernaryLinearFn(torch.autograd.Function):
             b_q = None if bias is None else (bias if bias.dtype == out_dtype else bias.to(out_dtype))
             y_2d = F.linear(x_q, w_q, b_q)
 
-        if has_w_scaled:
+        if run_bwd_dx_int8:
+            if w_i8 is None or sw is None:
+                w_c = weight if weight.dtype == out_dtype else weight.to(out_dtype)
+                w_i8, sw = fused_quant_ternary_int8(
+                    w_c, eps=eps, is_binary=is_binary, use_triton=use_triton
+                )
+            w_i8_t = cached_w_i8_t if cached_w_i8_t is not None else w_i8.t().contiguous()
+            ctx.save_for_backward(x_i8, sx, w_i8_t, sw)
+            ctx.use_int8_bwd_dx = True
+            ctx.has_w_scaled = False
+        elif has_w_scaled:
             assert cached_w_scaled is not None
             ctx.save_for_backward(x_i8, sx, cached_w_scaled)
+            ctx.use_int8_bwd_dx = False
+            ctx.has_w_scaled = True
         else:
             assert w_i8 is not None and sw is not None
             ctx.save_for_backward(x_i8, sx, w_i8, sw)
-        ctx.has_w_scaled = has_w_scaled
+            ctx.use_int8_bwd_dx = False
+            ctx.has_w_scaled = False
         ctx.use_triton = use_triton
         ctx.orig_shape = orig_shape
         ctx.x_dtype = x.dtype
@@ -338,13 +410,28 @@ class FastTernaryLinearFn(torch.autograd.Function):
         None,
         None,
         None,
+        None,
+        None,
+        None,
     ]:
         cdtype = ctx.compute_dtype
         dy_2d = grad_out.reshape(-1, grad_out.shape[-1])
         dy = dy_2d if dy_2d.dtype == cdtype else dy_2d.to(cdtype)
 
         grad_x: torch.Tensor | None = None
-        if ctx.has_w_scaled:
+        if ctx.use_int8_bwd_dx:
+            x_i8, sx, w_i8_t, sw = ctx.saved_tensors
+            if ctx.needs_input_grad[0]:
+                dy_i8, s_dy = fused_quant_act_int8(dy, eps=1e-12, use_triton=ctx.use_triton)
+                dx_opt = cuda_sm80_int8_gemm_epilogue_bf16(dy_i8, w_i8_t, s_dy, sw, None)
+                if dx_opt is not None:
+                    dx = dx_opt
+                else:
+                    dx = (dy @ w_i8_t.t().to(cdtype)) * sw.to(cdtype)
+                if dx.dtype != ctx.x_dtype:
+                    dx = dx.to(ctx.x_dtype)
+                grad_x = dx.view(ctx.orig_shape)
+        elif ctx.has_w_scaled:
             x_i8, sx, w_scaled = ctx.saved_tensors
             if ctx.needs_input_grad[0]:
                 dx = dy @ w_scaled
@@ -384,6 +471,9 @@ class FastTernaryLinearFn(torch.autograd.Function):
             None,
             None,
             None,
+            None,
+            None,
+            None,
         )
 
 
@@ -410,6 +500,9 @@ class FusedRMSNormTernaryLinearFn(torch.autograd.Function):
         cached_w_i8: torch.Tensor | None = None,
         cached_sw: torch.Tensor | None = None,
         cached_w_scaled: torch.Tensor | None = None,
+        use_fused_int8_fwd: bool = False,
+        use_int8_bwd_dx: bool = False,
+        cached_w_i8_t: torch.Tensor | None = None,
     ) -> torch.Tensor:
         orig_shape = x.shape
         out_dtype = (
@@ -429,14 +522,47 @@ class FusedRMSNormTernaryLinearFn(torch.autograd.Function):
         m, k = x_i8.shape
         n = weight.shape[0]
         has_w_scaled = cached_w_scaled is not None and cached_w_scaled.dtype == out_dtype
+        sm80_ok = (
+            (use_fused_int8_fwd or use_int8_bwd_dx)
+            and x_i8.is_cuda
+            and out_dtype == torch.bfloat16
+            and m > 16
+            and sm80_int8_gemm_available(x_i8.device)
+        )
+        run_fused_int8 = (
+            use_fused_int8_fwd and sm80_ok and should_use_fused_int8_gemm(k, n)
+        )
         run_int8 = (
-            use_int8_fwd and x_i8.is_cuda and m > 16 and (k % 8 == 0) and (n % 8 == 0)
+            (not run_fused_int8)
+            and use_int8_fwd
+            and x_i8.is_cuda
+            and m > 16
+            and (k % 8 == 0)
+            and (n % 8 == 0)
+        )
+        run_bwd_dx_int8 = (
+            use_int8_bwd_dx and sm80_ok and should_use_fused_int8_gemm(n, k)
         )
 
         w_i8: torch.Tensor | None = cached_w_i8
         sw: torch.Tensor | None = cached_sw
 
-        if run_int8:
+        if run_fused_int8:
+            if w_i8 is None or sw is None:
+                w_c = weight if weight.dtype == out_dtype else weight.to(out_dtype)
+                w_i8, sw = fused_quant_ternary_int8(
+                    w_c, eps=quant_eps, is_binary=is_binary, use_triton=use_triton
+                )
+            b_q = None if bias is None else (bias if bias.dtype == out_dtype else bias.to(out_dtype))
+            y_fused = cuda_sm80_int8_gemm_epilogue_bf16(x_i8, w_i8, sx, sw, b_q)
+            if y_fused is not None:
+                y_2d = y_fused
+            else:
+                y_i32 = torch._int_mm(x_i8, w_i8.t())
+                y_2d = fused_int32_dequant_epilogue(
+                    y_i32, sx, sw, bias, out_dtype, use_triton=use_triton
+                )
+        elif run_int8:
             if w_i8 is None or sw is None:
                 w_c = weight if weight.dtype == out_dtype else weight.to(out_dtype)
                 w_i8, sw = fused_quant_ternary_int8(
@@ -463,13 +589,26 @@ class FusedRMSNormTernaryLinearFn(torch.autograd.Function):
             b_q = None if bias is None else (bias if bias.dtype == out_dtype else bias.to(out_dtype))
             y_2d = F.linear(x_q, w_q, b_q)
 
-        if has_w_scaled:
+        if run_bwd_dx_int8:
+            if w_i8 is None or sw is None:
+                w_c = weight if weight.dtype == out_dtype else weight.to(out_dtype)
+                w_i8, sw = fused_quant_ternary_int8(
+                    w_c, eps=quant_eps, is_binary=is_binary, use_triton=use_triton
+                )
+            w_i8_t = cached_w_i8_t if cached_w_i8_t is not None else w_i8.t().contiguous()
+            ctx.save_for_backward(x_c, norm_w_c, rstd, x_i8, sx, w_i8_t, sw)
+            ctx.use_int8_bwd_dx = True
+            ctx.has_w_scaled = False
+        elif has_w_scaled:
             assert cached_w_scaled is not None
             ctx.save_for_backward(x_c, norm_w_c, rstd, x_i8, sx, cached_w_scaled)
+            ctx.use_int8_bwd_dx = False
+            ctx.has_w_scaled = True
         else:
             assert w_i8 is not None and sw is not None
             ctx.save_for_backward(x_c, norm_w_c, rstd, x_i8, sx, w_i8, sw)
-        ctx.has_w_scaled = has_w_scaled
+            ctx.use_int8_bwd_dx = False
+            ctx.has_w_scaled = False
         ctx.use_triton = use_triton
         ctx.orig_shape = orig_shape
         ctx.x_dtype = x.dtype
@@ -497,17 +636,26 @@ class FusedRMSNormTernaryLinearFn(torch.autograd.Function):
         None,
         None,
         None,
+        None,
+        None,
+        None,
     ]:
         cdtype = ctx.compute_dtype
         dy_2d = grad_out.reshape(-1, grad_out.shape[-1])
         dy = dy_2d if dy_2d.dtype == cdtype else dy_2d.to(cdtype)
 
-        if ctx.has_w_scaled:
+        if ctx.use_int8_bwd_dx:
+            x_c, norm_w_c, rstd, x_i8, sx, w_i8_t, sw = ctx.saved_tensors
+            w_i8 = None
+            w_scaled = None
+        elif ctx.has_w_scaled:
             x_c, norm_w_c, rstd, x_i8, sx, w_scaled = ctx.saved_tensors
             w_i8 = None
+            w_i8_t = None
             sw = None
         else:
             x_c, norm_w_c, rstd, x_i8, sx, w_i8, sw = ctx.saved_tensors
+            w_i8_t = None
             w_scaled = None
 
         k = x_c.shape[-1]
@@ -517,10 +665,23 @@ class FusedRMSNormTernaryLinearFn(torch.autograd.Function):
         grad_norm_w: torch.Tensor | None = None
 
         if need_dx or need_dnw:
-            if ctx.has_w_scaled:
+            already_scaled = False
+            if ctx.use_int8_bwd_dx:
+                assert w_i8_t is not None and sw is not None
+                dy_i8, s_dy = fused_quant_act_int8(dy, eps=1e-12, use_triton=ctx.use_triton)
+                dx_opt = cuda_sm80_int8_gemm_epilogue_bf16(dy_i8, w_i8_t, s_dy, sw, None)
+                if dx_opt is not None:
+                    dx_raw = dx_opt
+                    eff_sw = _get_one_fp32(x_c.device)
+                    already_scaled = True
+                else:
+                    dx_raw = dy @ w_i8_t.t().to(cdtype)
+                    eff_sw = sw
+            elif ctx.has_w_scaled:
                 assert w_scaled is not None
                 dx_raw = dy @ w_scaled
                 eff_sw = _get_one_fp32(x_c.device)
+                already_scaled = True
             else:
                 assert w_i8 is not None and sw is not None
                 dx_raw = dy @ w_i8.to(cdtype)
@@ -547,7 +708,7 @@ class FusedRMSNormTernaryLinearFn(torch.autograd.Function):
             if cu_bwd is not None:
                 dx_2d, dw_norm = cu_bwd
             else:
-                dx_norm = dx_raw if ctx.has_w_scaled else (dx_raw * eff_sw.to(cdtype))
+                dx_norm = dx_raw if already_scaled else (dx_raw * eff_sw.to(cdtype))
                 if x_c.is_cuda:
                     dx_2d, dw_norm = torch.ops.aten._fused_rms_norm_backward(
                         dx_norm, x_c, [k], rstd, norm_w_c, [need_dx, need_dnw]
@@ -598,6 +759,9 @@ class FusedRMSNormTernaryLinearFn(torch.autograd.Function):
             None,
             None,
             None,
+            None,
+            None,
+            None,
         )
 
 
@@ -625,6 +789,9 @@ class FusedSwiGLURMSNormTernaryLinearFn(torch.autograd.Function):
         cached_w_i8: torch.Tensor | None = None,
         cached_sw: torch.Tensor | None = None,
         cached_w_scaled: torch.Tensor | None = None,
+        use_fused_int8_fwd: bool = False,
+        use_int8_bwd_dx: bool = False,
+        cached_w_i8_t: torch.Tensor | None = None,
     ) -> torch.Tensor:
         orig_shape = gate.shape
         out_dtype = (
@@ -646,14 +813,47 @@ class FusedSwiGLURMSNormTernaryLinearFn(torch.autograd.Function):
         m, k = x_i8.shape
         n = weight.shape[0]
         has_w_scaled = cached_w_scaled is not None and cached_w_scaled.dtype == out_dtype
+        sm80_ok = (
+            (use_fused_int8_fwd or use_int8_bwd_dx)
+            and x_i8.is_cuda
+            and out_dtype == torch.bfloat16
+            and m > 16
+            and sm80_int8_gemm_available(x_i8.device)
+        )
+        run_fused_int8 = (
+            use_fused_int8_fwd and sm80_ok and should_use_fused_int8_gemm(k, n)
+        )
         run_int8 = (
-            use_int8_fwd and x_i8.is_cuda and m > 16 and (k % 8 == 0) and (n % 8 == 0)
+            (not run_fused_int8)
+            and use_int8_fwd
+            and x_i8.is_cuda
+            and m > 16
+            and (k % 8 == 0)
+            and (n % 8 == 0)
+        )
+        run_bwd_dx_int8 = (
+            use_int8_bwd_dx and sm80_ok and should_use_fused_int8_gemm(n, k)
         )
 
         w_i8: torch.Tensor | None = cached_w_i8
         sw: torch.Tensor | None = cached_sw
 
-        if run_int8:
+        if run_fused_int8:
+            if w_i8 is None or sw is None:
+                w_c = weight if weight.dtype == out_dtype else weight.to(out_dtype)
+                w_i8, sw = fused_quant_ternary_int8(
+                    w_c, eps=quant_eps, is_binary=is_binary, use_triton=use_triton
+                )
+            b_q = None if bias is None else (bias if bias.dtype == out_dtype else bias.to(out_dtype))
+            y_fused = cuda_sm80_int8_gemm_epilogue_bf16(x_i8, w_i8, sx, sw, b_q)
+            if y_fused is not None:
+                y_2d = y_fused
+            else:
+                y_i32 = torch._int_mm(x_i8, w_i8.t())
+                y_2d = fused_int32_dequant_epilogue(
+                    y_i32, sx, sw, bias, out_dtype, use_triton=use_triton
+                )
+        elif run_int8:
             if w_i8 is None or sw is None:
                 w_c = weight if weight.dtype == out_dtype else weight.to(out_dtype)
                 w_i8, sw = fused_quant_ternary_int8(
@@ -680,13 +880,26 @@ class FusedSwiGLURMSNormTernaryLinearFn(torch.autograd.Function):
             b_q = None if bias is None else (bias if bias.dtype == out_dtype else bias.to(out_dtype))
             y_2d = F.linear(x_q, w_q, b_q)
 
-        if has_w_scaled:
+        if run_bwd_dx_int8:
+            if w_i8 is None or sw is None:
+                w_c = weight if weight.dtype == out_dtype else weight.to(out_dtype)
+                w_i8, sw = fused_quant_ternary_int8(
+                    w_c, eps=quant_eps, is_binary=is_binary, use_triton=use_triton
+                )
+            w_i8_t = cached_w_i8_t if cached_w_i8_t is not None else w_i8.t().contiguous()
+            ctx.save_for_backward(g_c, u_c, norm_w_c, rstd, x_i8, sx, w_i8_t, sw)
+            ctx.use_int8_bwd_dx = True
+            ctx.has_w_scaled = False
+        elif has_w_scaled:
             assert cached_w_scaled is not None
             ctx.save_for_backward(g_c, u_c, norm_w_c, rstd, x_i8, sx, cached_w_scaled)
+            ctx.use_int8_bwd_dx = False
+            ctx.has_w_scaled = True
         else:
             assert w_i8 is not None and sw is not None
             ctx.save_for_backward(g_c, u_c, norm_w_c, rstd, x_i8, sx, w_i8, sw)
-        ctx.has_w_scaled = has_w_scaled
+            ctx.use_int8_bwd_dx = False
+            ctx.has_w_scaled = False
         ctx.orig_shape = orig_shape
         ctx.gate_dtype = gate.dtype
         ctx.up_dtype = up.dtype
@@ -716,17 +929,26 @@ class FusedSwiGLURMSNormTernaryLinearFn(torch.autograd.Function):
         None,
         None,
         None,
+        None,
+        None,
+        None,
     ]:
         cdtype = ctx.compute_dtype
         dy_2d = grad_out.reshape(-1, grad_out.shape[-1])
         dy = dy_2d if dy_2d.dtype == cdtype else dy_2d.to(cdtype)
 
-        if ctx.has_w_scaled:
+        if ctx.use_int8_bwd_dx:
+            g_c, u_c, norm_w_c, rstd, x_i8, sx, w_i8_t, sw = ctx.saved_tensors
+            w_i8 = None
+            w_scaled = None
+        elif ctx.has_w_scaled:
             g_c, u_c, norm_w_c, rstd, x_i8, sx, w_scaled = ctx.saved_tensors
             w_i8 = None
+            w_i8_t = None
             sw = None
         else:
             g_c, u_c, norm_w_c, rstd, x_i8, sx, w_i8, sw = ctx.saved_tensors
+            w_i8_t = None
             w_scaled = None
 
         need_dg = ctx.needs_input_grad[0]
@@ -738,7 +960,17 @@ class FusedSwiGLURMSNormTernaryLinearFn(torch.autograd.Function):
         grad_norm_w: torch.Tensor | None = None
 
         if need_dg or need_du or need_dnw:
-            if ctx.has_w_scaled:
+            if ctx.use_int8_bwd_dx:
+                assert w_i8_t is not None and sw is not None
+                dy_i8, s_dy = fused_quant_act_int8(dy, eps=1e-12, use_triton=ctx.use_triton)
+                dx_opt = cuda_sm80_int8_gemm_epilogue_bf16(dy_i8, w_i8_t, s_dy, sw, None)
+                if dx_opt is not None:
+                    dx_raw = dx_opt
+                    eff_sw = _get_one_fp32(g_c.device)
+                else:
+                    dx_raw = dy @ w_i8_t.t().to(cdtype)
+                    eff_sw = sw
+            elif ctx.has_w_scaled:
                 assert w_scaled is not None
                 dx_raw = dy @ w_scaled
                 eff_sw = _get_one_fp32(g_c.device)
@@ -802,6 +1034,9 @@ class FusedSwiGLURMSNormTernaryLinearFn(torch.autograd.Function):
             None,
             None,
             None,
+            None,
+            None,
+            None,
         )
 
 
@@ -821,6 +1056,8 @@ class BitLinear(nn.Module):
         cache_quantized_weights: bool = False,
         matmul_backend: str = "auto",
         use_triton_kernels: bool = False,
+        cutlass_int8_epilogue_fwd: bool = False,
+        cutlass_int8_backward_dx: bool = False,
     ) -> None:
         super().__init__()
         if mode not in ("1.58bit", "1bit"):
@@ -847,8 +1084,23 @@ class BitLinear(nn.Module):
         self.fast_ternary_autograd = bool(fast_ternary_autograd)
         self.cache_quantized_weights = bool(cache_quantized_weights)
         self.use_triton_kernels = bool(use_triton_kernels)
+        self.use_fused_int8_fwd = (
+            bool(cutlass_int8_epilogue_fwd)
+            and self.fast_ternary_autograd
+            and not self.use_fp8_mm
+            and matmul_backend != "bf16"
+            and should_use_fused_int8_gemm(in_features, out_features)
+        )
+        self.use_int8_bwd_dx = (
+            bool(cutlass_int8_backward_dx)
+            and self.fast_ternary_autograd
+            and not self.use_fp8_mm
+            and matmul_backend != "bf16"
+            and should_use_fused_int8_gemm(out_features, in_features)
+        )
         self._cache_key: tuple[int, int, torch.device, torch.dtype] | None = None
         self._cached_w_i8: torch.Tensor | None = None
+        self._cached_w_i8_t: torch.Tensor | None = None
         self._cached_sw: torch.Tensor | None = None
         self._cached_w_scaled: torch.Tensor | None = None
         self._compiled_cache_active: bool = False
@@ -899,8 +1151,17 @@ class BitLinear(nn.Module):
         self._cache_key = None
         self._compiled_cache_active = False
 
+    def _need_cached_i8(self) -> bool:
+        return (
+            self.use_int8_mm
+            or self.use_fp8_mm
+            or self.use_fused_int8_fwd
+            or self.use_int8_bwd_dx
+        )
+
     def _ensure_cache_buffers(self, target_dtype: torch.dtype) -> None:
-        need_i8 = self.use_int8_mm or self.use_fp8_mm
+        need_i8 = self._need_cached_i8()
+        need_i8_t = self.use_int8_bwd_dx
         if (
             self._cached_w_scaled is None
             or self._cached_w_scaled.shape != self.weight.shape
@@ -927,17 +1188,30 @@ class BitLinear(nn.Module):
                 )
         else:
             self._cached_w_i8 = None
+        if need_i8_t:
+            t_shape = (self.weight.shape[1], self.weight.shape[0])
+            if (
+                self._cached_w_i8_t is None
+                or self._cached_w_i8_t.shape != t_shape
+                or self._cached_w_i8_t.device != self.weight.device
+            ):
+                self._cached_w_i8_t = torch.empty(
+                    t_shape, device=self.weight.device, dtype=torch.int8
+                )
+        else:
+            self._cached_w_i8_t = None
 
     def _needs_cache_refresh(self, target_dtype: torch.dtype) -> bool:
         if not self.cache_quantized_weights or self.weight.is_meta:
             return False
         key = (self.weight.data_ptr(), self.weight._version, self.weight.device, target_dtype)
-        need_i8 = self.use_int8_mm or self.use_fp8_mm
+        need_i8 = self._need_cached_i8()
         return not (
             self._cache_key == key
             and self._cached_w_scaled is not None
             and self._cached_sw is not None
             and (not need_i8 or self._cached_w_i8 is not None)
+            and (not self.use_int8_bwd_dx or self._cached_w_i8_t is not None)
         )
 
     def refresh_quantized_weight_cache(
@@ -970,6 +1244,9 @@ class BitLinear(nn.Module):
                 use_triton=self.use_triton_kernels,
                 sw_already_populated=sw_already_populated,
             )
+            if self._cached_w_i8_t is not None and self._cached_w_i8 is not None:
+                if not cuda_transpose_i8_2d_inplace(self._cached_w_i8, self._cached_w_i8_t):
+                    self._cached_w_i8_t.copy_(self._cached_w_i8.t())
 
         self._cache_key = key
         if enable_compiled_cache:
@@ -978,23 +1255,32 @@ class BitLinear(nn.Module):
 
     def _get_cached_ternary_weight(
         self, compute_dtype: torch.dtype
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    ) -> tuple[
+        torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None
+    ]:
         if not self.cache_quantized_weights:
-            return None, None, None
+            return None, None, None, None
+        need_i8 = self._need_cached_i8()
         if torch.compiler.is_compiling():
             if (
                 self._compiled_cache_active
                 and self._cached_w_scaled is not None
                 and self._cached_w_scaled.dtype == compute_dtype
                 and self._cached_sw is not None
-                and (not (self.use_int8_mm or self.use_fp8_mm) or self._cached_w_i8 is not None)
+                and (not need_i8 or self._cached_w_i8 is not None)
+                and (not self.use_int8_bwd_dx or self._cached_w_i8_t is not None)
             ):
-                return self._cached_w_i8, self._cached_sw, self._cached_w_scaled
-            return None, None, None
+                return (
+                    self._cached_w_i8,
+                    self._cached_sw,
+                    self._cached_w_scaled,
+                    self._cached_w_i8_t,
+                )
+            return None, None, None, None
         self.refresh_quantized_weight_cache(
             compute_dtype=compute_dtype, enable_compiled_cache=False
         )
-        return self._cached_w_i8, self._cached_sw, self._cached_w_scaled
+        return self._cached_w_i8, self._cached_sw, self._cached_w_scaled, self._cached_w_i8_t
 
     @property
     def accepts_prequant_act(self) -> bool:
@@ -1019,7 +1305,7 @@ class BitLinear(nn.Module):
             if torch.is_autocast_enabled()
             else gate.dtype
         )
-        cw, cs, cws = self._get_cached_ternary_weight(out_dtype)
+        cw, cs, cws, cwt = self._get_cached_ternary_weight(out_dtype)
         return FusedSwiGLURMSNormTernaryLinearFn.apply(
             gate,
             up,
@@ -1034,6 +1320,9 @@ class BitLinear(nn.Module):
             cw,
             cs,
             cws,
+            self.use_fused_int8_fwd,
+            self.use_int8_bwd_dx,
+            cwt,
         )
 
     def forward(
@@ -1050,7 +1339,7 @@ class BitLinear(nn.Module):
                 if torch.is_autocast_enabled()
                 else x.dtype
             )
-            cw, cs, cws = self._get_cached_ternary_weight(out_dtype)
+            cw, cs, cws, cwt = self._get_cached_ternary_weight(out_dtype)
             if eff_norm is not None and not self.use_fp8_mm and x.is_cuda:
                 return FusedRMSNormTernaryLinearFn.apply(
                     x,
@@ -1065,6 +1354,9 @@ class BitLinear(nn.Module):
                     cw,
                     cs,
                     cws,
+                    self.use_fused_int8_fwd,
+                    self.use_int8_bwd_dx,
+                    cwt,
                 )
             x_norm = x if eff_norm is None else eff_norm(x)
             pq_i8, pq_sx = (
@@ -1084,6 +1376,9 @@ class BitLinear(nn.Module):
                 cws,
                 pq_i8,
                 pq_sx,
+                self.use_fused_int8_fwd,
+                self.use_int8_bwd_dx,
+                cwt,
             )
 
         x_norm = x if eff_norm is None else eff_norm(x)

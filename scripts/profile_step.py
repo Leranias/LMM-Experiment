@@ -41,6 +41,7 @@ from src.data.streaming import (
     open_streaming_text_source,
 )
 from src.model.chunked_ce import resolve_chunked_ce_chunk_size
+from src.model.cuda_kernels import cuda_kernels_cache_info, sm80_int8_gemm_available
 from src.model.dummy_model import DummyQwenHybridModel
 from src.training.low_precision_optim import BF16MasterAdamW, estimate_static_bytes_per_param
 from src.training.low_vram_modes import (
@@ -605,8 +606,18 @@ def run_profile(
         f"(train_on_ctx={cfg.data.train_on_context}) | "
         f"GradCkpt={cfg.training.gradient_checkpointing}({len(ckpt_layers)}/{cfg.model.num_layers}) | "
         f"LigerCE={liger_active} | ChunkedCE={cfg.training.use_chunked_cross_entropy}(csz={chunked_ce_csz_label}) | "
+        f"SM80FusedINT8(fwd={cfg.model.bitlinear.cutlass_int8_epilogue_fwd}, "
+        f"bwd_dx={cfg.model.bitlinear.cutlass_int8_backward_dx}, "
+        f"ready={sm80_int8_gemm_available(device)}) | "
         f"Compile={compile_desc}"
     )
+    if is_cuda:
+        cinfo = cuda_kernels_cache_info()
+        if cinfo.get("lib_path"):
+            print(
+                f"[Profile] CudaCache: arch={cinfo.get('arch_tag')} | hit={cinfo.get('cache_hit')} | "
+                f"load_ms={cinfo.get('load_time_ms')} | dir={cinfo.get('cache_dir')}"
+            )
     print(
         f"[Profile] Data={data_desc} | Warmup={warmup_steps} | Measure={measure_steps} | "
         f"Profiler={profile_steps} | DiskWrites=NONE"

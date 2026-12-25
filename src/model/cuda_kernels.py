@@ -15,16 +15,43 @@ import platform
 import shutil
 import struct
 import subprocess
-from typing import Any
+import time
+from typing import Any, Optional
 
 import torch
 
 _CU_PATH = Path(__file__).resolve().parent / "cuda_kernels.cu"
-_CACHE_DIR = Path(__file__).resolve().parents[2] / ".cuda_cache"
+_DEFAULT_CACHE_DIR = Path(__file__).resolve().parents[2] / ".cuda_cache"
 
 _LIB_INITIALIZED = False
 _LIB: ctypes.CDLL | None = None
 _BUILD_ERROR: str | None = None
+_CACHE_INFO: dict[str, Any] = {}
+
+
+def _resolve_cuda_cache_dir() -> Path:
+    """Resolve persistent compiled kernel cache dir (supports LMM_CUDA_CACHE_DIR on Google Drive)."""
+    env_dir = os.environ.get("LMM_CUDA_CACHE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return _DEFAULT_CACHE_DIR
+
+
+def _detect_cutlass_include_dir() -> str | None:
+    """Detect optional CUTLASS headers if installed via LMM_CUTLASS_INCLUDE_DIR or standard paths."""
+    env_inc = os.environ.get("LMM_CUTLASS_INCLUDE_DIR", "").strip()
+    if env_inc:
+        p = Path(env_inc).expanduser()
+        if (p / "cutlass" / "cutlass.h").is_file():
+            return str(p)
+    for cand in (
+        Path("/usr/local/include"),
+        Path("/usr/include"),
+        Path("/opt/cutlass/include"),
+    ):
+        if (cand / "cutlass" / "cutlass.h").is_file():
+            return str(cand)
+    return None
 
 
 def _find_vcvars64() -> str | None:
@@ -64,17 +91,23 @@ def _build_env() -> dict[str, str]:
 
 
 def _load_or_build_lib() -> ctypes.CDLL | None:
-    global _LIB_INITIALIZED, _LIB, _BUILD_ERROR
+    global _LIB_INITIALIZED, _LIB, _BUILD_ERROR, _CACHE_INFO
     if _LIB_INITIALIZED:
         return _LIB
     _LIB_INITIALIZED = True
+    t_load0 = time.perf_counter()
 
     if not torch.cuda.is_available() or not _CU_PATH.is_file():
         _BUILD_ERROR = "CUDA unavailable or cuda_kernels.cu missing."
-        return None
-    nvcc = shutil.which("nvcc")
-    if nvcc is None:
-        _BUILD_ERROR = "nvcc not found on PATH."
+        _CACHE_INFO = {
+            "cache_dir": str(_resolve_cuda_cache_dir()),
+            "lib_path": None,
+            "cache_hit": False,
+            "load_time_ms": round((time.perf_counter() - t_load0) * 1e3, 2),
+            "arch_tag": None,
+            "sm80_available": False,
+            "cutlass_include_dir": _detect_cutlass_include_dir(),
+        }
         return None
 
     major, minor = torch.cuda.get_device_capability(0)
@@ -82,10 +115,27 @@ def _load_or_build_lib() -> ctypes.CDLL | None:
     src_hash = hashlib.sha256(_CU_PATH.read_bytes()).hexdigest()[:12]
     is_win = platform.system() == "Windows"
     ext = ".dll" if is_win else ".so"
-    _CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    lib_path = _CACHE_DIR / f"lmm_cuda_kernels_{arch_tag}_{src_hash}{ext}"
+    cache_dir = _resolve_cuda_cache_dir()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    lib_path = cache_dir / f"lmm_cuda_kernels_{arch_tag}_{src_hash}{ext}"
+    cache_hit = lib_path.is_file()
 
-    if not lib_path.is_file():
+    if not cache_hit:
+        nvcc = shutil.which("nvcc")
+        if nvcc is None:
+            _BUILD_ERROR = "nvcc not found on PATH."
+            _CACHE_INFO = {
+                "cache_dir": str(cache_dir),
+                "lib_path": str(lib_path),
+                "cache_hit": False,
+                "load_time_ms": round((time.perf_counter() - t_load0) * 1e3, 2),
+                "arch_tag": arch_tag,
+                "sm80_available": False,
+                "cutlass_include_dir": _detect_cutlass_include_dir(),
+            }
+            return None
+
+        tmp_lib_path = cache_dir / f".tmp_{os.getpid()}_{lib_path.name}"
         cmd = [
             nvcc,
             "-O3",
@@ -97,12 +147,33 @@ def _load_or_build_lib() -> ctypes.CDLL | None:
             cmd.append("-allow-unsupported-compiler")
         else:
             cmd.extend(["-Xcompiler", "-fPIC"])
-        cmd.extend([str(_CU_PATH), "-o", str(lib_path)])
+        cmd.extend([str(_CU_PATH), "-o", str(tmp_lib_path)])
 
         proc = subprocess.run(cmd, env=_build_env(), capture_output=True, text=True)
-        if proc.returncode != 0 or not lib_path.is_file():
+        if proc.returncode != 0 or not tmp_lib_path.is_file():
+            try:
+                tmp_lib_path.unlink(missing_ok=True)
+            except OSError:
+                pass
             _BUILD_ERROR = (proc.stderr or proc.stdout)[-800:]
             return None
+        try:
+            os.replace(tmp_lib_path, lib_path)
+        except OSError:
+            if not lib_path.is_file():
+                shutil.move(str(tmp_lib_path), str(lib_path))
+            else:
+                try:
+                    tmp_lib_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        # Clean up MSVC sidecar .exp/.lib temp files if created alongside tmp_lib_path
+        if is_win:
+            for side_ext in (".exp", ".lib"):
+                try:
+                    tmp_lib_path.with_suffix(side_ext).unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     try:
         lib = ctypes.CDLL(str(lib_path))
@@ -441,7 +512,40 @@ def _load_or_build_lib() -> ctypes.CDLL | None:
         ]
         lib.launch_swiglu_rmsnorm_bwd_scaled_bf16.restype = ctypes.c_int
 
+        lib.launch_sm80_int8_gemm_epilogue_bf16.argtypes = [
+            ctypes.c_void_p,   # A_i8 [M, K]
+            ctypes.c_void_p,   # B_i8 [N, K]
+            ctypes.c_void_p,   # sx [M] FP32 (or NULL)
+            ctypes.c_void_p,   # sw scalar FP32
+            ctypes.c_void_p,   # bias [N] BF16 (or NULL)
+            ctypes.c_void_p,   # C_bf16 [M, N]
+            ctypes.c_int,      # M
+            ctypes.c_int,      # N
+            ctypes.c_int,      # K
+            ctypes.c_float,    # inv_qmax (1/127.0)
+            ctypes.c_void_p,   # stream
+        ]
+        lib.launch_sm80_int8_gemm_epilogue_bf16.restype = ctypes.c_int
+
+        lib.launch_transpose_i8_2d.argtypes = [
+            ctypes.c_void_p,   # src [R, C]
+            ctypes.c_void_p,   # dst [C, R]
+            ctypes.c_int,      # R
+            ctypes.c_int,      # C
+            ctypes.c_void_p,   # stream
+        ]
+        lib.launch_transpose_i8_2d.restype = ctypes.c_int
+
         _LIB = lib
+        _CACHE_INFO = {
+            "cache_dir": str(cache_dir),
+            "lib_path": str(lib_path),
+            "cache_hit": bool(cache_hit),
+            "load_time_ms": round((time.perf_counter() - t_load0) * 1e3, 2),
+            "arch_tag": arch_tag,
+            "sm80_available": bool(major >= 8),
+            "cutlass_include_dir": _detect_cutlass_include_dir(),
+        }
     except Exception as exc:
         _BUILD_ERROR = f"Failed to load compiled CUDA kernel DLL: {exc}"
         _LIB = None
@@ -455,6 +559,34 @@ def cuda_kernels_available() -> bool:
 def cuda_kernels_build_error() -> str | None:
     _load_or_build_lib()
     return _BUILD_ERROR
+
+
+def cuda_kernels_cache_info() -> dict[str, Any]:
+    """Return compiled kernel cache telemetry (cache_dir, cache_hit, load_time_ms, arch_tag)."""
+    _load_or_build_lib()
+    return dict(_CACHE_INFO)
+
+
+def _reset_cuda_cache_for_tests() -> None:
+    """Reset module-level DLL initialization state so tests can exercise LMM_CUDA_CACHE_DIR."""
+    global _LIB_INITIALIZED, _LIB, _BUILD_ERROR, _CACHE_INFO
+    _LIB_INITIALIZED = False
+    _LIB = None
+    _BUILD_ERROR = None
+    _CACHE_INFO = {}
+
+
+def sm80_int8_gemm_available(device: torch.device | None = None) -> bool:
+    """Return True iff device is sm_80+ (Ampere/Ada/Hopper/Blackwell) and fused INT8 GEMM is ready."""
+    if not torch.cuda.is_available():
+        return False
+    if device is not None and device.type != "cuda":
+        return False
+    idx = device.index if (device is not None and device.index is not None) else torch.cuda.current_device()
+    major, _ = torch.cuda.get_device_capability(idx)
+    if major < 8:
+        return False
+    return _load_or_build_lib() is not None
 
 
 def _bump_tensor_version(t: torch.Tensor) -> None:
@@ -1889,3 +2021,138 @@ def cuda_swiglu_rmsnorm_bwd_scaled_bf16(
     if err != 0:
         raise RuntimeError(f"launch_swiglu_rmsnorm_bwd_scaled_bf16 failed with CUDA error {err}")
     return dg_out, du_out, dw_out
+
+
+def cuda_transpose_i8_2d_inplace(src: torch.Tensor, dst: torch.Tensor) -> bool:
+    """Fast 32x32 shared-memory int8 transpose `src [R, C] -> dst [C, R]` in-place (preserves data_ptr)."""
+    if (
+        not src.is_cuda
+        or not dst.is_cuda
+        or src.dtype != torch.int8
+        or dst.dtype != torch.int8
+        or src.ndim != 2
+        or dst.ndim != 2
+        or not src.is_contiguous()
+        or not dst.is_contiguous()
+        or dst.shape != (src.shape[1], src.shape[0])
+        or torch.compiler.is_compiling()
+    ):
+        return False
+    lib = _load_or_build_lib()
+    if lib is None:
+        return False
+    r, c = int(src.shape[0]), int(src.shape[1])
+    if r == 0 or c == 0:
+        return True
+    stream = torch.cuda.current_stream(src.device).cuda_stream
+    err = lib.launch_transpose_i8_2d(src.data_ptr(), dst.data_ptr(), r, c, stream)
+    if err != 0:
+        raise RuntimeError(f"launch_transpose_i8_2d failed with CUDA error {err}")
+    _bump_tensor_version(dst)
+    return True
+
+
+def _run_sm80_int8_gemm_epilogue_bf16_impl(
+    a_i8: torch.Tensor,
+    b_i8: torch.Tensor,
+    sx: torch.Tensor,
+    sw: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    a_c = a_i8 if a_i8.is_contiguous() else a_i8.contiguous()
+    b_c = b_i8 if b_i8.is_contiguous() else b_i8.contiguous()
+    sx_c = (sx if (sx.dtype == torch.float32 and sx.is_contiguous()) else sx.to(torch.float32).contiguous())
+    sw_c = (sw if (sw.dtype == torch.float32 and sw.is_contiguous()) else sw.to(torch.float32).contiguous())
+    b_bf: torch.Tensor | None = None
+    if bias is not None:
+        b_bf = (
+            bias
+            if (bias.dtype == torch.bfloat16 and bias.is_contiguous())
+            else bias.to(torch.bfloat16).contiguous()
+        )
+    m, k = int(a_c.shape[0]), int(a_c.shape[1])
+    n = int(b_c.shape[0])
+    out = torch.empty((m, n), device=a_c.device, dtype=torch.bfloat16)
+    lib = _load_or_build_lib()
+    if lib is None:
+        raise RuntimeError("sm80_int8_gemm_bf16 called without compiled CUDA kernel library.")
+    stream = torch.cuda.current_stream(a_c.device).cuda_stream
+    err = lib.launch_sm80_int8_gemm_epilogue_bf16(
+        a_c.data_ptr(),
+        b_c.data_ptr(),
+        sx_c.data_ptr(),
+        sw_c.data_ptr(),
+        b_bf.data_ptr() if b_bf is not None else 0,
+        out.data_ptr(),
+        m,
+        n,
+        k,
+        1.0 / 127.0,
+        stream,
+    )
+    if err != 0:
+        raise RuntimeError(f"launch_sm80_int8_gemm_epilogue_bf16 failed with CUDA error {err}")
+    return out
+
+
+_HAS_TORCH_CUSTOM_OP = hasattr(torch, "library") and hasattr(torch.library, "custom_op")
+if _HAS_TORCH_CUSTOM_OP:
+
+    @torch.library.custom_op(
+        "lmm::sm80_int8_gemm_bf16",
+        mutates_args=(),
+        schema="(Tensor a_i8, Tensor b_i8, Tensor sx, Tensor sw, Tensor? bias=None) -> Tensor",
+    )
+    def _sm80_int8_gemm_bf16_op(
+        a_i8: torch.Tensor,
+        b_i8: torch.Tensor,
+        sx: torch.Tensor,
+        sw: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        return _run_sm80_int8_gemm_epilogue_bf16_impl(a_i8, b_i8, sx, sw, bias)
+
+    @_sm80_int8_gemm_bf16_op.register_fake
+    def _sm80_int8_gemm_bf16_fake(
+        a_i8: torch.Tensor,
+        b_i8: torch.Tensor,
+        sx: torch.Tensor,
+        sw: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        return torch.empty((a_i8.shape[0], b_i8.shape[0]), device=a_i8.device, dtype=torch.bfloat16)
+
+
+def cuda_sm80_int8_gemm_epilogue_bf16(
+    a_i8: torch.Tensor,
+    b_i8: torch.Tensor,
+    sx: torch.Tensor,
+    sw: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """sm_80+ Fused-Epilogue INT8 Tensor Core GEMM -> BF16 (0 INT32 HBM, 0 Dynamo breaks, CUDAGraph-safe).
+
+    Computes `bf16((a_i8 @ b_i8.T) * sx * (sw / 127.0) + opt_bias)` in a single kernel launch.
+    Automatically returns None for automatic fallback on GPUs < sm_80, unsupported shapes, or missing nvcc.
+    """
+    if (
+        not a_i8.is_cuda
+        or not b_i8.is_cuda
+        or a_i8.dtype != torch.int8
+        or b_i8.dtype != torch.int8
+        or a_i8.ndim != 2
+        or b_i8.ndim != 2
+        or a_i8.shape[1] != b_i8.shape[1]
+    ):
+        return None
+    m, k = int(a_i8.shape[0]), int(a_i8.shape[1])
+    n = int(b_i8.shape[0])
+    if m <= 0 or n <= 0 or k <= 0 or (k & 31) != 0 or (n & 7) != 0:
+        return None
+    if not sm80_int8_gemm_available(a_i8.device):
+        return None
+    if torch.compiler.is_compiling():
+        if _HAS_TORCH_CUSTOM_OP:
+            return _sm80_int8_gemm_bf16_op(a_i8, b_i8, sx, sw, bias)
+        return None
+    return _run_sm80_int8_gemm_epilogue_bf16_impl(a_i8, b_i8, sx, sw, bias)

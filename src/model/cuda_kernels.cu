@@ -3854,3 +3854,389 @@ EXPORT_API int launch_fused_ce_logits_bwd_bf16(
     );
     return static_cast<int>(cudaGetLastError());
 }
+
+
+// ============================================================================
+// 11. sm_80+ Ampere/Ada/Hopper/Blackwell 3-Stage cp.async.cg + Swizzled
+//     ldmatrix.x4 + mma.sync.aligned.m16n8k32 INT8 Tensor Core GEMM with
+//     Fused BF16 Register Epilogue (zero INT32 HBM round-trip!) + Fast
+//     32x32 Bank-Conflict-Free INT8 2D Transpose (for once-per-step W_i8^T).
+//
+// Computes:
+//   C_bf16[m, n] = bf16((sum_k A_i8[m, k] * B_i8[n, k]) * sx[m] * (sw / 127.0f) + opt_bias[n])
+//
+// Zero external CUTLASS header dependency; 0 register spills on sm_80..sm_100;
+// single __syncthreads() per K-tile; 48 KB SMEM (2 CTAs/SM on sm_86, 3 on sm_80).
+// ============================================================================
+
+__device__ __forceinline__ void _lmm_cp_async_cg_16(
+    uint32_t smem_addr, const void* gmem_ptr, bool pred
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    int src_in_bytes = pred ? 16 : 0;
+    asm volatile(
+        "cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+        :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_in_bytes)
+    );
+#endif
+}
+
+__device__ __forceinline__ void _lmm_cp_async_commit() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+
+template <int N_WAIT>
+__device__ __forceinline__ void _lmm_cp_async_wait() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N_WAIT));
+#endif
+}
+
+__device__ __forceinline__ void _lmm_ldmatrix_x4(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t smem_addr
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+        : "r"(smem_addr)
+    );
+#endif
+}
+
+__device__ __forceinline__ void _lmm_mma_m16n8k32_s8(
+    int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+    );
+#endif
+}
+
+__device__ __forceinline__ int _lmm_swizzle_chunk_64(int row, int chunk) {
+    return chunk ^ ((row >> 1) & 3);
+}
+
+template <bool HAS_BIAS>
+__global__ void __launch_bounds__(256, 2) sm80_int8_gemm_128x128_epilogue_bf16_k(
+    const int8_t* __restrict__ A,
+    const int8_t* __restrict__ B,
+    const float* __restrict__ sx,
+    const float* __restrict__ sw_ptr,
+    const __nv_bfloat16* __restrict__ bias,
+    __nv_bfloat16* __restrict__ C,
+    int M,
+    int N,
+    int K,
+    float inv_qmax
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    constexpr int BM = 128, BN = 128, BK = 64, STAGES = 3;
+    constexpr int GROUP_M = 8;
+    int grid_m = (M + BM - 1) >> 7;
+    int grid_n = (N + BN - 1) >> 7;
+    int pid = blockIdx.x;
+    int num_pid_in_group = GROUP_M * grid_n;
+    int group_id = pid / num_pid_in_group;
+    int first_pid_m = group_id * GROUP_M;
+    int group_size_m = min(grid_m - first_pid_m, GROUP_M);
+    int pid_m = first_pid_m + (pid % group_size_m);
+    int pid_n = (pid % num_pid_in_group) / group_size_m;
+
+    int block_m = pid_m * BM;
+    int block_n = pid_n * BN;
+
+    extern __shared__ uint8_t smem_raw[];
+    constexpr int STAGE_A_BYTES = BM * BK;
+    constexpr int STAGE_B_BYTES = BN * BK;
+    constexpr int STAGE_BYTES = STAGE_A_BYTES + STAGE_B_BYTES;
+
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane_id = tid & 31;
+    int warp_m = warp_id >> 1;
+    int warp_n = warp_id & 1;
+
+    int32_t acc[2][8][4];
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 8; ++ni)
+            acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0;
+
+    int ld_row0 = tid >> 2;
+    int ld_chunk = tid & 3;
+    int swiz_c0 = _lmm_swizzle_chunk_64(ld_row0, ld_chunk);
+    int swiz_c1 = _lmm_swizzle_chunk_64(ld_row0 + 64, ld_chunk);
+    int gm0 = block_m + ld_row0;
+    int gm1 = gm0 + 64;
+    int gn0 = block_n + ld_row0;
+    int gn1 = gn0 + 64;
+    bool a_ok0 = (gm0 < M), a_ok1 = (gm1 < M);
+    bool b_ok0 = (gn0 < N), b_ok1 = (gn1 < N);
+
+    const int8_t* A_row0 = A + static_cast<int64_t>(a_ok0 ? gm0 : 0) * K + ld_chunk * 16;
+    const int8_t* A_row1 = A + static_cast<int64_t>(a_ok1 ? gm1 : 0) * K + ld_chunk * 16;
+    const int8_t* B_row0 = B + static_cast<int64_t>(b_ok0 ? gn0 : 0) * K + ld_chunk * 16;
+    const int8_t* B_row1 = B + static_cast<int64_t>(b_ok1 ? gn1 : 0) * K + ld_chunk * 16;
+
+    uint32_t smem_base_u32 = static_cast<uint32_t>(__cvta_generic_to_shared(smem_raw));
+    uint32_t ld_sa0_off = ld_row0 * BK + swiz_c0 * 16;
+    uint32_t ld_sa1_off = (ld_row0 + 64) * BK + swiz_c1 * 16;
+    uint32_t ld_sb0_off = STAGE_A_BYTES + ld_sa0_off;
+    uint32_t ld_sb1_off = STAGE_A_BYTES + ld_sa1_off;
+
+    int num_k_tiles = (K + BK - 1) >> 6;
+
+    auto issue_stage = [&](int stage, int kt) {
+        uint32_t st_base = smem_base_u32 + stage * STAGE_BYTES;
+        int k_off = kt * BK;
+        bool k_ok = (k_off + ld_chunk * 16 < K);
+        _lmm_cp_async_cg_16(st_base + ld_sa0_off, A_row0 + k_off, k_ok && a_ok0);
+        _lmm_cp_async_cg_16(st_base + ld_sa1_off, A_row1 + k_off, k_ok && a_ok1);
+        _lmm_cp_async_cg_16(st_base + ld_sb0_off, B_row0 + k_off, k_ok && b_ok0);
+        _lmm_cp_async_cg_16(st_base + ld_sb1_off, B_row1 + k_off, k_ok && b_ok1);
+        _lmm_cp_async_commit();
+    };
+
+    #pragma unroll
+    for (int s = 0; s < STAGES - 1; ++s) {
+        if (s < num_k_tiles) issue_stage(s, s);
+        else _lmm_cp_async_commit();
+    }
+
+    int a_row_off = lane_id & 15;
+    int a_chunk = (lane_id >> 4) & 1;
+    int b_row_off = (lane_id & 7) + ((lane_id >> 4) * 8);
+    int b_chunk = (lane_id >> 3) & 1;
+
+    int warp_m_base = warp_m * 32;
+    int warp_n_base = warp_n * 64;
+
+    uint32_t a_off0[2], a_off1[2];
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        int r = warp_m_base + mi * 16 + a_row_off;
+        a_off0[mi] = static_cast<uint32_t>(r * BK + _lmm_swizzle_chunk_64(r, a_chunk) * 16);
+        a_off1[mi] = static_cast<uint32_t>(r * BK + _lmm_swizzle_chunk_64(r, 2 + a_chunk) * 16);
+    }
+    uint32_t b_off0[4], b_off1[4];
+    #pragma unroll
+    for (int np = 0; np < 4; ++np) {
+        int r = warp_n_base + np * 16 + b_row_off;
+        b_off0[np] = static_cast<uint32_t>(STAGE_A_BYTES + r * BK + _lmm_swizzle_chunk_64(r, b_chunk) * 16);
+        b_off1[np] = static_cast<uint32_t>(STAGE_A_BYTES + r * BK + _lmm_swizzle_chunk_64(r, 2 + b_chunk) * 16);
+    }
+
+    _lmm_cp_async_wait<STAGES - 2>();
+    __syncthreads();
+
+    int cur_stage = 0;
+    for (int kt = 0; kt < num_k_tiles; ++kt) {
+        int next_issue_kt = kt + (STAGES - 1);
+        if (next_issue_kt < num_k_tiles) {
+            int free_stage = cur_stage + (STAGES - 1);
+            if (free_stage >= STAGES) free_stage -= STAGES;
+            issue_stage(free_stage, next_issue_kt);
+        } else {
+            _lmm_cp_async_commit();
+        }
+
+        uint32_t st_base = smem_base_u32 + cur_stage * STAGE_BYTES;
+
+        // k_sub = 0 (k 0..31)
+        {
+            uint32_t fa[2][4];
+            _lmm_ldmatrix_x4(fa[0][0], fa[0][1], fa[0][2], fa[0][3], st_base + a_off0[0]);
+            _lmm_ldmatrix_x4(fa[1][0], fa[1][1], fa[1][2], fa[1][3], st_base + a_off0[1]);
+
+            #pragma unroll
+            for (int np = 0; np < 4; ++np) {
+                uint32_t b0, b1, b2, b3;
+                _lmm_ldmatrix_x4(b0, b1, b2, b3, st_base + b_off0[np]);
+                int ni0 = np * 2;
+                int ni1 = ni0 + 1;
+                _lmm_mma_m16n8k32_s8(acc[0][ni0][0], acc[0][ni0][1], acc[0][ni0][2], acc[0][ni0][3],
+                                     fa[0][0], fa[0][1], fa[0][2], fa[0][3], b0, b1);
+                _lmm_mma_m16n8k32_s8(acc[1][ni0][0], acc[1][ni0][1], acc[1][ni0][2], acc[1][ni0][3],
+                                     fa[1][0], fa[1][1], fa[1][2], fa[1][3], b0, b1);
+                _lmm_mma_m16n8k32_s8(acc[0][ni1][0], acc[0][ni1][1], acc[0][ni1][2], acc[0][ni1][3],
+                                     fa[0][0], fa[0][1], fa[0][2], fa[0][3], b2, b3);
+                _lmm_mma_m16n8k32_s8(acc[1][ni1][0], acc[1][ni1][1], acc[1][ni1][2], acc[1][ni1][3],
+                                     fa[1][0], fa[1][1], fa[1][2], fa[1][3], b2, b3);
+            }
+        }
+
+        // k_sub = 1 (k 32..63)
+        {
+            uint32_t fa[2][4];
+            _lmm_ldmatrix_x4(fa[0][0], fa[0][1], fa[0][2], fa[0][3], st_base + a_off1[0]);
+            _lmm_ldmatrix_x4(fa[1][0], fa[1][1], fa[1][2], fa[1][3], st_base + a_off1[1]);
+
+            #pragma unroll
+            for (int np = 0; np < 4; ++np) {
+                uint32_t b0, b1, b2, b3;
+                _lmm_ldmatrix_x4(b0, b1, b2, b3, st_base + b_off1[np]);
+                int ni0 = np * 2;
+                int ni1 = ni0 + 1;
+                _lmm_mma_m16n8k32_s8(acc[0][ni0][0], acc[0][ni0][1], acc[0][ni0][2], acc[0][ni0][3],
+                                     fa[0][0], fa[0][1], fa[0][2], fa[0][3], b0, b1);
+                _lmm_mma_m16n8k32_s8(acc[1][ni0][0], acc[1][ni0][1], acc[1][ni0][2], acc[1][ni0][3],
+                                     fa[1][0], fa[1][1], fa[1][2], fa[1][3], b0, b1);
+                _lmm_mma_m16n8k32_s8(acc[0][ni1][0], acc[0][ni1][1], acc[0][ni1][2], acc[0][ni1][3],
+                                     fa[0][0], fa[0][1], fa[0][2], fa[0][3], b2, b3);
+                _lmm_mma_m16n8k32_s8(acc[1][ni1][0], acc[1][ni1][1], acc[1][ni1][2], acc[1][ni1][3],
+                                     fa[1][0], fa[1][1], fa[1][2], fa[1][3], b2, b3);
+            }
+        }
+
+        cur_stage = cur_stage + 1;
+        if (cur_stage == STAGES) cur_stage = 0;
+
+        if (kt + 1 < num_k_tiles) {
+            _lmm_cp_async_wait<STAGES - 2>();
+            __syncthreads();
+        }
+    }
+
+    float base_scale = (*sw_ptr) * inv_qmax;
+    int group = lane_id >> 2;
+    int col_pair = (lane_id & 3) * 2;
+
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        int r0 = block_m + warp_m_base + mi * 16 + group;
+        int r1 = r0 + 8;
+        float s0 = (r0 < M) ? (sx != nullptr ? sx[r0] * base_scale : base_scale) : 0.0f;
+        float s1 = (r1 < M) ? (sx != nullptr ? sx[r1] * base_scale : base_scale) : 0.0f;
+
+        #pragma unroll
+        for (int ni = 0; ni < 8; ++ni) {
+            int c0 = block_n + warp_n_base + ni * 8 + col_pair;
+            if (c0 + 1 < N) {
+                float b0 = 0.0f, b1 = 0.0f;
+                if constexpr (HAS_BIAS) {
+                    __nv_bfloat162 bv = *reinterpret_cast<const __nv_bfloat162*>(bias + c0);
+                    b0 = __bfloat162float(bv.x);
+                    b1 = __bfloat162float(bv.y);
+                }
+                if (r0 < M) {
+                    float v0 = static_cast<float>(acc[mi][ni][0]) * s0 + b0;
+                    float v1 = static_cast<float>(acc[mi][ni][1]) * s0 + b1;
+                    *reinterpret_cast<__nv_bfloat162*>(C + static_cast<int64_t>(r0) * N + c0) =
+                        __floats2bfloat162_rn(v0, v1);
+                }
+                if (r1 < M) {
+                    float v2 = static_cast<float>(acc[mi][ni][2]) * s1 + b0;
+                    float v3 = static_cast<float>(acc[mi][ni][3]) * s1 + b1;
+                    *reinterpret_cast<__nv_bfloat162*>(C + static_cast<int64_t>(r1) * N + c0) =
+                        __floats2bfloat162_rn(v2, v3);
+                }
+            }
+        }
+    }
+#endif
+}
+
+EXPORT_API int launch_sm80_int8_gemm_epilogue_bf16(
+    const void* A,
+    const void* B,
+    const void* sx,
+    const void* sw_ptr,
+    const void* bias,
+    void* C,
+    int M,
+    int N,
+    int K,
+    float inv_qmax,
+    void* stream_ptr
+) {
+    if (M <= 0 || N <= 0 || K <= 0 || (K & 31) != 0 || (N & 7) != 0) return -1;
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
+    constexpr int BM = 128, BN = 128, BK = 64, STAGES = 3;
+    constexpr int SMEM_BYTES = STAGES * (BM * BK + BN * BK);
+    int num_blocks = ((M + BM - 1) / BM) * ((N + BN - 1) / BN);
+    if (bias != nullptr) {
+        sm80_int8_gemm_128x128_epilogue_bf16_k<true><<<num_blocks, 256, SMEM_BYTES, st>>>(
+            reinterpret_cast<const int8_t*>(A),
+            reinterpret_cast<const int8_t*>(B),
+            reinterpret_cast<const float*>(sx),
+            reinterpret_cast<const float*>(sw_ptr),
+            reinterpret_cast<const __nv_bfloat16*>(bias),
+            reinterpret_cast<__nv_bfloat16*>(C),
+            M,
+            N,
+            K,
+            inv_qmax
+        );
+    } else {
+        sm80_int8_gemm_128x128_epilogue_bf16_k<false><<<num_blocks, 256, SMEM_BYTES, st>>>(
+            reinterpret_cast<const int8_t*>(A),
+            reinterpret_cast<const int8_t*>(B),
+            reinterpret_cast<const float*>(sx),
+            reinterpret_cast<const float*>(sw_ptr),
+            nullptr,
+            reinterpret_cast<__nv_bfloat16*>(C),
+            M,
+            N,
+            K,
+            inv_qmax
+        );
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+// Fast 32x32 bank-conflict-free int8 2D transpose: src [R, C] -> dst [C, R]
+__global__ void transpose_i8_2d_k(
+    const int8_t* __restrict__ src,
+    int8_t* __restrict__ dst,
+    int R,
+    int C
+) {
+    __shared__ int8_t tile[32][33];
+    int x = blockIdx.x * 32 + threadIdx.x;
+    int y = blockIdx.y * 32 + threadIdx.y;
+    #pragma unroll
+    for (int j = 0; j < 32; j += 8) {
+        if (x < C && (y + j) < R) {
+            tile[threadIdx.y + j][threadIdx.x] = src[static_cast<int64_t>(y + j) * C + x];
+        }
+    }
+    __syncthreads();
+    int dx = blockIdx.y * 32 + threadIdx.x;
+    int dy = blockIdx.x * 32 + threadIdx.y;
+    #pragma unroll
+    for (int j = 0; j < 32; j += 8) {
+        if (dx < R && (dy + j) < C) {
+            dst[static_cast<int64_t>(dy + j) * R + dx] = tile[threadIdx.x][threadIdx.y + j];
+        }
+    }
+}
+
+EXPORT_API int launch_transpose_i8_2d(
+    const void* src,
+    void* dst,
+    int R,
+    int C,
+    void* stream_ptr
+) {
+    if (R <= 0 || C <= 0) return 0;
+    dim3 block(32, 8);
+    dim3 grid((C + 31) / 32, (R + 31) / 32);
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
+    transpose_i8_2d_k<<<grid, block, 0, st>>>(
+        reinterpret_cast<const int8_t*>(src),
+        reinterpret_cast<int8_t*>(dst),
+        R,
+        C
+    );
+    return static_cast<int>(cudaGetLastError());
+}

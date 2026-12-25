@@ -32,6 +32,7 @@ from src.data.streaming import (
     open_streaming_text_source,
 )
 from src.model.chunked_ce import resolve_chunked_ce_chunk_size
+from src.model.cuda_kernels import cuda_kernels_cache_info, sm80_int8_gemm_available
 from src.model.dummy_model import (
     DummyQwenHybridModel,
     QUANTIZED_LINEAR_PROJ_NAMES,
@@ -645,8 +646,18 @@ def train_streaming(
             f"CkptRatio={cfg.training.gradient_checkpointing_ratio:.2f}({len(ckpt_layers)}/{cfg.model.num_layers}) | "
             f"Compile={compile_active} (CompileMode={cfg.training.compile_mode}, {compile_mode_desc}) | "
             f"Prefetch={prefetch_stream is not None} | "
+            f"SM80FusedINT8(fwd={cfg.model.bitlinear.cutlass_int8_epilogue_fwd}, "
+            f"bwd_dx={cfg.model.bitlinear.cutlass_int8_backward_dx}, "
+            f"ready={sm80_int8_gemm_available(device)}) | "
             f"MatmulPrec={torch.get_float32_matmul_precision()}"
         )
+        if device.type == "cuda":
+            cinfo = cuda_kernels_cache_info()
+            if cinfo.get("lib_path"):
+                print(
+                    f"[CudaCache] arch={cinfo.get('arch_tag')} | hit={cinfo.get('cache_hit')} | "
+                    f"load_ms={cinfo.get('load_time_ms')} | dir={cinfo.get('cache_dir')}"
+                )
         print(
             f"[Data] Dataset={cfg.data.dataset_name} (streaming={cfg.data.streaming}) | "
             f"Tokenizer={cfg.data.tokenizer_name} | window={cfg.data.context_len}+{cfg.data.target_len} | "

@@ -98,6 +98,8 @@ class BitLinearConfig:
     cache_quantized_weights: bool = False
     matmul_backend: str = "auto"
     use_triton_kernels: bool = False
+    cutlass_int8_epilogue_fwd: bool = False
+    cutlass_int8_backward_dx: bool = False
 
 
 @dataclass(frozen=True)
@@ -519,6 +521,17 @@ def _parse_model(raw: dict[str, Any]) -> ModelConfig:
             f"Allowed: {sorted(ALLOWED_MATMUL_BACKENDS)}"
         )
     use_triton_kernels = bool(bl_raw.get("use_triton_kernels", False))
+    cutlass_int8_epilogue_fwd = bool(bl_raw.get("cutlass_int8_epilogue_fwd", False))
+    cutlass_int8_backward_dx = bool(bl_raw.get("cutlass_int8_backward_dx", False))
+    if (cutlass_int8_epilogue_fwd or cutlass_int8_backward_dx) and not bl_enabled:
+        raise ConfigValidationError(
+            "Invalid config: model.bitlinear.cutlass_int8_* requires model.bitlinear.enabled=true."
+        )
+    if (cutlass_int8_epilogue_fwd or cutlass_int8_backward_dx) and not fast_ternary_autograd:
+        raise ConfigValidationError(
+            "Invalid config: model.bitlinear.cutlass_int8_epilogue_fwd / cutlass_int8_backward_dx "
+            "requires model.bitlinear.fast_ternary_autograd=true."
+        )
 
     bitlinear = BitLinearConfig(
         enabled=bl_enabled,
@@ -538,6 +551,8 @@ def _parse_model(raw: dict[str, Any]) -> ModelConfig:
         cache_quantized_weights=cache_quantized_weights,
         matmul_backend=matmul_backend,
         use_triton_kernels=use_triton_kernels,
+        cutlass_int8_epilogue_fwd=cutlass_int8_epilogue_fwd,
+        cutlass_int8_backward_dx=cutlass_int8_backward_dx,
     )
 
     eg_raw = _require(m_raw, "engram", "model")

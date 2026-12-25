@@ -72,6 +72,8 @@ def _build_linear(
             cache_quantized_weights=cfg.bitlinear.cache_quantized_weights,
             matmul_backend=cfg.bitlinear.matmul_backend,
             use_triton_kernels=cfg.bitlinear.use_triton_kernels,
+            cutlass_int8_epilogue_fwd=cfg.bitlinear.cutlass_int8_epilogue_fwd,
+            cutlass_int8_backward_dx=cfg.bitlinear.cutlass_int8_backward_dx,
         )
     if mode == "lowrank_bitlinear":
         assert cfg.bitlinear.target_bits is not None
@@ -88,6 +90,8 @@ def _build_linear(
             cache_quantized_weights=cfg.bitlinear.cache_quantized_weights,
             matmul_backend=cfg.bitlinear.matmul_backend,
             use_triton_kernels=cfg.bitlinear.use_triton_kernels,
+            cutlass_int8_epilogue_fwd=cfg.bitlinear.cutlass_int8_epilogue_fwd,
+            cutlass_int8_backward_dx=cfg.bitlinear.cutlass_int8_backward_dx,
         )
     if mode == "codebook":
         assert cfg.bitlinear.codebook_size is not None
@@ -573,11 +577,11 @@ class DummyQwenHybridModel(nn.Module):
             else:
                 td = compute_dtype if compute_dtype is not None else mod.weight_a.dtype
                 if mod._needs_refresh_one(
-                    mod.weight_a, mod.use_int8_mm_a or mod.use_fp8_mm_a, td, is_a=True
+                    mod.weight_a, mod._need_cached_i8(True), td, is_a=True
                 ):
                     pending.append((mod, True, mod.weight_a, td))
                 if mod._needs_refresh_one(
-                    mod.weight_b, mod.use_int8_mm_b or mod.use_fp8_mm_b, td, is_a=False
+                    mod.weight_b, mod._need_cached_i8(False), td, is_a=False
                 ):
                     pending.append((mod, False, mod.weight_b, td))
                 if enable_compiled_cache:
@@ -609,12 +613,8 @@ class DummyQwenHybridModel(nn.Module):
                         sw_dsts.append(mod._cached_sw)
                     else:
                         assert is_a is not None
-                        need_i8 = (
-                            (mod.use_int8_mm_a or mod.use_fp8_mm_a)
-                            if is_a
-                            else (mod.use_int8_mm_b or mod.use_fp8_mm_b)
-                        )
-                        _, cur_sw, _ = mod._ensure_buffers_one(w, need_i8, td, is_a=is_a)
+                        need_i8 = mod._need_cached_i8(is_a)
+                        _, cur_sw, _, _ = mod._ensure_buffers_one(w, need_i8, td, is_a=is_a)
                         sw_dsts.append(cur_sw)
                     inv_numels.append(1.0 / float(max(1, w.numel())))
                     eps_vals.append(float(mod.eps))
@@ -647,11 +647,7 @@ class DummyQwenHybridModel(nn.Module):
                     )
                 else:
                     assert is_a is not None
-                    need_i8 = (
-                        (mod.use_int8_mm_a or mod.use_fp8_mm_a)
-                        if is_a
-                        else (mod.use_int8_mm_b or mod.use_fp8_mm_b)
-                    )
+                    need_i8 = mod._need_cached_i8(is_a)
                     mod._refresh_one(w, need_i8, td, is_a=is_a, sw_already_populated=True)
                     if enable_compiled_cache:
                         mod._compiled_cache_active = True
@@ -666,11 +662,7 @@ class DummyQwenHybridModel(nn.Module):
                     refreshed += 1
             else:
                 assert is_a is not None
-                need_i8 = (
-                    (mod.use_int8_mm_a or mod.use_fp8_mm_a)
-                    if is_a
-                    else (mod.use_int8_mm_b or mod.use_fp8_mm_b)
-                )
+                need_i8 = mod._need_cached_i8(is_a)
                 if mod._refresh_one(w, need_i8, td, is_a=is_a):
                     refreshed += 1
                 if enable_compiled_cache:

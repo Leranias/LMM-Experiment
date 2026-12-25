@@ -187,6 +187,7 @@ def test_paket_b_vectorized_engram_hash_is_bit_exact_and_zero_graph_breaks() -> 
 
 
 def test_paket_c_fast_ternary_autograd_parity_cache_invalidation_and_fallbacks() -> None:
+    import torch.nn.functional as F
     from src.model.bitlinear import BitLinear
     from src.model.sub1bit import LowRankBitLinear
     from src.model.triton_kernels import (
@@ -403,6 +404,7 @@ def test_paket_d_optimizer_bumps_param_version_and_invalidates_weight_cache() ->
     """Regression guard: external CUDA/Triton AdamW kernels MUST bump p._version so
     `BitLinear` / `LowRankBitLinear` `cache_quantized_weights=True` never serves stale weights.
     """
+    import torch.nn.functional as F
     from src.model.bitlinear import BitLinear
     from src.model.sub1bit import LowRankBitLinear
     from src.training.low_precision_optim import BF16MasterAdamW
@@ -885,6 +887,7 @@ def test_compiled_weight_cache_zero_breaks_zero_recompiles_and_clean_state_dict(
     tmp_path: Path,
 ) -> None:
     """Verify compile-safe pre-scaled weight cache: 0 graph breaks, 0 recompiles, 0 stale weights, 0 state_dict keys."""
+    import torch.nn.functional as F
     from src.model.bitlinear import BitLinear
     from src.model.sub1bit import LowRankBitLinear
 
@@ -1178,4 +1181,317 @@ def test_compile_modes_config_validation_and_cudagraphs_ga2_parity(tmp_path: Pat
     cg_losses = _run_ga2(use_cg=True)
     for le, lc in zip(eager_losses, cg_losses):
         assert abs(le - lc) < 5e-3, f"CUDAGraph GA=2 loss mismatch: {eager_losses} vs {cg_losses}"
+    torch._dynamo.reset()
+
+
+
+def test_cuda_cache_dir_env_var_cold_build_and_fast_warm_reload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify LMM_CUDA_CACHE_DIR persists compiled .dll/.so and warm-reloads in <500ms without nvcc."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for LMM_CUDA_CACHE_DIR test")
+
+    import shutil
+    from src.model import cuda_kernels as ck
+
+    # Copy existing compiled artifact if present OR cold-build into tmp_path to test both paths cleanly
+    orig_info = ck.cuda_kernels_cache_info()
+    orig_lib_path = Path(orig_info["lib_path"]) if orig_info.get("lib_path") else None
+    cache_dir = tmp_path / "drive_cuda_cache"
+    monkeypatch.setenv("LMM_CUDA_CACHE_DIR", str(cache_dir))
+
+    try:
+        ck._reset_cuda_cache_for_tests()
+        assert ck.cuda_kernels_available()
+        cold_info = ck.cuda_kernels_cache_info()
+        assert Path(cold_info["cache_dir"]) == cache_dir
+        assert cold_info["cache_hit"] is False
+        built_lib = Path(cold_info["lib_path"])
+        assert built_lib.is_file() and built_lib.parent == cache_dir
+
+        # Simulate Session 2 (warm reload from Google Drive without nvcc!)
+        ck._reset_cuda_cache_for_tests()
+        monkeypatch.setattr(shutil, "which", lambda *_args, **_kw: None)
+        assert ck.cuda_kernels_available()
+        warm_info = ck.cuda_kernels_cache_info()
+        assert warm_info["cache_hit"] is True
+        assert warm_info["load_time_ms"] < 500.0
+        assert Path(warm_info["lib_path"]) == built_lib
+    finally:
+        monkeypatch.undo()
+        ck._reset_cuda_cache_for_tests()
+        # Re-warm default cache cleanly
+        if orig_lib_path is not None and orig_lib_path.is_file():
+            ck.cuda_kernels_available()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for sm_80 fused INT8 GEMM test")
+def test_sm80_fused_int8_gemm_exact_parity_unaligned_and_cudagraphs() -> None:
+    """Verify sm_80 fused-epilogue INT8 GEMM (0 INT32 HBM), transpose, 0 Dynamo breaks, and CUDAGraphs."""
+    from src.model.cuda_kernels import (
+        cuda_sm80_int8_gemm_epilogue_bf16,
+        cuda_transpose_i8_2d_inplace,
+        sm80_int8_gemm_available,
+    )
+
+    if not sm80_int8_gemm_available():
+        pytest.skip("sm_80+ CUDA GPU with nvcc required")
+
+    device = torch.device("cuda")
+    torch.manual_seed(17)
+
+    # 1. Numerical exactness across K=32 (1 tile), aligned, unaligned M/N, with & without bias
+    for m, k, n, has_b in (
+        (64, 32, 128, False),
+        (128, 64, 128, False),
+        (513, 192, 576, True),
+        (512, 576, 640, False),
+    ):
+        a = torch.randint(-127, 128, (m, k), device=device, dtype=torch.int8)
+        b = torch.randint(-1, 2, (n, k), device=device, dtype=torch.int8)
+        sx = torch.rand((m, 1), device=device, dtype=torch.float32) * 2.5 + 0.1
+        sw = torch.tensor(0.047, device=device, dtype=torch.float32)
+        bias = torch.randn(n, device=device, dtype=torch.bfloat16) * 0.1 if has_b else None
+
+        out = cuda_sm80_int8_gemm_epilogue_bf16(a, b, sx, sw, bias)
+        assert out is not None and out.shape == (m, n) and out.dtype == torch.bfloat16
+        ref = (a.float() @ b.float().t()) * (sx * (sw / 127.0))
+        if bias is not None:
+            ref = ref + bias.float()
+        ref_bf = ref.to(torch.bfloat16)
+        max_diff = (out.float() - ref_bf.float()).abs().max().item()
+        if not has_b:
+            assert torch.equal(out, ref_bf), f"Mismatch ({m},{k},{n}): max_diff={max_diff}"
+        else:
+            assert max_diff <= 1e-2, f"Mismatch w/ bias ({m},{k},{n}): max_diff={max_diff}"
+
+    # 2. 32x32 shared-memory int8 transpose in-place (preserves data_ptr)
+    src = torch.randint(-1, 2, (576, 384), device=device, dtype=torch.int8)
+    dst = torch.empty((384, 576), device=device, dtype=torch.int8)
+    ptr_before = dst.data_ptr()
+    assert cuda_transpose_i8_2d_inplace(src, dst)
+    assert dst.data_ptr() == ptr_before
+    assert torch.equal(dst, src.t().contiguous())
+
+    # 3. Zero Dynamo graph breaks + CUDAGraph capture parity (with & without bias)
+    a_cg = torch.randint(-127, 128, (256, 256), device=device, dtype=torch.int8)
+    b_cg = torch.randint(-1, 2, (256, 256), device=device, dtype=torch.int8)
+    sx_cg = torch.rand((256, 1), device=device, dtype=torch.float32) + 0.1
+    sw_cg = torch.tensor(0.05, device=device, dtype=torch.float32)
+    bias_cg = torch.randn(256, device=device, dtype=torch.bfloat16) * 0.05
+
+    torch._dynamo.reset()
+    exp = torch._dynamo.explain(
+        lambda x, w, s1, s2, bi: cuda_sm80_int8_gemm_epilogue_bf16(x, w, s1, s2, None)
+        + cuda_sm80_int8_gemm_epilogue_bf16(x, w, s1, s2, bi)
+    )(a_cg, b_cg, sx_cg, sw_cg, bias_cg)
+    assert exp.graph_break_count == 0, f"Unexpected breaks: {exp.break_reasons}"
+
+    fn_cg = torch.compile(
+        lambda x, w, s1, s2, bi: cuda_sm80_int8_gemm_epilogue_bf16(x, w, s1, s2, bi),
+        backend="cudagraphs",
+        dynamic=False,
+    )
+    out_cg = fn_cg(a_cg, b_cg, sx_cg, sw_cg, bias_cg)
+    out_eager = cuda_sm80_int8_gemm_epilogue_bf16(a_cg, b_cg, sx_cg, sw_cg, bias_cg)
+    assert out_eager is not None and torch.equal(out_cg, out_eager)
+    torch._dynamo.reset()
+
+
+def test_cutlass_int8_fwd_and_bwd_dx_config_cos_sim_20step_parity_and_resume(
+    tmp_path: Path,
+) -> None:
+    """Validate opt-in cutlass_int8 flags, gradient cosine similarity, 20-step drift, 0 breaks, & resume."""
+    # 1. Config defaults & strict validation
+    raw_def = _make_tiny_mla_raw(tmp_path, train_on_context=True)
+    cfg_def = parse_train_config(raw_def)
+    assert cfg_def.model.bitlinear.cutlass_int8_epilogue_fwd is False
+    assert cfg_def.model.bitlinear.cutlass_int8_backward_dx is False
+
+    raw_bad = _make_tiny_mla_raw(tmp_path, train_on_context=True)
+    raw_bad["model"]["bitlinear"]["fast_ternary_autograd"] = False
+    raw_bad["model"]["bitlinear"]["cutlass_int8_backward_dx"] = True
+    with pytest.raises(ConfigValidationError, match="fast_ternary_autograd"):
+        parse_train_config(raw_bad)
+
+    if not torch.cuda.is_available():
+        return
+
+    import torch.nn.functional as F
+    from src.model.bitlinear import BitLinear
+    from src.model.cuda_kernels import sm80_int8_gemm_available
+    from src.model.sub1bit import LowRankBitLinear
+    from src.training.checkpoint import CheckpointManager
+    from src.training.low_precision_optim import BF16MasterAdamW
+
+    if not sm80_int8_gemm_available():
+        pytest.skip("sm_80+ CUDA GPU required for live fused INT8 fwd/bwd test")
+
+    device = torch.device("cuda")
+
+    # 2. Direct single-layer gradient cosine similarity (BitLinear + LowRankBitLinear + SwiGLU fusion)
+    torch.manual_seed(42)
+    x = torch.randn(2, 128, 256, device=device, dtype=torch.bfloat16)
+    g = torch.randn(2, 128, 256, device=device, dtype=torch.bfloat16)
+    u = torch.randn(2, 128, 256, device=device, dtype=torch.bfloat16)
+    dy = torch.randn(2, 128, 256, device=device, dtype=torch.bfloat16)
+
+    bl_ref = BitLinear(
+        256, 256, fast_ternary_autograd=True, cache_quantized_weights=True
+    ).to(device=device, dtype=torch.bfloat16)
+    bl_i8 = BitLinear(
+        256,
+        256,
+        fast_ternary_autograd=True,
+        cache_quantized_weights=True,
+        cutlass_int8_epilogue_fwd=True,
+        cutlass_int8_backward_dx=True,
+    ).to(device=device, dtype=torch.bfloat16)
+    bl_i8.load_state_dict(bl_ref.state_dict())
+    bl_ref.refresh_quantized_weight_cache(torch.bfloat16)
+    bl_i8.refresh_quantized_weight_cache(torch.bfloat16)
+    assert set(bl_ref.state_dict().keys()) == set(bl_i8.state_dict().keys())
+
+    x_ref = x.clone().requires_grad_(True)
+    x_i8 = x.clone().requires_grad_(True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        y_ref = bl_ref(x_ref)
+        y_i8 = bl_i8(x_i8)
+    y_ref.backward(dy)
+    y_i8.backward(dy)
+    assert F.cosine_similarity(y_ref.float().flatten(), y_i8.float().flatten(), dim=0).item() > 0.9999
+    assert F.cosine_similarity(x_ref.grad.float().flatten(), x_i8.grad.float().flatten(), dim=0).item() > 0.9995
+    assert F.cosine_similarity(bl_ref.weight.grad.float().flatten(), bl_i8.weight.grad.float().flatten(), dim=0).item() > 0.9999
+
+    # Also test LowRankBitLinear.forward_from_swiglu with fused INT8 fwd + INT8 dX bwd
+    lr_ref = LowRankBitLinear(
+        256, 256, target_bits=0.56, rank_align=64, fast_ternary_autograd=True, cache_quantized_weights=True
+    ).to(device=device, dtype=torch.bfloat16)
+    lr_i8 = LowRankBitLinear(
+        256,
+        256,
+        target_bits=0.56,
+        rank_align=64,
+        fast_ternary_autograd=True,
+        cache_quantized_weights=True,
+        cutlass_int8_epilogue_fwd=True,
+        cutlass_int8_backward_dx=True,
+    ).to(device=device, dtype=torch.bfloat16)
+    lr_i8.load_state_dict(lr_ref.state_dict())
+    lr_ref.refresh_quantized_weight_cache(torch.bfloat16)
+    lr_i8.refresh_quantized_weight_cache(torch.bfloat16)
+    assert set(lr_ref.state_dict().keys()) == set(lr_i8.state_dict().keys())
+
+    g1, u1 = g.clone().requires_grad_(True), u.clone().requires_grad_(True)
+    g2, u2 = g.clone().requires_grad_(True), u.clone().requires_grad_(True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        ys1 = lr_ref.forward_from_swiglu(g1, u1)
+        ys2 = lr_i8.forward_from_swiglu(g2, u2)
+    ys1.backward(dy)
+    ys2.backward(dy)
+    assert F.cosine_similarity(g1.grad.float().flatten(), g2.grad.float().flatten(), dim=0).item() > 0.999
+    assert F.cosine_similarity(u1.grad.float().flatten(), u2.grad.float().flatten(), dim=0).item() > 0.999
+
+    # 3. Full 4L MLA 20-step loss-drift parity + 0 Dynamo graph breaks + cross-flag checkpoint resume
+    def _make_4l_cfg(use_cutlass: bool) -> Any:
+        r = _make_tiny_mla_raw(tmp_path, train_on_context=True)
+        r["model"]["num_layers"] = 4
+        r["model"]["hidden_size"] = 256
+        r["model"]["embed_dim"] = 128
+        r["model"]["intermediate_size"] = 768
+        r["model"]["mla"]["num_heads"] = 4
+        r["model"]["mla"]["kv_lora_rank"] = 64
+        r["model"]["mla"]["q_lora_rank"] = 128
+        r["model"]["mla"]["qk_nope_head_dim"] = 32
+        r["model"]["mla"]["qk_rope_head_dim"] = 32
+        r["model"]["mla"]["v_head_dim"] = 64
+        r["model"]["engram"]["layer_indices"] = [1, 3]
+        r["model"]["bitlinear"]["rank_align"] = 64
+        r["model"]["bitlinear"]["fast_ternary_autograd"] = True
+        r["model"]["bitlinear"]["cache_quantized_weights"] = True
+        r["model"]["bitlinear"]["selective_int8_mm"] = True
+        r["model"]["bitlinear"]["cutlass_int8_epilogue_fwd"] = use_cutlass
+        r["model"]["bitlinear"]["cutlass_int8_backward_dx"] = use_cutlass
+        r["precision"]["master_dtype"] = "bf16"
+        r["precision"]["use_autocast"] = True
+        r["precision"]["stochastic_rounding"] = True
+        r["precision"]["optimizer_state_dtype"] = "int8"
+        r["precision"]["optimizer_state_stochastic_rounding"] = True
+        r["training"]["device"] = "cuda"
+        return parse_train_config(r)
+
+    cfg_off = _make_4l_cfg(False)
+    cfg_on = _make_4l_cfg(True)
+    gen = torch.Generator(device="cpu").manual_seed(77)
+    batches = [torch.randint(2, 128, (2, 64), generator=gen).to(device) for _ in range(20)]
+
+    def _run_20(cfg_run: Any) -> tuple[list[float], DummyQwenHybridModel, BF16MasterAdamW]:
+        torch.manual_seed(42)
+        torch.cuda.manual_seed_all(42)
+        m = DummyQwenHybridModel(cfg_run.model).to(device)
+        for p in m.parameters():
+            p.data = p.data.to(torch.bfloat16)
+        m.set_chunked_cross_entropy(True, chunk_size=64)
+        opt = BF16MasterAdamW(
+            m.parameters(),
+            lr=6e-4,
+            betas=(0.9, 0.95),
+            weight_decay=0.05,
+            stochastic_rounding=True,
+            state_dtype="int8",
+            state_block_size=256,
+            state_stochastic_rounding=True,
+        )
+        losses: list[float] = []
+        for batch in batches:
+            opt.zero_grad(set_to_none=True)
+            m.refresh_quantized_weight_cache(torch.bfloat16, enable_compiled_cache=True)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                loss = m(input_ids=batch, labels=batch, return_logits=False)["loss"]
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0)
+            opt.step()
+            losses.append(float(loss.item()))
+        return losses, m, opt
+
+    losses_off, m_off, opt_off = _run_20(cfg_off)
+    losses_on, m_on, _ = _run_20(cfg_on)
+    assert abs(losses_on[0] - losses_off[0]) < 1e-3
+    assert abs(losses_on[-1] - losses_off[-1]) < 2e-2, (
+        f"20-step loss drift too large: off={losses_off[-1]:.4f} vs on={losses_on[-1]:.4f}"
+    )
+
+    # Zero state_dict key differences & cross-flag checkpoint --resume
+    assert list(m_off.state_dict().keys()) == list(m_on.state_dict().keys())
+    ckpt_mgr = CheckpointManager(tmp_path / "ckpt_cutlass_resume", save_total_limit=2)
+    sched_off = torch.optim.lr_scheduler.LambdaLR(opt_off, lambda _: 1.0)
+    ckpt_path = ckpt_mgr.save(step=20, model=m_off, optimizer=opt_off, scheduler=sched_off)
+
+    m_res = DummyQwenHybridModel(cfg_on.model).to(device)
+    for p in m_res.parameters():
+        p.data = p.data.to(torch.bfloat16)
+    opt_res = BF16MasterAdamW(
+        m_res.parameters(),
+        lr=6e-4,
+        betas=(0.9, 0.95),
+        weight_decay=0.05,
+        stochastic_rounding=True,
+        state_dtype="int8",
+        state_block_size=256,
+        state_stochastic_rounding=True,
+    )
+    sched_res = torch.optim.lr_scheduler.LambdaLR(opt_res, lambda _: 1.0)
+    ckpt_mgr.load(model=m_res, optimizer=opt_res, scheduler=sched_res, checkpoint_path=ckpt_path, map_location=device)
+    m_res.refresh_quantized_weight_cache(torch.bfloat16, enable_compiled_cache=True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        l_before = float(m_off(input_ids=batches[-1], labels=batches[-1], return_logits=False)["loss"].item())
+        l_after = float(m_res(input_ids=batches[-1], labels=batches[-1], return_logits=False)["loss"].item())
+    assert abs(l_before - l_after) < 1e-3, f"Resume loss jump: {l_before:.4f} -> {l_after:.4f}"
+
+    # Zero Dynamo graph breaks on full 4L model with both CUTLASS/sm80 INT8 flags active
+    torch._dynamo.reset()
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        exp_m = torch._dynamo.explain(m_res)(input_ids=batches[0], labels=batches[0], return_logits=False)
+    assert exp_m.graph_break_count == 0, f"Unexpected breaks: {exp_m.break_reasons}"
     torch._dynamo.reset()
