@@ -14,7 +14,7 @@ Examples:
   # Local 5-step smoke test on RTX 3060 (12 GB VRAM)
   python scripts/sft.py ^
     --config configs/sft_1b.yaml ^
-    --init-checkpoint "C:\\Users\\danie\\Downloads\\1b First 40k TrainingsRun.pt" ^
+    --init-checkpoint checkpoints/checkpoint.pt ^
     --max-steps 5 --batch-size 1 --grad-accum 4 --seq-len 512 ^
     --checkpoint-dir checkpoints/sft_smoke_local --output-dir runs
 

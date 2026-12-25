@@ -7,13 +7,13 @@ and optionally quantizes (bf16 / int8 / int4) or CPU-offloads the Engram embeddi
 Examples:
   # Default lossless 2-bit linear + BF16 Engram (.safetensors)
   python scripts/export_packed.py ^
-    --checkpoint "C:\\Users\\danie\\Downloads\\1b First 40k TrainingsRun.pt" ^
+    --checkpoint checkpoints/checkpoint.pt ^
     --config configs/p3b_1b_l4_tier2.yaml ^
     --output checkpoints/1b_40k_packed_bf16.safetensors
 
   # Ultra-low VRAM: 2-bit linear + int8 Engram + CPU offload (.pt)
   python scripts/export_packed.py ^
-    --checkpoint "C:\\Users\\danie\\Downloads\\1b First 40k TrainingsRun.pt" ^
+    --checkpoint checkpoints/checkpoint.pt ^
     --config configs/p3b_1b_l4_tier2.yaml ^
     --engram-dtype int8 --engram-device cpu ^
     --output checkpoints/1b_40k_packed_engram_int8_cpu.pt
@@ -43,7 +43,7 @@ from src.model.packed import (
 )
 from src.training.checkpoint import _strip_compiled_prefix
 
-DEFAULT_CHECKPOINT = r"C:\Users\danie\Downloads\1b First 40k TrainingsRun.pt"
+DEFAULT_CHECKPOINT = "checkpoints/checkpoint.pt"
 DEFAULT_CONFIG = "configs/p3b_1b_l4_tier2.yaml"
 
 

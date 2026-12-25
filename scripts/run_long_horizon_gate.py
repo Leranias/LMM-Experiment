@@ -821,10 +821,10 @@ def run_single_gate(
         "quantization_stats": q_stats,
         "generated_samples": samples,
         "files": {
-            "metrics_csv": str(csv_path),
-            "metrics_jsonl": str(jsonl_path),
-            "eval_jsonl": str(eval_path),
-            "layer_diagnostics_jsonl": str(layer_diag_path),
+            "metrics_csv": csv_path.relative_to(PROJECT_ROOT).as_posix(),
+            "metrics_jsonl": jsonl_path.relative_to(PROJECT_ROOT).as_posix(),
+            "eval_jsonl": eval_path.relative_to(PROJECT_ROOT).as_posix(),
+            "layer_diagnostics_jsonl": layer_diag_path.relative_to(PROJECT_ROOT).as_posix(),
         },
     }
     summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")

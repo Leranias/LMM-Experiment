@@ -177,9 +177,9 @@
     "sampled_T0.8": "The history of science shows that the world can do not write to be a time of their own, in the best of a year and to the best world.\nThe most likely to have one of the most than the best people, the following is only as many time in the first 2018. The number of the"
   },
   "files": {
-    "metrics_csv": "C:\\Users\\danie\\Desktop\\LMM_Experiment_8B_Fork\\runs\\exp_gate_2500\\2026-12-25_12-25_gate2500_int8_block_sr_int4_RTX3060_int8blk-int4-sr\\2026-12-25_12-25_gate2500_int8_block_sr_int4_RTX3060_int8blk-int4-sr_metrics.csv",
-    "metrics_jsonl": "C:\\Users\\danie\\Desktop\\LMM_Experiment_8B_Fork\\runs\\exp_gate_2500\\2026-12-25_12-25_gate2500_int8_block_sr_int4_RTX3060_int8blk-int4-sr\\2026-12-25_12-25_gate2500_int8_block_sr_int4_RTX3060_int8blk-int4-sr_metrics.jsonl",
-    "eval_jsonl": "C:\\Users\\danie\\Desktop\\LMM_Experiment_8B_Fork\\runs\\exp_gate_2500\\2026-12-25_12-25_gate2500_int8_block_sr_int4_RTX3060_int8blk-int4-sr\\2026-12-25_12-25_gate2500_int8_block_sr_int4_RTX3060_int8blk-int4-sr_eval.jsonl",
-    "layer_diagnostics_jsonl": "C:\\Users\\danie\\Desktop\\LMM_Experiment_8B_Fork\\runs\\exp_gate_2500\\2026-12-25_12-25_gate2500_int8_block_sr_int4_RTX3060_int8blk-int4-sr\\2026-12-25_12-25_gate2500_int8_block_sr_int4_RTX3060_int8blk-int4-sr_layer_diagnostics.jsonl"
+    "metrics_csv": "runs/exp_gate_2500/2026-12-25_12-25_gate2500_int8_block_sr_int4_RTX3060_int8blk-int4-sr/2026-12-25_12-25_gate2500_int8_block_sr_int4_RTX3060_int8blk-int4-sr_metrics.csv",
+    "metrics_jsonl": "runs/exp_gate_2500/2026-12-25_12-25_gate2500_int8_block_sr_int4_RTX3060_int8blk-int4-sr/2026-12-25_12-25_gate2500_int8_block_sr_int4_RTX3060_int8blk-int4-sr_metrics.jsonl",
+    "eval_jsonl": "runs/exp_gate_2500/2026-12-25_12-25_gate2500_int8_block_sr_int4_RTX3060_int8blk-int4-sr/2026-12-25_12-25_gate2500_int8_block_sr_int4_RTX3060_int8blk-int4-sr_eval.jsonl",
+    "layer_diagnostics_jsonl": "runs/exp_gate_2500/2026-12-25_12-25_gate2500_int8_block_sr_int4_RTX3060_int8blk-int4-sr/2026-12-25_12-25_gate2500_int8_block_sr_int4_RTX3060_int8blk-int4-sr_layer_diagnostics.jsonl"
   }
 }

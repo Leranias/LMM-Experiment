@@ -177,9 +177,9 @@
     "sampled_T0.8": "The history of science shows that the first year\u2019s study of the United States. This's time, in the year, a year was to the study of the government, and it have one of the most than the best number of the early century. The most first first is a few days of a more than time, they has"
   },
   "files": {
-    "metrics_csv": "C:\\Users\\danie\\Desktop\\LMM_Experiment_8B_Fork\\runs\\exp_gate_2500\\2026-12-25_12-09_gate2500_fp8_e4m3_sr_int4_RTX3060_fp8e4m3-int4-sr\\2026-12-25_12-09_gate2500_fp8_e4m3_sr_int4_RTX3060_fp8e4m3-int4-sr_metrics.csv",
-    "metrics_jsonl": "C:\\Users\\danie\\Desktop\\LMM_Experiment_8B_Fork\\runs\\exp_gate_2500\\2026-12-25_12-09_gate2500_fp8_e4m3_sr_int4_RTX3060_fp8e4m3-int4-sr\\2026-12-25_12-09_gate2500_fp8_e4m3_sr_int4_RTX3060_fp8e4m3-int4-sr_metrics.jsonl",
-    "eval_jsonl": "C:\\Users\\danie\\Desktop\\LMM_Experiment_8B_Fork\\runs\\exp_gate_2500\\2026-12-25_12-09_gate2500_fp8_e4m3_sr_int4_RTX3060_fp8e4m3-int4-sr\\2026-12-25_12-09_gate2500_fp8_e4m3_sr_int4_RTX3060_fp8e4m3-int4-sr_eval.jsonl",
-    "layer_diagnostics_jsonl": "C:\\Users\\danie\\Desktop\\LMM_Experiment_8B_Fork\\runs\\exp_gate_2500\\2026-12-25_12-09_gate2500_fp8_e4m3_sr_int4_RTX3060_fp8e4m3-int4-sr\\2026-12-25_12-09_gate2500_fp8_e4m3_sr_int4_RTX3060_fp8e4m3-int4-sr_layer_diagnostics.jsonl"
+    "metrics_csv": "runs/exp_gate_2500/2026-12-25_12-09_gate2500_fp8_e4m3_sr_int4_RTX3060_fp8e4m3-int4-sr/2026-12-25_12-09_gate2500_fp8_e4m3_sr_int4_RTX3060_fp8e4m3-int4-sr_metrics.csv",
+    "metrics_jsonl": "runs/exp_gate_2500/2026-12-25_12-09_gate2500_fp8_e4m3_sr_int4_RTX3060_fp8e4m3-int4-sr/2026-12-25_12-09_gate2500_fp8_e4m3_sr_int4_RTX3060_fp8e4m3-int4-sr_metrics.jsonl",
+    "eval_jsonl": "runs/exp_gate_2500/2026-12-25_12-09_gate2500_fp8_e4m3_sr_int4_RTX3060_fp8e4m3-int4-sr/2026-12-25_12-09_gate2500_fp8_e4m3_sr_int4_RTX3060_fp8e4m3-int4-sr_eval.jsonl",
+    "layer_diagnostics_jsonl": "runs/exp_gate_2500/2026-12-25_12-09_gate2500_fp8_e4m3_sr_int4_RTX3060_fp8e4m3-int4-sr/2026-12-25_12-09_gate2500_fp8_e4m3_sr_int4_RTX3060_fp8e4m3-int4-sr_layer_diagnostics.jsonl"
   }
 }
