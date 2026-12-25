@@ -59,7 +59,50 @@ Wir haben die physikalische VRAM-Untergrenze für Sub-1-Bit-STE-Pretraining in d
 
 ---
 
-### 3. Skalierungs-Vergleich: 1B → 4.19B/10.12B → 5.26B/12.55B auf RTX 3060 (12 GB VRAM + 32 GB RAM)
+### 3. Langzeit-Gate (Option A): 2.500 Steps mit vollem Cosine-Decay (`LR 8e-4 → 3e-5`, 5,12 Mio. echte FineWeb-Edu-Tokens)
+
+Um einen späten Loss-Floor oder versteckte `gnorm`-Instabilitäten bei tiefem Cosine-Decay endgültig auszuschließen, liefen alle drei Pure-GPU-Kandidaten 1:1 auf **exakt identischen, nicht-wiederholten FineWeb-Edu-Batches** (`5,12M` Train-Tokens + `204,8k` ungesehene Held-out-Validation-Tokens, 40M Proxy-MLA `EffBits = 0.6509`, Seed `42`, `warmup = 100`, `LR = 8.0e-4 → 3.0e-5`, 39 Metrik-Spalten pro Step + Layer-Diagnostik):
+
+#### Held-out Validation-Loss-Verlauf (alle 250 Steps, rauschfrei)
+
+| Step | LR | **Control: `BF16 + SR + INT4`** (`3.03 B/P`) | **`FP8 E4M3 + SR + INT4`** (`2.03 B/P`) | **`Block-INT8 + SR + INT4`** (`2.05 B/P`) | Δ FP8 vs. BF16 | Δ INT8 vs. BF16 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `0` | — | `11.9383` | `11.9378` | `11.9376` | `-0.0005` | `-0.0007` |
+| `250` | `7.93e-4` | `7.6006` | **`7.5800`** | `7.5919` | **`-0.0206`** | `-0.0087` |
+| `500` | `7.48e-4` | `7.2540` | **`7.2162`** | `7.2257` | **`-0.0378`** | `-0.0283` |
+| `750` | `6.69e-4` | `7.0733` | **`7.0421`** | `7.0512` | **`-0.0312`** | `-0.0221` |
+| `1000` | `5.62e-4` | `6.9259` | **`6.8975`** | `6.9070` | **`-0.0284`** | `-0.0189` |
+| `1250` | `4.40e-4` | `6.8565` | **`6.8307`** | `6.8423` | **`-0.0258`** | `-0.0142` |
+| `1500` | `3.15e-4` | `6.7978` | **`6.7747`** | `6.7814` | **`-0.0231`** | `-0.0164` |
+| `1750` | `2.01e-4` | `6.7136` | **`6.6932`** | `6.7111` | **`-0.0204`** | `-0.0025` |
+| `2000` | `1.10e-4` | `6.6745` | **`6.6590`** | `6.6725` | **`-0.0155`** | `-0.0020` |
+| `2250` | `5.04e-5` | `6.6559` | **`6.6394`** | `6.6520` | **`-0.0165`** | `-0.0039` |
+| **`2500`** | **`3.00e-5`** | **`6.6378`** *(PPL `763.4`)* | **`6.6213`** *(PPL **`750.9`**)* | **`6.6357`** *(PPL `761.8`)* | **`-0.0165`** | **`-0.0021`** |
+
+#### Tiefen-Telemetrie (Gradient-Gesundheit, Edge/Inner-Flips, Sparsity, Speed)
+
+| Metrik (2.500 Steps, RTX 3060) | `BF16 + SR + INT4` (`3.03 B/P`) | **`FP8 E4M3 + SR + INT4` (`2.03 B/P`)** | **`Block-INT8 + SR + INT4` (`2.05 B/P`)** |
+| --- | ---: | ---: | ---: |
+| **Final Held-out Val Loss / PPL** | `6.6378` / `763.4` | **`6.6213` / `750.9` (`-0.0165`)** | **`6.6357` / `761.8` (`-0.0021`)** |
+| **Val-Drop in tiefem Late-Decay (Step 2000 → 2500)** | `-0.0367` | **`-0.0377`** *(kein Loss-Floor!)* | **`-0.0369`** *(kein Loss-Floor!)* |
+| **Train Loss (Last 50)** | `6.6544` | **`6.6362`** (`-0.0182`) | `6.6470` (`-0.0074`) |
+| **`gnorm` gesamt (Mean / p95 / Max)** | `1.76 / 3.08 / 6.79` | **`1.72 / 3.05 / 7.40`** | `1.74 / 3.10 / 8.01` |
+| **Late-Decay `gnorm` (Total / Linear / Embed / Engram)** | `1.581 / 0.363 / 1.533 / 0.069` | **`1.535 / 0.310 / 1.497 / 0.076`** | `1.561 / 0.332 / 1.519 / 0.073` |
+| **Echte Edge-Layer (16) Flip-Rate (@1000 → @2500)** | `0.2454 % → 0.0131 %` | `0.2271 % → 0.0118 %` | `0.2522 % → 0.0127 %` |
+| **Echte Inner-Layer (160) Flip-Rate (@1000 → @2500)** | `0.1643 % → 0.0095 %` | `0.1884 % → 0.0097 %` | `0.1868 % → 0.0123 %` |
+| **Ternär-Sparsity (`frac_zero` @ Step 2500)** | `0.2956` | **`0.3294`** *(+3,4 % dünner!)* | `0.2969` *(identisch zu BF16)* |
+| **Weight `max_abs` (vs. FP8-Limit `448.0`)** | `0.668` | **`0.812`** *(550× Headroom)* | `0.731` |
+| **Durchsatz (`loss_tok/s`) & GPU-Power** | `9,428` (`93 W`, `66 °C`) | **`10,118` (`+7.3 %`)** | **`10,467` (`+11.0 %`)** |
+
+**Wissenschaftliches Ergebnis des 2.500-Step-Gates — BESTANDEN (GO!):**
+- Das frühe `gnorm = 2.09`-Warnsignal aus dem 100-Step-Test war ein reines Frühphasen-Rauschen: Über 2.500 Steps lagen **beide 1-Byte-Master-Modi sogar unter der mittleren `gnorm` von BF16** (insbesondere die lineare Backbone-`gnorm` im Late-Decay war bei `FP8 E4M3 + SR` mit `0.310` sogar **14,6 % ruhiger** als bei BF16 `0.363`!).
+- **Kein Loss-Floor im tiefen Cosine-Decay (`LR = 3.0e-5`):** Zwischen Step 2.000 und 2.500 sank der Held-out-Validation-Loss bei `FP8+SR` (`-0.0377`) und `Block-INT8+SR` (`-0.0369`) mindestens genauso stark wie bei BF16 (`-0.0367`); sowohl Edge- als auch Inner-Layer blieben bis Step 2.500 aktiv am Flippen.
+- **Warum schlug `FP8 E4M3 + SR` (`2.03 B/P`) sogar `BF16` über alle 10 Evaluations-Checkpoints (`-0.0165` Val Loss)?** Die feinere Subnormal-Quantisierung nahe `0` erzeugte einen milden Sparsity-Regularisierungseffekt (`frac_zero = 0.3294` vs. `0.2956` bei BF16) und reduzierte die lineare Gradienten-Varianz im Late-Decay.
+- **Konsequenz:** **`FP8 E4M3 + IEEE-754 SR + INT4 States` (`2.03 B/Param` linear static!)** ist offiziell über 2.500 Steps / `5,12M` Tokens verifiziert — kombiniert mit Pure-GPU-LOMO (`~0 B` Grads) ist das ein **verifizierter ~`2.03 B/Param` Pure-GPU-Trainingsstack** (8× weniger statischer Speicher als Standard-FP32-AdamW `16 B/Param`!).
+
+---
+
+### 4. Skalierungs-Vergleich: 1B → 4.19B/10.12B → 5.26B/12.55B auf RTX 3060 (12 GB VRAM + 32 GB RAM)
 
 | Modell (Real / Virtuell) | Strategie | GPU Static (`B/P`) | Steady / Peak VRAM | Peak System-RAM | Step-Zeit (`PCIe`) | `loss_tok/s` | Loss-Verlauf |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
@@ -101,9 +144,9 @@ Wir haben die physikalische VRAM-Untergrenze für Sub-1-Bit-STE-Pretraining in d
 ### Lehrreiche Fehlschläge & offene Forschungsfragen (ehrlich dokumentiert)
 1. **Pure FP8 E4M3 Master ohne SR (`Exp 3A`):** **Eindeutiger Fehlschlag.** Friert ternäre Gewichte komplett ein (`0.000 %` Flips in L10, `gnorm = 3.60`). Beweist experimentell, warum 3-Bit-Mantissen ohne SR für STE-Training unbrauchbar sind.
 2. **Skaliertes FP8 E4M3 + SR (`Exp 3B-Scaled`):** **Kontraproduktiv.** Das Hochskalieren auf `amax -> 16.0` schob kleine Gewichte nahe `0` aus dem feinen gleichmäßigen Subnormal-Gitter in gröbere Exponent-Bins mit höherer SR-Varianz (`gnorm = 2.73`, `+0.021` schlechterer Loss). Roh-FP8 (`w_scale = 1.0`) war deutlich ruhiger (`gnorm = 0.81`).
-3. **Pure-GPU 1-Byte Master + SR (`Exp 3B Raw` `2.03 B/P` & `Exp 3D Block-INT8+SR` `2.05 B/P`):** **Sensationell vielversprechend über 100 Steps**, aber noch **nicht langzeit-verifiziert**!
-   - `Block-INT8 + SR` schlug BF16 auf 100 Steps (`7.4134` vs. `7.4197`), hatte aber erhöhte `gnorm` (`2.09` vs. `0.85`).
-   - Vor einem teuren Multi-Billion-Token-Run müsste man `Block-INT8 + SR` vs. `FP8 Raw + SR` zuerst über **2.000–5.000 Steps inkl. Cosine-Decay auf `LR = 3e-5`** testen, um sicherzustellen, dass die SR-Varianz im späten Training keinen Loss-Floor erzeugt.
+3. **Pure-GPU 1-Byte Master + SR (`Exp 3B Raw` `2.03 B/P` & `Exp 3D Block-INT8+SR` `2.05 B/P`):** **2.500-Step-Langzeit-Gate BESTANDEN (GO)!**
+   - Beide Modi schlugen `BF16 + SR + INT4` auf dem rauschfreien Held-out-Validation-Set über alle 2.500 Steps bis `LR = 3.0e-5` (`FP8+SR`: **`6.6213`**, `Block-INT8+SR`: **`6.6357`** vs. `BF16`: `6.6378`), mit **niedrigerer** mittlerer `gnorm` (`1.72`/`1.74` vs. `1.76`), null Einfrieren in Edge- & Inner-Layern und **+7 % bis +11 % höherem Durchsatz** auf der RTX 3060.
+   - *Rest-Vorbehalt für Multi-Billion-Skala:* Das 2.500-Step-Gate verifiziert das 40M-Proxy-Modell über `5,12M` Tokens; vor einem 10B-Token-1B/5B-RunPod-Lauf empfiehlt sich trotzdem ein kurzer 500-Step-Paritätscheck direkt auf der Ziel-Modellgröße (`1B`/`5B`).
 
 ---
 
@@ -111,9 +154,14 @@ Wir haben die physikalische VRAM-Untergrenze für Sub-1-Bit-STE-Pretraining in d
 
 - **Native CUDA C Kernels (+6 neue Kernels):** [`src/model/cuda_kernels.cu`](../src/model/cuda_kernels.cu), [`src/model/cuda_kernels.py`](../src/model/cuda_kernels.py)
 - **Ultra-Low-VRAM Engine (Exp 1, 2, 3 + Streaming Zero-RAM-Spike Init):** [`src/training/ultra_low_vram.py`](../src/training/ultra_low_vram.py)
+- **2.500-Step-Langzeit-Gate-Skript & Vergleichs-Summaries:** [`scripts/run_long_horizon_gate.py`](../scripts/run_long_horizon_gate.py), [`runs/exp_gate_2500/`](../runs/exp_gate_2500/)
 - **4.19B / 10.12B Feasibility-Config & Probe-Skript:** [`configs/exp_8b_virtual_12gb.yaml`](../configs/exp_8b_virtual_12gb.yaml), [`scripts/run_ultra_low_vram_probe.py`](../scripts/run_ultra_low_vram_probe.py)
 - **Unit-Tests:** [`tests/test_ultra_low_vram.py`](../tests/test_ultra_low_vram.py)
 - **Live-Ausführung des 10-Step-4.19B/10.12B-Beweises:**
   ```bash
   python scripts/run_ultra_low_vram_probe.py --config configs/exp_8b_virtual_12gb.yaml --steps 10
+  ```
+- **Live-Ausführung des 2.500-Step-Langzeit-Gates:**
+  ```bash
+  python scripts/run_long_horizon_gate.py --steps 2500 --val-batches 100 --eval-every 250
   ```

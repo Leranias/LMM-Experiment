@@ -1,0 +1,185 @@
+{
+  "run_name": "2026-12-25_12-09_gate2500_fp8_e4m3_sr_int4_RTX3060_fp8e4m3-int4-sr",
+  "run_id": "2026-12-25_12-09_gate2500_fp8_e4m3_sr_int4_RTX3060_fp8e4m3-int4-sr",
+  "base_run_name": "gate2500_fp8_e4m3_sr_int4",
+  "mode": "fp8_e4m3_sr",
+  "timestamp_utc": "2026-12-25T11:25:22.500298+00:00",
+  "git_commit": "4f244ad",
+  "device_name": "NVIDIA GeForce RTX 3060",
+  "linear_static_bpp": 2.031,
+  "steps": 2500,
+  "wall_sec": 910.9,
+  "total_tokens_seen": 5120000,
+  "total_loss_tokens_seen": 5094857,
+  "mean_loss_tok_s": 10118.2,
+  "steady_vram_mb": 225.4,
+  "peak_vram_mb": 1983.0,
+  "final_val_loss": 6.62129,
+  "final_val_ppl": 750.9133,
+  "min_val_loss": 6.62129,
+  "val_curve": [
+    {
+      "step": 0,
+      "val_loss": 11.937766,
+      "val_ppl": 152934.6842
+    },
+    {
+      "step": 250,
+      "lr": 0.0007926023329552438,
+      "val_loss": 7.579956,
+      "val_ppl": 1958.5425,
+      "train_ema_loss": 7.661984,
+      "flip_rate_last50_pct": 0.26705,
+      "gnorm_last50_mean": 1.6169
+    },
+    {
+      "step": 500,
+      "lr": 0.000748419780457009,
+      "val_loss": 7.216216,
+      "val_ppl": 1361.328,
+      "train_ema_loss": 7.232753,
+      "flip_rate_last50_pct": 0.25898,
+      "gnorm_last50_mean": 1.5789
+    },
+    {
+      "step": 750,
+      "lr": 0.0006688481388135265,
+      "val_loss": 7.04206,
+      "val_ppl": 1143.7415,
+      "train_ema_loss": 7.084941,
+      "flip_rate_last50_pct": 0.24496,
+      "gnorm_last50_mean": 1.5556
+    },
+    {
+      "step": 1000,
+      "lr": 0.0005623331214605596,
+      "val_loss": 6.897516,
+      "val_ppl": 989.813,
+      "train_ema_loss": 6.807759,
+      "flip_rate_last50_pct": 0.21882,
+      "gnorm_last50_mean": 1.5295
+    },
+    {
+      "step": 1250,
+      "lr": 0.00044018020475360516,
+      "val_loss": 6.830696,
+      "val_ppl": 925.8351,
+      "train_ema_loss": 6.799515,
+      "flip_rate_last50_pct": 0.16972,
+      "gnorm_last50_mean": 1.7207
+    },
+    {
+      "step": 1500,
+      "lr": 0.00031535466763552955,
+      "val_loss": 6.774689,
+      "val_ppl": 875.4074,
+      "train_ema_loss": 6.681147,
+      "flip_rate_last50_pct": 0.14214,
+      "gnorm_last50_mean": 2.0147
+    },
+    {
+      "step": 1750,
+      "lr": 0.00020110546028745326,
+      "val_loss": 6.693243,
+      "val_ppl": 806.9353,
+      "train_ema_loss": 6.638265,
+      "flip_rate_last50_pct": 0.08788,
+      "gnorm_last50_mean": 1.6688
+    },
+    {
+      "step": 2000,
+      "lr": 0.00010955896398787451,
+      "val_loss": 6.658968,
+      "val_ppl": 779.7457,
+      "train_ema_loss": 6.61067,
+      "flip_rate_last50_pct": 0.04992,
+      "gnorm_last50_mean": 1.4711
+    },
+    {
+      "step": 2250,
+      "lr": 5.0431900144384356e-05,
+      "val_loss": 6.639358,
+      "val_ppl": 764.6042,
+      "train_ema_loss": 6.52036,
+      "flip_rate_last50_pct": 0.02445,
+      "gnorm_last50_mean": 1.7935
+    },
+    {
+      "step": 2500,
+      "lr": 3e-05,
+      "val_loss": 6.62129,
+      "val_ppl": 750.9133,
+      "train_ema_loss": 6.644115,
+      "flip_rate_last50_pct": 0.01243,
+      "gnorm_last50_mean": 1.2864
+    }
+  ],
+  "train_loss_buckets": {
+    "steps_0001_0100": 9.3153,
+    "steps_0401_0500": 7.0848,
+    "steps_0901_1000": 6.8619,
+    "steps_1401_1500": 6.7861,
+    "steps_1901_2000": 6.6154,
+    "steps_2401_2500": 6.6105,
+    "last_50": 6.6362,
+    "last_10": 6.6124
+  },
+  "gnorm_stats": {
+    "mean": 1.7176,
+    "p50": 1.5159,
+    "p95": 3.0514,
+    "p99": 4.5088,
+    "max": 7.4008,
+    "pct_clipped": 96.28,
+    "late_decay_mean": 1.5347
+  },
+  "flip_rate_stats": {
+    "overall_mean_pct": 0.1545,
+    "high_lr_mean_pct": 0.26285,
+    "mid_decay_mean_pct": 0.16315,
+    "late_decay_mean_pct": 0.03682,
+    "last_50_mean_pct": 0.01243,
+    "last_50_edge_pct": 0.0,
+    "last_50_inner_pct": 0.01243,
+    "min_pct": 0.01133
+  },
+  "param_counts": {
+    "total": 40080000,
+    "bitlinear": 15128192,
+    "engram": 5257216,
+    "mamba_adapter": 0,
+    "embeddings_and_head": 19578880,
+    "other": 115712
+  },
+  "quantization_stats": {
+    "architecture_backend": "mla",
+    "mode": "lowrank_bitlinear+edge_bitlinear",
+    "edge_blocks_quant_mode": "bitlinear",
+    "bitlinear_layers": 16,
+    "lowrank_layers": 80,
+    "mla_kv_cache_reduction_pct": 85.94,
+    "virtual_linear_params": 36765696,
+    "virtual_total_params": 61717504,
+    "effective_bits_per_param": 0.6509,
+    "amortized_bits_per_param": 0.6509,
+    "codebook_layers": 0,
+    "codebook_size": null,
+    "codebook_block_size": null,
+    "codebook_active_mean": null,
+    "codebook_utilization_pct": null,
+    "codebook_perplexity_mean": null,
+    "codebook_step_dead_resets": null,
+    "codebook_total_dead_resets": null
+  },
+  "generated_samples": {
+    "prompt": "The history of science shows that",
+    "greedy": "The history of science shows that the first time of the 1990, 1999, and the 1990,000,000,000,000,000,000,000,000,000",
+    "sampled_T0.8": "The history of science shows that the first year\u2019s study of the United States. This's time, in the year, a year was to the study of the government, and it have one of the most than the best number of the early century. The most first first is a few days of a more than time, they has"
+  },
+  "files": {
+    "metrics_csv": "C:\\Users\\danie\\Desktop\\LMM_Experiment_8B_Fork\\runs\\exp_gate_2500\\2026-12-25_12-09_gate2500_fp8_e4m3_sr_int4_RTX3060_fp8e4m3-int4-sr\\2026-12-25_12-09_gate2500_fp8_e4m3_sr_int4_RTX3060_fp8e4m3-int4-sr_metrics.csv",
+    "metrics_jsonl": "C:\\Users\\danie\\Desktop\\LMM_Experiment_8B_Fork\\runs\\exp_gate_2500\\2026-12-25_12-09_gate2500_fp8_e4m3_sr_int4_RTX3060_fp8e4m3-int4-sr\\2026-12-25_12-09_gate2500_fp8_e4m3_sr_int4_RTX3060_fp8e4m3-int4-sr_metrics.jsonl",
+    "eval_jsonl": "C:\\Users\\danie\\Desktop\\LMM_Experiment_8B_Fork\\runs\\exp_gate_2500\\2026-12-25_12-09_gate2500_fp8_e4m3_sr_int4_RTX3060_fp8e4m3-int4-sr\\2026-12-25_12-09_gate2500_fp8_e4m3_sr_int4_RTX3060_fp8e4m3-int4-sr_eval.jsonl",
+    "layer_diagnostics_jsonl": "C:\\Users\\danie\\Desktop\\LMM_Experiment_8B_Fork\\runs\\exp_gate_2500\\2026-12-25_12-09_gate2500_fp8_e4m3_sr_int4_RTX3060_fp8e4m3-int4-sr\\2026-12-25_12-09_gate2500_fp8_e4m3_sr_int4_RTX3060_fp8e4m3-int4-sr_layer_diagnostics.jsonl"
+  }
+}
