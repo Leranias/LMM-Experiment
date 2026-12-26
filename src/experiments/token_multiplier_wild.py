@@ -324,7 +324,7 @@ def _compute_e4a_loss(
         if distinct_mask.any():
             distinct_cos = raw_h_cos.detach()[distinct_mask]
             offdiag_mean = float(distinct_cos.mean().item())
-            offdiag_p95 = float(torch.quantile(distinct_cos, 0.95).item())
+            offdiag_p95 = float(torch.quantile(distinct_cos.float(), 0.95).item())
         else:
             offdiag_mean = 0.0
             offdiag_p95 = 0.0
