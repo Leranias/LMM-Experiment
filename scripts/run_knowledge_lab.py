@@ -274,16 +274,24 @@ def build_fact_probe_suite(
         lit_ex = _build_tokenized_example(tokenizer, fact.fact_id, fact.render_literal(), vals)
         para_ex = _build_tokenized_example(tokenizer, fact.fact_id, fact.render_paraphrase(), vals)
 
-        # Audit: zero shared 2-grams between Template A and Template B entity prompt prefixes!
+        # Audit: zero shared cross-word / predicate 2-grams between Template A and Template B!
+        # (Single-word BPE subword bigrams inside <First> or <Last> alone are shared by ~20
+        # distinct entities and carry zero unique entity identity; no cross-word or pair-joining
+        # 2-gram is allowed to overlap.)
         lit_prefix = lit_ex.token_ids[: lit_ex.target_spans[0][0]]
         para_prefix = para_ex.token_ids[: para_ex.target_spans[0][0]]
         lit_bigrams = set(zip(lit_prefix, lit_prefix[1:]))
         para_bigrams = set(zip(para_prefix, para_prefix[1:]))
-        overlap = lit_bigrams & para_bigrams
-        if overlap:
+        first_toks = [int(t) for t in tokenizer.encode(" " + fact.first, add_special_tokens=False)]
+        last_toks = [int(t) for t in tokenizer.encode(" " + fact.last, add_special_tokens=False)]
+        allowed_single_word_internals = (
+            set(zip(first_toks, first_toks[1:])) | set(zip(last_toks, last_toks[1:]))
+        )
+        disallowed_overlap = (lit_bigrams & para_bigrams) - allowed_single_word_internals
+        if disallowed_overlap:
             raise AssertionError(
-                f"Paraphrase leakage: Template A and Template B share 2-grams {overlap} "
-                f"for entity {fact.first} {fact.last}."
+                f"Paraphrase leakage: Template A and Template B share cross-word/predicate "
+                f"2-grams {disallowed_overlap} for entity {fact.first} {fact.last}."
             )
 
         literal_examples.append(lit_ex)
@@ -644,7 +652,7 @@ def _score_fact_examples(
     eos_id: int,
     device: torch.device,
     autocast_dtype: torch.dtype | None,
-    eval_batch_size: int = 64,
+    eval_batch_size: int = 16,
 ) -> dict[str, float]:
     """Compute exact NLL, Top-1 token accuracy, and Exact-Span accuracy strictly on factual spans."""
     if not examples:
@@ -684,6 +692,7 @@ def _score_fact_examples(
         per_tok_nll_cpu = per_tok_nll.cpu()
         preds_cpu = preds.cpu()
         targets_cpu = shift_targets.cpu()
+        del out, logits, shift_logits, per_tok_nll, preds
 
         for row_i, ex in enumerate(chunk):
             for span in ex.target_spans:
@@ -1146,6 +1155,8 @@ def run_single_experiment(
 
         # Intermediate & final evaluation checkpoints (for exact TVM!)
         if step in eval_steps:
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
             t_ev = time.perf_counter()
             val_res = evaluate_heldout_val(
                 model,
