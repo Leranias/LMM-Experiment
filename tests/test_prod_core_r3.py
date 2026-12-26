@@ -456,3 +456,57 @@ def test_dataset_mix_config_and_60_40_interleaved_stream(tmp_path: Path) -> None
     ]
     with pytest.raises(ConfigValidationError, match="weight"):
         parse_train_config(bad_raw)
+
+
+def test_normuon_many_sub_buckets_no_dynamo_recompile_limit_and_parity() -> None:
+    """Regression test for Blackwell 1B OOM & Dynamo recompile_limit=8 across >10 sub-buckets."""
+    torch.manual_seed(123)
+    # 12 distinct (R, C) matrix shapes + tight max_bucket_elems forces > 12 compiled sub-buckets
+    shapes = [
+        (32, 64), (32, 80), (48, 96), (48, 112), (64, 128), (64, 144),
+        (80, 160), (96, 192), (112, 224), (128, 256), (144, 288), (160, 320),
+    ]
+    params_fast = [torch.nn.Parameter(torch.randn(s, dtype=torch.bfloat16) * 0.05) for s in shapes]
+    params_ref = [torch.nn.Parameter(p.detach().clone()) for p in params_fast]
+
+    opt_fast = NorMuonInt8SR(
+        params_fast,
+        [],
+        lr=1e-3,
+        stochastic_rounding=False,
+        momentum_stochastic_rounding=False,
+        momentum_block_size=64,
+        fast_muon_step=True,
+        compile_muon_step=True,
+        compile_backend="aot_eager",
+        max_bucket_elems=16_384,
+        sr_seed=None,
+    )
+    opt_ref = NorMuonInt8SR(
+        params_ref,
+        [],
+        lr=1e-3,
+        stochastic_rounding=False,
+        momentum_stochastic_rounding=False,
+        momentum_block_size=64,
+        fast_muon_step=False,
+        compile_muon_step=False,
+        sr_seed=None,
+    )
+    assert opt_fast.compile_muon_step_active is True
+
+    for step_idx in range(3):
+        torch.manual_seed(1000 + step_idx)
+        for pf, pr in zip(params_fast, params_ref):
+            g = torch.randn_like(pf) * 0.1
+            pf.grad = g.clone()
+            pr.grad = g.clone()
+        opt_fast.step()
+        opt_ref.step()
+
+    # Must NEVER have hit Dynamo recompile_limit=8 fallback across 12 distinct sub-buckets!
+    assert opt_fast.compile_muon_step_active is True
+    assert opt_fast.compile_muon_step_fallback_reason is None
+    assert opt_fast.fast_plan_summary()["num_super_buckets"] >= 10
+    for pf, pr in zip(params_fast, params_ref):
+        assert torch.allclose(pf.float(), pr.float(), atol=5e-4, rtol=1e-2)

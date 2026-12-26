@@ -843,7 +843,10 @@ def train_streaming(
         for step in range(start_step + 1, effective_end_step + 1):
             t0 = time.perf_counter()
             is_log_step = (
-                step == 1 or step % cfg.logging.log_every_steps == 0 or step == effective_end_step
+                step == 1
+                or step == start_step + 1
+                or step % cfg.logging.log_every_steps == 0
+                or step == effective_end_step
             )
             if isinstance(optimizer, (PureGPULOMOOptimizer, FP8E4M3MasterEngine)):
                 optimizer.begin_step()
@@ -1122,7 +1125,12 @@ def train_streaming(
                 logger.log_step(metrics)
 
                 print_every = max(5, min(100, cfg.training.max_steps // 10 if cfg.training.max_steps <= 100 else cfg.training.max_steps // 30))
-                if verbose and (step == 1 or step % print_every == 0 or step == effective_end_step):
+                if verbose and (
+                    step == 1
+                    or step == start_step + 1
+                    or step % print_every == 0
+                    or step == effective_end_step
+                ):
                     cb_str = ""
                     if q_stats["codebook_active_mean"] is not None:
                         cb_str = (

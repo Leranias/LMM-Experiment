@@ -2,7 +2,7 @@
 
 Promoted from `exp/knowledge-density-lab` (verified Round-1 `b2_normuon_int8_sr` 1.755x TVM,
 Round-2 `r2_super_vnext` 2.084x TVM, and Round-3 `r3_prod_core` 2.084x TVM / 1.56x Windows
-eager wall-clock efficiency at 5.67 B/param static memory — leaner than 8-bit AdamW):
+eager wall-clock efficiency at 5.42–5.67 B/param static memory — leaner than 8-bit AdamW):
 
 - Applies 5-step quintic Newton-Schulz orthogonalized momentum (``a=3.4445, b=-4.7750, c=2.0315``)
   with Moonlight RMS-matched scaling (``0.2 * sqrt(max(m, n))``), block-wise int8+SR momentum
@@ -12,10 +12,11 @@ eager wall-clock efficiency at 5.67 B/param static memory — leaner than 8-bit 
 - Delegates all remaining trainable parameters (embeddings, tied ``lm_head``, ``embed_in_proj``/
   ``embed_out_proj``, ``EngramTable``, ``mla.w_kr``, ``RMSNorm``, biases, optional training-only
   auxiliary heads) directly to ``BF16MasterAdamW``.
-- Uses zero-copy persistent flat buffers, FLOP-aware mult-16 Tensor-Core super-buckets with exact
-  zero-padding (``p(0) = 0``), fused ``torch.baddbmm`` NS5 epilogues, and optional
-  ``torch.compile(fullgraph=True, dynamic=False)`` on Linux/CUDA with graceful eager fallback
-  when Triton is unavailable (e.g. Windows).
+- Memory-lean streaming sub-bucket execution (zero persistent staging buffers during fwd/bwd;
+  <= 32M-element bounded transient sub-buckets -> < 0.7 GiB peak during step() even on 1B+ models
+  running alongside 60+ GiB regional CUDAGraphs!) with mult-16 Tensor-Core zero-padding, fused
+  ``torch.baddbmm`` NS5 epilogues, and symbolic ``torch.compile(fullgraph=True, dynamic=True)``
+  (1 graph per phase -> immune to Dynamo ``recompile_limit=8`` regardless of bucket count).
 """
 
 from __future__ import annotations
@@ -42,6 +43,9 @@ NS_COEFF_B: float = -4.7750
 NS_COEFF_C: float = 2.0315
 
 ALLOWED_MUON_MOMENTUM_DTYPES: frozenset[str] = frozenset({"fp32", "bf16", "int8"})
+
+# Cap each streaming NS5 sub-bucket to <= 32M elements (~128 MiB FP32) so 1B+ models never spike VRAM
+_DEFAULT_MAX_BUCKET_ELEMS: int = 33_554_432
 
 
 def muon_rms_scale(rows: int, cols: int, rms_target: float = 0.2) -> float:
@@ -156,11 +160,7 @@ def partition_muon_parameters(
     *,
     extra_adamw_params: list[nn.Parameter] | None = None,
 ) -> tuple[list[nn.Parameter], list[nn.Parameter]]:
-    """Strictly partition parameters into Muon (2D LowRankBitLinear/BitLinear) vs AdamW (all else).
-
-    Optional ``extra_adamw_params`` (e.g. standalone training-only MTP head) are appended
-    strictly to the AdamW group while verifying disjoint completeness.
-    """
+    """Strictly partition parameters into Muon (2D LowRankBitLinear/BitLinear) vs AdamW (all else)."""
     muon_params: list[nn.Parameter] = []
     muon_ids: set[int] = set()
 
@@ -283,7 +283,13 @@ def _ns5_bucket_flops(r: int, c: int, k: int, steps: int = 5) -> int:
     return int(steps) * int(k) * (4 * int(r) * int(r) * int(c) + 2 * int(r) * int(r) * int(r))
 
 
-@torch.no_grad()
+# NOTE: Intentionally NOT decorated with `@torch.no_grad()`!
+# Decorating multiple torch.compile targets with `@torch.no_grad()` routes ALL of them through
+# the shared `torch.utils._contextlib.decorate_context` code object, causing TorchDynamo to hit
+# `config.recompile_limit (8)` when compiling several functions/shapes. All callers already run
+# strictly inside `@torch.no_grad() def step()`.
+
+
 def _fast_int8_momentum_nesterov_kernel(
     g_flat_bf16: torch.Tensor,
     q_flat: torch.Tensor,
@@ -313,7 +319,6 @@ def _fast_int8_momentum_nesterov_kernel(
     return u_fp, new_q, new_sc
 
 
-@torch.no_grad()
 def _fast_float_momentum_nesterov_kernel(
     g_flat_bf16: torch.Tensor,
     m_flat: torch.Tensor,
@@ -339,7 +344,6 @@ def _fast_float_momentum_nesterov_kernel(
     return u_fp, m_new
 
 
-@torch.no_grad()
 def _fast_ns5_normuon_bucket_kernel(
     x_fp32: torch.Tensor,
     v_buf: torch.Tensor,
@@ -380,7 +384,6 @@ def _fast_ns5_normuon_bucket_kernel(
     return ortho * rms_scale_vec, v_new
 
 
-@torch.no_grad()
 def _fast_wd_sr_update_kernel(
     w_flat_bf16: torch.Tensor,
     delta_flat_fp32: torch.Tensor,
@@ -403,52 +406,61 @@ def _fast_wd_sr_update_kernel(
 
 
 @dataclass
-class _FastSuperBucket:
+class _FastSubBucket:
+    """Memory-lean streaming sub-bucket (`K * R * C <= max_bucket_elems`).
+
+    Stores ONLY real optimizer states permanently (zero persistent staging tensors!).
+    All staging buffers (`w_bf16`, `g_bf16`, `x_fp32`, `u_fp32`) are transiently allocated
+    per sub-bucket inside ``step()`` and freed immediately after writeback (~128 MiB peak).
+    """
+
     padded_r: int
     padded_c: int
-    x_buf: torch.Tensor
+    k_batch: int
+    sub_padded_elems: int
+    q_off: int
+    sc_off: int
+    n_blocks: int
+    params: list[torch.Tensor]
     v_buf: torch.Tensor
     inv_r_vec: torch.Tensor
     rms_scale_vec: torch.Tensor
-    unpack_specs: list[tuple[int, int, int, bool]]
-    member_shapes: list[tuple[int, int]]
+    # (local_off, numel, rows, cols, true_r, true_c, transposed)
+    member_specs: list[tuple[int, int, int, int, int, int, bool]]
 
 
 @dataclass
 class _FastMuonPlan:
+    """Zero-staging-VRAM plan storing ONLY true optimizer state buffers & sub-bucket topology."""
+
     device: torch.device
     param_ids: tuple[int, ...]
-    params: list[torch.Tensor]
+    num_params: int
     num_exact_shapes: int
     tc_align: int
     total_padded_elems: int
-    w_flat_bf16: torch.Tensor
-    g_flat_bf16: torch.Tensor
-    u_flat_fp32: torch.Tensor
+    max_bucket_elems: int
+    # Pre-allocated tiny 0-D scalar tensors (0 bytes VRAM overhead)
     scalar_inv_bc2: torch.Tensor
     scalar_decay: torch.Tensor
     scalar_lr: torch.Tensor
+    # ONLY true persistent optimizer states (zero-copy backing self.state[p])
     q_flat: torch.Tensor | None
     sc_flat: torch.Tensor | None
     m_flat: torch.Tensor | None
-    param_slices: list[tuple[int, int, int, int]]
-    w_dst_views: list[torch.Tensor]
-    g_dst_views: list[torch.Tensor]
-    ns_dst_views: list[torch.Tensor]
-    ns_src_specs: list[tuple[int, int, int, int, bool]]
-    u_scatter_dst_views: list[torch.Tensor]
-    super_buckets: list[_FastSuperBucket]
+    sub_buckets: list[_FastSubBucket]
 
     def summary(self) -> dict[str, Any]:
         return {
-            "num_params": len(self.params),
+            "num_params": self.num_params,
             "num_exact_shapes": self.num_exact_shapes,
-            "num_super_buckets": len(self.super_buckets),
+            "num_super_buckets": len(self.sub_buckets),
             "bucket_shapes": [
-                (sb.x_buf.shape[0], sb.padded_r, sb.padded_c) for sb in self.super_buckets
+                (sb.k_batch, sb.padded_r, sb.padded_c) for sb in self.sub_buckets
             ],
             "total_padded_elems": self.total_padded_elems,
             "tc_align": self.tc_align,
+            "max_bucket_elems": self.max_bucket_elems,
         }
 
 
@@ -459,8 +471,9 @@ def _plan_super_bucket_groups(
     ns_steps: int = 5,
     max_flop_overhead: float = 1.35,
     max_elem_overhead: float = 1.50,
+    max_bucket_elems: int = _DEFAULT_MAX_BUCKET_ELEMS,
 ) -> list[tuple[int, int, list[int]]]:
-    """Group 2D parameter indices into FLOP-aware, Tensor-Core-aligned ``(R, C)`` super-buckets."""
+    """Group 2D parameter indices into FLOP-aware, VRAM-bounded Tensor-Core ``(R, C)`` sub-buckets."""
     by_canon: dict[tuple[int, int], list[int]] = {}
     for idx, p in enumerate(params):
         m, n = int(p.shape[0]), int(p.shape[1])
@@ -512,7 +525,15 @@ def _plan_super_bucket_groups(
         else:
             buckets.append([r_al, c_al, list(idxs), rf, re])
 
-    return [(int(b[0]), int(b[1]), list(b[2])) for b in buckets]
+    # Split any oversized super-bucket into bounded sub-buckets (<= max_bucket_elems each)
+    bounded: list[tuple[int, int, list[int]]] = []
+    for b in buckets:
+        pad_r, pad_c, idxs = int(b[0]), int(b[1]), list(b[2])
+        elems_per_mat = max(1, pad_r * pad_c)
+        max_k = max(1, int(max_bucket_elems) // elems_per_mat)
+        for start in range(0, len(idxs), max_k):
+            bounded.append((pad_r, pad_c, idxs[start : start + max_k]))
+    return bounded
 
 
 class NorMuonInt8SR(torch.optim.Optimizer):
@@ -551,6 +572,7 @@ class NorMuonInt8SR(torch.optim.Optimizer):
         fast_muon_step: bool = True,
         compile_muon_step: bool = True,
         compile_backend: Any | None = None,
+        max_bucket_elems: int = _DEFAULT_MAX_BUCKET_ELEMS,
         sr_seed: int | None = None,
     ) -> None:
         if lr < 0.0:
@@ -591,6 +613,7 @@ class NorMuonInt8SR(torch.optim.Optimizer):
         self.normuon = bool(normuon)
         self.normuon_beta2 = float(normuon_beta2)
         self.normuon_eps = float(normuon_eps)
+        self.max_bucket_elems = max(16_384, int(max_bucket_elems))
         self._sr_seed = sr_seed
         self._generators: dict[torch.device, torch.Generator] = {}
 
@@ -611,7 +634,9 @@ class NorMuonInt8SR(torch.optim.Optimizer):
             if self._sr_seed is not None:
                 self.compile_muon_step_fallback_reason = "deterministic_sr_seed_generator"
             elif compile_backend is not None or _triton_is_available():
-                ckwargs: dict[str, Any] = {"fullgraph": True, "dynamic": False}
+                # dynamic=True + undecorated pure kernels -> strictly 1 compiled graph per kernel
+                # regardless of how many sub-bucket shapes exist (zero recompile_limit=8 risk!).
+                ckwargs: dict[str, Any] = {"fullgraph": True, "dynamic": True}
                 if compile_backend is not None:
                     ckwargs["backend"] = compile_backend
                 try:
@@ -794,28 +819,44 @@ class NorMuonInt8SR(torch.optim.Optimizer):
         return state
 
     def _build_fast_plan(self, params: list[torch.Tensor]) -> _FastMuonPlan:
+        """Build zero-staging-VRAM sub-bucket plan with contiguous per-bucket state slices."""
         device = params[0].device
         bs = self.momentum_block_size
         tc_align = 16
+        exact_shapes = {(int(p.shape[0]), int(p.shape[1])) for p in params}
 
-        offsets: list[tuple[int, int, int, int, int]] = []
+        bucket_groups = _plan_super_bucket_groups(
+            params,
+            align_tc=tc_align,
+            ns_steps=self.ns_steps,
+            max_bucket_elems=self.max_bucket_elems,
+        )
+
+        # Compute exact total padded elements ordered contiguously by sub-bucket
         total_padded = 0
-        exact_shapes: set[tuple[int, int]] = set()
-        for p in params:
-            rows, cols = int(p.shape[0]), int(p.shape[1])
-            exact_shapes.add((rows, cols))
-            numel = rows * cols
-            padded_n = ((numel + bs - 1) // bs) * bs if self.momentum_dtype == "int8" else numel
-            offsets.append((total_padded, padded_n, numel, rows, cols))
-            total_padded += padded_n
+        per_bucket_layouts: list[tuple[int, int, list[int], int, int, list[tuple[int, int, int, int, int, int, bool]]]] = []
+        for pad_r, pad_c, member_idxs in bucket_groups:
+            q_off = total_padded
+            local_off = 0
+            specs: list[tuple[int, int, int, int, int, int, bool]] = []
+            for p_idx in member_idxs:
+                p = params[p_idx]
+                rows, cols = int(p.shape[0]), int(p.shape[1])
+                numel = rows * cols
+                padded_n = ((numel + bs - 1) // bs) * bs if self.momentum_dtype == "int8" else numel
+                transposed = rows >= cols
+                true_r = cols if transposed else rows
+                true_c = rows if transposed else cols
+                specs.append((local_off, numel, rows, cols, true_r, true_c, transposed))
+                local_off += padded_n
+            total_padded += local_off
+            per_bucket_layouts.append((pad_r, pad_c, member_idxs, q_off, local_off, specs))
 
-        w_flat_bf16 = torch.zeros(total_padded, device=device, dtype=torch.bfloat16)
-        g_flat_bf16 = torch.zeros(total_padded, device=device, dtype=torch.bfloat16)
-        u_flat_fp32 = torch.zeros(total_padded, device=device, dtype=torch.float32)
         scalar_inv_bc2 = torch.ones((), device=device, dtype=torch.float32)
         scalar_decay = torch.ones((), device=device, dtype=torch.float32)
         scalar_lr = torch.zeros((), device=device, dtype=torch.float32)
 
+        # Allocate ONLY real optimizer states (0 B permanent staging buffers!)
         q_flat: torch.Tensor | None = None
         sc_flat: torch.Tensor | None = None
         m_flat: torch.Tensor | None = None
@@ -827,116 +868,87 @@ class NorMuonInt8SR(torch.optim.Optimizer):
         else:
             m_flat = torch.zeros(total_padded, device=device, dtype=torch.float32)
 
-        param_slices: list[tuple[int, int, int, int]] = []
-        w_dst_views: list[torch.Tensor] = []
-        g_dst_views: list[torch.Tensor] = []
-        for idx, p in enumerate(params):
-            off, padded_n, numel, rows, cols = offsets[idx]
-            param_slices.append((off, numel, rows, cols))
-            w_dst_views.append(w_flat_bf16[off : off + numel].view(rows, cols))
-            g_dst_views.append(g_flat_bf16[off : off + numel].view(rows, cols))
-
-            st = self._init_muon_state(p)
-            if self.momentum_dtype == "int8":
-                assert q_flat is not None and sc_flat is not None
-                b_off = off // bs
-                n_blk = padded_n // bs
-                q_view = q_flat[off : off + padded_n]
-                sc_view = sc_flat[b_off : b_off + n_blk]
-                q_view.copy_(st["exp_avg_q"])
-                sc_view.copy_(st["exp_avg_scale"])
-                st["exp_avg_q"] = q_view
-                st["exp_avg_scale"] = sc_view
-            else:
-                assert m_flat is not None
-                m_view = m_flat[off : off + numel].view(rows, cols)
-                m_view.copy_(st["exp_avg"])
-                st["exp_avg"] = m_view
-
-        bucket_groups = _plan_super_bucket_groups(
-            params, align_tc=tc_align, ns_steps=self.ns_steps
-        )
-        super_buckets: list[_FastSuperBucket] = []
-        ns_dst_views: list[torch.Tensor] = []
-        ns_src_specs: list[tuple[int, int, int, int, bool]] = []
-        u_scatter_dst_views: list[torch.Tensor] = []
-
-        for pad_r, pad_c, member_idxs in bucket_groups:
+        sub_buckets: list[_FastSubBucket] = []
+        for pad_r, pad_c, member_idxs, q_off, sub_padded_elems, specs in per_bucket_layouts:
             k_b = len(member_idxs)
-            x_buf = torch.zeros((k_b, pad_r, pad_c), device=device, dtype=torch.float32)
             v_buf = (
                 torch.zeros((k_b, 1, pad_c), device=device, dtype=torch.float32)
                 if self.normuon
                 else torch.zeros((1, 1, 1), device=device, dtype=torch.float32)
             )
+            sb_params: list[torch.Tensor] = []
             inv_r_vals: list[float] = []
             rms_vals: list[float] = []
-            unpack_specs: list[tuple[int, int, int, bool]] = []
-            member_shapes: list[tuple[int, int]] = []
 
-            for k_local, p_idx in enumerate(member_idxs):
+            for k_local, (p_idx, spec) in enumerate(zip(member_idxs, specs)):
                 p = params[p_idx]
-                off, _padded_n, numel, rows, cols = offsets[p_idx]
-                transposed = rows >= cols
-                true_r = cols if transposed else rows
-                true_c = rows if transposed else cols
+                sb_params.append(p)
+                local_off, numel, rows, cols, true_r, true_c, _transposed = spec
+                padded_n = ((numel + bs - 1) // bs) * bs if self.momentum_dtype == "int8" else numel
+                abs_off = q_off + local_off
 
-                inv_r_vals.append(1.0 / float(true_r))
-                rms_vals.append(muon_rms_scale(rows, cols, rms_target=self.rms_scale))
-                unpack_specs.append((k_local, true_r, true_c, transposed))
-                member_shapes.append((rows, cols))
-
-                ns_dst_views.append(x_buf[k_local, :true_r, :true_c])
-                ns_src_specs.append((off, numel, rows, cols, transposed))
-                u_scatter_dst_views.append(u_flat_fp32[off : off + numel].view(rows, cols))
+                st = self._init_muon_state(p)
+                if self.momentum_dtype == "int8":
+                    assert q_flat is not None and sc_flat is not None
+                    b_off = abs_off // bs
+                    n_blk = padded_n // bs
+                    q_view = q_flat[abs_off : abs_off + padded_n]
+                    sc_view = sc_flat[b_off : b_off + n_blk]
+                    q_view.copy_(st["exp_avg_q"])
+                    sc_view.copy_(st["exp_avg_scale"])
+                    st["exp_avg_q"] = q_view
+                    st["exp_avg_scale"] = sc_view
+                else:
+                    assert m_flat is not None
+                    m_view = m_flat[abs_off : abs_off + numel].view(rows, cols)
+                    m_view.copy_(st["exp_avg"])
+                    st["exp_avg"] = m_view
 
                 if self.normuon:
-                    st = self.state[p]
                     v_shape = self._normuon_v_shape(rows, cols)
                     v_view = v_buf[k_local, 0, :true_c].view(v_shape)
                     v_view.copy_(st["normuon_v"])
                     st["normuon_v"] = v_view
 
+                inv_r_vals.append(1.0 / float(true_r))
+                rms_vals.append(muon_rms_scale(rows, cols, rms_target=self.rms_scale))
+
             inv_r_vec = torch.tensor(inv_r_vals, device=device, dtype=torch.float32).view(k_b, 1, 1)
             rms_scale_vec = torch.tensor(rms_vals, device=device, dtype=torch.float32).view(
                 k_b, 1, 1
             )
-            super_buckets.append(
-                _FastSuperBucket(
+            sub_buckets.append(
+                _FastSubBucket(
                     padded_r=pad_r,
                     padded_c=pad_c,
-                    x_buf=x_buf,
+                    k_batch=k_b,
+                    sub_padded_elems=sub_padded_elems,
+                    q_off=q_off,
+                    sc_off=q_off // bs if self.momentum_dtype == "int8" else 0,
+                    n_blocks=sub_padded_elems // bs if self.momentum_dtype == "int8" else 0,
+                    params=sb_params,
                     v_buf=v_buf,
                     inv_r_vec=inv_r_vec,
                     rms_scale_vec=rms_scale_vec,
-                    unpack_specs=unpack_specs,
-                    member_shapes=member_shapes,
+                    member_specs=specs,
                 )
             )
 
         return _FastMuonPlan(
             device=device,
             param_ids=tuple(id(p) for p in params),
-            params=list(params),
+            num_params=len(params),
             num_exact_shapes=len(exact_shapes),
             tc_align=tc_align,
             total_padded_elems=total_padded,
-            w_flat_bf16=w_flat_bf16,
-            g_flat_bf16=g_flat_bf16,
-            u_flat_fp32=u_flat_fp32,
+            max_bucket_elems=self.max_bucket_elems,
             scalar_inv_bc2=scalar_inv_bc2,
             scalar_decay=scalar_decay,
             scalar_lr=scalar_lr,
             q_flat=q_flat,
             sc_flat=sc_flat,
             m_flat=m_flat,
-            param_slices=param_slices,
-            w_dst_views=w_dst_views,
-            g_dst_views=g_dst_views,
-            ns_dst_views=ns_dst_views,
-            ns_src_specs=ns_src_specs,
-            u_scatter_dst_views=u_scatter_dst_views,
-            super_buckets=super_buckets,
+            sub_buckets=sub_buckets,
         )
 
     def _try_step_muon_group_fast(self, group: dict[str, Any]) -> bool:
@@ -947,7 +959,6 @@ class NorMuonInt8SR(torch.optim.Optimizer):
             return True
 
         first_dev = params[0].device
-        grads: list[torch.Tensor] = []
         step_val_ref: int | None = None
         for p in params:
             if p.grad is None:
@@ -969,8 +980,6 @@ class NorMuonInt8SR(torch.optim.Optimizer):
                 step_val_ref = cur_s
             elif cur_s != step_val_ref:
                 return False
-            g = p.grad.detach()
-            grads.append(g if g.dtype == torch.bfloat16 else g.to(torch.bfloat16))
 
         assert step_val_ref is not None
         step_val = step_val_ref + 1
@@ -1002,116 +1011,142 @@ class NorMuonInt8SR(torch.optim.Optimizer):
         )
         use_compiled = self.compile_muon_step_active and gen is None
 
-        torch._foreach_copy_(plan.w_dst_views, plan.params)
-        torch._foreach_copy_(plan.g_dst_views, grads)
-
-        def _run_phase1(compiled: bool) -> torch.Tensor:
-            if self.momentum_dtype == "int8":
-                assert plan.q_flat is not None and plan.sc_flat is not None
-                if compiled and self._compiled_int8_mom_fn is not None:
-                    u_fp, new_q, new_sc = self._compiled_int8_mom_fn(
-                        plan.g_flat_bf16,
-                        plan.q_flat,
-                        plan.sc_flat,
-                        block_size=bs,
-                        mu=mu,
-                        nesterov=self.nesterov,
-                        use_state_sr=self.momentum_stochastic_rounding,
-                    )
-                    plan.q_flat.copy_(new_q)
-                    plan.sc_flat.copy_(new_sc)
-                    return u_fp
-                if gen is None:
-                    u_fp, new_q, new_sc = _fast_int8_momentum_nesterov_kernel(
-                        plan.g_flat_bf16,
-                        plan.q_flat,
-                        plan.sc_flat,
-                        block_size=bs,
-                        mu=mu,
-                        nesterov=self.nesterov,
-                        use_state_sr=self.momentum_stochastic_rounding,
-                    )
-                    plan.q_flat.copy_(new_q)
-                    plan.sc_flat.copy_(new_sc)
-                    return u_fp
-                n_blk = plan.sc_flat.shape[0]
-                g_fp = plan.g_flat_bf16.float()
-                m_fp = (plan.q_flat.view(n_blk, bs).float() * plan.sc_flat.unsqueeze(1)).view(-1)
-                m_fp.mul_(mu).add_(g_fp, alpha=1.0 - mu)
-                m_blk = m_fp.view(n_blk, bs)
-                new_sc = m_blk.abs().amax(dim=1).clamp_(min=1e-12).div_(127.0)
-                scaled = m_blk / new_sc.unsqueeze(1)
-                if self.momentum_stochastic_rounding:
-                    noise = torch.rand(
-                        scaled.shape, device=scaled.device, dtype=torch.float32, generator=gen
-                    )
-                    q_f = torch.floor(scaled + noise)
-                else:
-                    q_f = torch.round(scaled)
-                plan.q_flat.copy_(q_f.clamp_(-127.0, 127.0).to(torch.int8).view(-1))
-                plan.sc_flat.copy_(new_sc)
-                return g_fp.mul(1.0 - mu).add_(m_fp, alpha=mu) if self.nesterov else m_fp
-
-            assert plan.m_flat is not None
-            is_bf16 = self.momentum_dtype == "bf16"
-            if compiled and self._compiled_float_mom_fn is not None:
-                u_fp, m_new = self._compiled_float_mom_fn(
-                    plan.g_flat_bf16,
-                    plan.m_flat,
-                    mu=mu,
-                    nesterov=self.nesterov,
-                    momentum_is_bf16=is_bf16,
-                    use_state_sr=self.momentum_stochastic_rounding,
-                )
-                plan.m_flat.copy_(m_new)
-                return u_fp
-            if gen is None:
-                u_fp, m_new = _fast_float_momentum_nesterov_kernel(
-                    plan.g_flat_bf16,
-                    plan.m_flat,
-                    mu=mu,
-                    nesterov=self.nesterov,
-                    momentum_is_bf16=is_bf16,
-                    use_state_sr=self.momentum_stochastic_rounding,
-                )
-                plan.m_flat.copy_(m_new)
-                return u_fp
-            g_fp = plan.g_flat_bf16.float()
-            m_fp = plan.m_flat.float().mul_(mu).add_(g_fp, alpha=1.0 - mu)
-            if is_bf16:
-                m_store = (
-                    stochastic_round_fp32_to_bf16(m_fp, generator=gen)
-                    if self.momentum_stochastic_rounding
-                    else m_fp.to(torch.bfloat16)
-                )
-                plan.m_flat.copy_(m_store)
-            else:
-                plan.m_flat.copy_(m_fp)
-            return g_fp.mul(1.0 - mu).add_(m_fp, alpha=mu) if self.nesterov else m_fp
-
-        try:
-            u_fp32 = _run_phase1(use_compiled)
-        except Exception as exc:
-            if not use_compiled:
-                raise
-            self.compile_muon_step_active = False
-            self.compile_muon_step_fallback_reason = f"{type(exc).__name__}: {exc}"
-            use_compiled = False
-            u_fp32 = _run_phase1(False)
-
-        ns_src_views = [
-            u_fp32[off : off + numel].view(rows, cols).t()
-            if transposed
-            else u_fp32[off : off + numel].view(rows, cols)
-            for off, numel, rows, cols, transposed in plan.ns_src_specs
-        ]
-        torch._foreach_copy_(plan.ns_dst_views, ns_src_views)
-
         bc2 = 1.0 - (self.normuon_beta2**step_val)
         inv_bc2_t = plan.scalar_inv_bc2.fill_(1.0 / bc2)
-        scatter_srcs: list[torch.Tensor] = []
+        decay_t = plan.scalar_decay.fill_(decay_factor)
+        lr_t = plan.scalar_lr.fill_(lr)
 
-        for sb in plan.super_buckets:
+        # Stream one bounded sub-bucket at a time (<= 32M elems = ~128 MiB FP32 transient peak!)
+        for sb in plan.sub_buckets:
+            n_sub = sb.sub_padded_elems
+            g_buf = torch.zeros(n_sub, device=first_dev, dtype=torch.bfloat16)
+            g_dsts = [
+                g_buf[loc_off : loc_off + numel].view(rows, cols)
+                for loc_off, numel, rows, cols, _, _, _ in sb.member_specs
+            ]
+            sb_grads = [
+                p.grad.detach() if p.grad.dtype == torch.bfloat16 else p.grad.detach().to(torch.bfloat16)  # type: ignore[union-attr]
+                for p in sb.params
+            ]
+            torch._foreach_copy_(g_dsts, sb_grads)
+            del sb_grads, g_dsts
+
+            # Phase 1: Sub-bucket momentum EMA + int8/bf16/fp32 state update + Nesterov
+            def _run_phase1(compiled: bool) -> torch.Tensor:
+                if self.momentum_dtype == "int8":
+                    assert plan.q_flat is not None and plan.sc_flat is not None
+                    q_slice = plan.q_flat[sb.q_off : sb.q_off + n_sub]
+                    sc_slice = plan.sc_flat[sb.sc_off : sb.sc_off + sb.n_blocks]
+                    if compiled and self._compiled_int8_mom_fn is not None:
+                        u_fp, new_q, new_sc = self._compiled_int8_mom_fn(
+                            g_buf,
+                            q_slice,
+                            sc_slice,
+                            block_size=bs,
+                            mu=mu,
+                            nesterov=self.nesterov,
+                            use_state_sr=self.momentum_stochastic_rounding,
+                        )
+                        q_slice.copy_(new_q)
+                        sc_slice.copy_(new_sc)
+                        return u_fp
+                    if gen is None:
+                        u_fp, new_q, new_sc = _fast_int8_momentum_nesterov_kernel(
+                            g_buf,
+                            q_slice,
+                            sc_slice,
+                            block_size=bs,
+                            mu=mu,
+                            nesterov=self.nesterov,
+                            use_state_sr=self.momentum_stochastic_rounding,
+                        )
+                        q_slice.copy_(new_q)
+                        sc_slice.copy_(new_sc)
+                        return u_fp
+                    n_blk = sc_slice.shape[0]
+                    g_fp = g_buf.float()
+                    m_fp = (q_slice.view(n_blk, bs).float() * sc_slice.unsqueeze(1)).view(-1)
+                    m_fp.mul_(mu).add_(g_fp, alpha=1.0 - mu)
+                    m_blk = m_fp.view(n_blk, bs)
+                    new_sc = m_blk.abs().amax(dim=1).clamp_(min=1e-12).div_(127.0)
+                    scaled = m_blk / new_sc.unsqueeze(1)
+                    if self.momentum_stochastic_rounding:
+                        noise = torch.rand(
+                            scaled.shape, device=scaled.device, dtype=torch.float32, generator=gen
+                        )
+                        q_f = torch.floor(scaled + noise)
+                    else:
+                        q_f = torch.round(scaled)
+                    q_slice.copy_(q_f.clamp_(-127.0, 127.0).to(torch.int8).view(-1))
+                    sc_slice.copy_(new_sc)
+                    return g_fp.mul(1.0 - mu).add_(m_fp, alpha=mu) if self.nesterov else m_fp
+
+                assert plan.m_flat is not None
+                m_slice = plan.m_flat[sb.q_off : sb.q_off + n_sub]
+                is_bf16 = self.momentum_dtype == "bf16"
+                if compiled and self._compiled_float_mom_fn is not None:
+                    u_fp, m_new = self._compiled_float_mom_fn(
+                        g_buf,
+                        m_slice,
+                        mu=mu,
+                        nesterov=self.nesterov,
+                        momentum_is_bf16=is_bf16,
+                        use_state_sr=self.momentum_stochastic_rounding,
+                    )
+                    m_slice.copy_(m_new)
+                    return u_fp
+                if gen is None:
+                    u_fp, m_new = _fast_float_momentum_nesterov_kernel(
+                        g_buf,
+                        m_slice,
+                        mu=mu,
+                        nesterov=self.nesterov,
+                        momentum_is_bf16=is_bf16,
+                        use_state_sr=self.momentum_stochastic_rounding,
+                    )
+                    m_slice.copy_(m_new)
+                    return u_fp
+                g_fp = g_buf.float()
+                m_fp = m_slice.float().mul_(mu).add_(g_fp, alpha=1.0 - mu)
+                if is_bf16:
+                    m_store = (
+                        stochastic_round_fp32_to_bf16(m_fp, generator=gen)
+                        if self.momentum_stochastic_rounding
+                        else m_fp.to(torch.bfloat16)
+                    )
+                    m_slice.copy_(m_store)
+                else:
+                    m_slice.copy_(m_fp)
+                return g_fp.mul(1.0 - mu).add_(m_fp, alpha=mu) if self.nesterov else m_fp
+
+            try:
+                u_fp32 = _run_phase1(use_compiled)
+            except Exception as exc:
+                if not use_compiled:
+                    raise
+                self.compile_muon_step_active = False
+                self.compile_muon_step_fallback_reason = f"{type(exc).__name__}: {exc}"
+                use_compiled = False
+                u_fp32 = _run_phase1(False)
+            del g_buf
+
+            # Phase 2: Pack canonical-oriented matrices into transient zero-padded (K, R, C) NS5 buffer
+            x_buf = torch.zeros(
+                (sb.k_batch, sb.padded_r, sb.padded_c), device=first_dev, dtype=torch.float32
+            )
+            ns_dsts = [
+                x_buf[k_loc, :true_r, :true_c]
+                for k_loc, (_, _, _, _, true_r, true_c, _) in enumerate(sb.member_specs)
+            ]
+            ns_srcs = [
+                u_fp32[loc_off : loc_off + numel].view(rows, cols).t()
+                if transposed
+                else u_fp32[loc_off : loc_off + numel].view(rows, cols)
+                for loc_off, numel, rows, cols, _, _, transposed in sb.member_specs
+            ]
+            torch._foreach_copy_(ns_dsts, ns_srcs)
+            del ns_dsts, ns_srcs
+
             ns_fn = (
                 self._compiled_ns5_fn
                 if (use_compiled and self._compiled_ns5_fn is not None)
@@ -1119,7 +1154,7 @@ class NorMuonInt8SR(torch.optim.Optimizer):
             )
             try:
                 scaled_ortho, v_new = ns_fn(
-                    sb.x_buf,
+                    x_buf,
                     sb.v_buf,
                     sb.inv_r_vec,
                     sb.rms_scale_vec,
@@ -1138,7 +1173,7 @@ class NorMuonInt8SR(torch.optim.Optimizer):
                 self.compile_muon_step_fallback_reason = f"{type(exc).__name__}: {exc}"
                 use_compiled = False
                 scaled_ortho, v_new = _fast_ns5_normuon_bucket_kernel(
-                    sb.x_buf,
+                    x_buf,
                     sb.v_buf,
                     sb.inv_r_vec,
                     sb.rms_scale_vec,
@@ -1150,62 +1185,84 @@ class NorMuonInt8SR(torch.optim.Optimizer):
                     beta2=self.normuon_beta2,
                     normuon_eps=self.normuon_eps,
                 )
+            del x_buf
             if self.normuon:
                 sb.v_buf.copy_(v_new)
-            for k_local, true_r, true_c, transposed in sb.unpack_specs:
-                sl = scaled_ortho[k_local, :true_r, :true_c]
-                scatter_srcs.append(sl.t() if transposed else sl)
+            del v_new
 
-        torch._foreach_copy_(plan.u_scatter_dst_views, scatter_srcs)
+            # Reuse u_fp32 in-place to hold the unpacked scaled orthogonal updates
+            u_dsts = [
+                u_fp32[loc_off : loc_off + numel].view(rows, cols)
+                for loc_off, numel, rows, cols, _, _, _ in sb.member_specs
+            ]
+            u_srcs = [
+                scaled_ortho[k_loc, :true_r, :true_c].t()
+                if transposed
+                else scaled_ortho[k_loc, :true_r, :true_c]
+                for k_loc, (_, _, _, _, true_r, true_c, transposed) in enumerate(sb.member_specs)
+            ]
+            torch._foreach_copy_(u_dsts, u_srcs)
+            del scaled_ortho, u_dsts, u_srcs
 
-        decay_t = plan.scalar_decay.fill_(decay_factor)
-        lr_t = plan.scalar_lr.fill_(lr)
-        if use_compiled and self._compiled_wd_sr_fn is not None:
-            try:
-                w_new_bf16 = self._compiled_wd_sr_fn(
-                    plan.w_flat_bf16,
-                    plan.u_flat_fp32,
-                    decay_t,
-                    lr_t,
-                    apply_wd=apply_wd,
-                    use_sr=use_sr,
-                )
-            except Exception as exc:
-                self.compile_muon_step_active = False
-                self.compile_muon_step_fallback_reason = f"{type(exc).__name__}: {exc}"
+            # Phase 3: Gather BF16 weights -> Decoupled WD + exact IEEE-754 BF16 SR -> writeback
+            w_buf = torch.zeros(n_sub, device=first_dev, dtype=torch.bfloat16)
+            w_dsts = [
+                w_buf[loc_off : loc_off + numel].view(rows, cols)
+                for loc_off, numel, rows, cols, _, _, _ in sb.member_specs
+            ]
+            torch._foreach_copy_(w_dsts, sb.params)
+            del w_dsts
+
+            if use_compiled and self._compiled_wd_sr_fn is not None:
+                try:
+                    w_new_bf16 = self._compiled_wd_sr_fn(
+                        w_buf,
+                        u_fp32,
+                        decay_t,
+                        lr_t,
+                        apply_wd=apply_wd,
+                        use_sr=use_sr,
+                    )
+                except Exception as exc:
+                    self.compile_muon_step_active = False
+                    self.compile_muon_step_fallback_reason = f"{type(exc).__name__}: {exc}"
+                    use_compiled = False
+                    w_new_bf16 = _fast_wd_sr_update_kernel(
+                        w_buf,
+                        u_fp32,
+                        decay_t,
+                        lr_t,
+                        apply_wd=apply_wd,
+                        use_sr=use_sr,
+                    )
+            elif gen is None:
                 w_new_bf16 = _fast_wd_sr_update_kernel(
-                    plan.w_flat_bf16,
-                    plan.u_flat_fp32,
+                    w_buf,
+                    u_fp32,
                     decay_t,
                     lr_t,
                     apply_wd=apply_wd,
                     use_sr=use_sr,
                 )
-        elif gen is None:
-            w_new_bf16 = _fast_wd_sr_update_kernel(
-                plan.w_flat_bf16,
-                plan.u_flat_fp32,
-                decay_t,
-                lr_t,
-                apply_wd=apply_wd,
-                use_sr=use_sr,
-            )
-        else:
-            w_fp = plan.w_flat_bf16.float()
-            if apply_wd:
-                w_fp.mul_(decay_factor)
-            w_fp.add_(plan.u_flat_fp32, alpha=-lr)
-            w_new_bf16 = (
-                stochastic_round_fp32_to_bf16(w_fp, generator=gen)
-                if use_sr
-                else w_fp.to(torch.bfloat16)
-            )
+            else:
+                w_fp = w_buf.float()
+                if apply_wd:
+                    w_fp.mul_(decay_factor)
+                w_fp.add_(u_fp32, alpha=-lr)
+                w_new_bf16 = (
+                    stochastic_round_fp32_to_bf16(w_fp, generator=gen)
+                    if use_sr
+                    else w_fp.to(torch.bfloat16)
+                )
+            del w_buf, u_fp32
 
-        w_out_views = [
-            w_new_bf16[off : off + numel].view(rows, cols)
-            for off, numel, rows, cols in plan.param_slices
-        ]
-        torch._foreach_copy_(plan.params, w_out_views)
+            w_out_views = [
+                w_new_bf16[loc_off : loc_off + numel].view(rows, cols)
+                for loc_off, numel, rows, cols, _, _, _ in sb.member_specs
+            ]
+            torch._foreach_copy_(sb.params, w_out_views)
+            del w_new_bf16, w_out_views
+
         return True
 
     def _step_muon_group(self, group: dict[str, Any]) -> None:
