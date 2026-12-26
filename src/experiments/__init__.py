@@ -44,6 +44,7 @@ TRACK_MODULES: tuple[str, ...] = (
     "src.experiments.r4d_fwd_bwd_shared",
     "src.experiments.r4d_rank_simplify",
     "src.experiments.r4e_inference_pareto",
+    "src.experiments.r4_dream_combo_v4",
 )
 
 _EMBED_TOP_PREFIXES = (
