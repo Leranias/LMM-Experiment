@@ -63,6 +63,9 @@ class MultiHeadLatentAttention(nn.Module):
         rms_norm_eps: float,
         linear_builder: Callable[..., nn.Module],
         skip_redundant_double_norm: bool = False,
+        value_residual_gate: bool = False,
+        value_residual_init_bias: float = -4.0,
+        value_residual_gate_scale: float = 12.0,
     ) -> None:
         super().__init__()
         if qk_rope_head_dim < 2 or qk_rope_head_dim % 2 != 0:
@@ -117,6 +120,14 @@ class MultiHeadLatentAttention(nn.Module):
         # Output projection (quantized via model linear factory; keeps input norm since SDPA precedes it)
         self.w_o = _build_proj(num_heads * v_head_dim, hidden_size, skip_in_norm=False)
 
+        # Optional Spur C2 compressed c_kv value-residual scalar gate (+2 B in BF16, 0 KV-cache bytes)
+        self.value_residual_init_bias = float(value_residual_init_bias)
+        self.value_residual_gate_scale = float(value_residual_gate_scale)
+        if value_residual_gate:
+            self.value_res_gate: nn.Parameter | None = nn.Parameter(torch.zeros(()))
+        else:
+            self.value_res_gate = None
+
     def kv_cache_elements_per_token(self) -> int:
         """Floats stored per token in MLA compressed cache: kv_lora_rank + qk_rope_head_dim."""
         return self.kv_lora_rank + self.qk_rope_head_dim
@@ -140,7 +151,9 @@ class MultiHeadLatentAttention(nn.Module):
         past_kv: MLAKVCache | None = None,
         use_cache: bool = False,
         attn_mask: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, MLAKVCache | None]:
+        c_kv_0: torch.Tensor | None = None,
+        return_c_kv: bool = False,
+    ) -> tuple[torch.Tensor, MLAKVCache | None] | tuple[torch.Tensor, MLAKVCache | None, torch.Tensor]:
         bsz, seq_len, _ = x.shape
         past_len = past_kv[0].shape[1] if past_kv is not None else 0
 
@@ -208,17 +221,39 @@ class MultiHeadLatentAttention(nn.Module):
         k_rope_new = apply_rope_1tensor(k_rope_raw, cos_step, sin_step)  # (B, 1, T, d_rope)
 
         # 3. Up-project latent c_kv -> fused contiguous (k, v) (fusing kv_norm when uncached)
+        need_explicit_ckv = return_c_kv or (c_kv_0 is not None and self.value_res_gate is not None)
+        c_kv_captured: torch.Tensor | None = None
         if past_kv is None and not use_cache:
             k_rope = k_rope_new
             present_kv: MLAKVCache | None = None
             kv_len = seq_len
-            if getattr(self.w_ukv, "accepts_fused_in_norm", False) and dkv_out.is_cuda:
+            if (
+                not need_explicit_ckv
+                and getattr(self.w_ukv, "accepts_fused_in_norm", False)
+                and dkv_out.is_cuda
+            ):
                 kv_proj_out = self.w_ukv(dkv_out, fused_in_norm=self.kv_norm)
             else:
                 c_kv = self.kv_norm(dkv_out)
+                if c_kv_0 is not None and self.value_res_gate is not None:
+                    alpha = torch.sigmoid(
+                        self.value_residual_init_bias
+                        + self.value_residual_gate_scale * self.value_res_gate
+                    ).to(dtype=c_kv.dtype)
+                    c_kv = (1.0 - alpha) * c_kv + alpha * c_kv_0.to(dtype=c_kv.dtype)
+                if return_c_kv:
+                    c_kv_captured = c_kv
                 kv_proj_out = self.w_ukv(c_kv)
         else:
             c_kv_new = self.kv_norm(dkv_out)  # (B, T, kv_lora_rank)
+            if c_kv_0 is not None and self.value_res_gate is not None:
+                alpha = torch.sigmoid(
+                    self.value_residual_init_bias
+                    + self.value_residual_gate_scale * self.value_res_gate
+                ).to(dtype=c_kv_new.dtype)
+                c_kv_new = (1.0 - alpha) * c_kv_new + alpha * c_kv_0.to(dtype=c_kv_new.dtype)
+            if return_c_kv:
+                c_kv_captured = c_kv_new
             if past_kv is not None:
                 c_kv = torch.cat([past_kv[0], c_kv_new], dim=1)
                 k_rope = torch.cat([past_kv[1], k_rope_new], dim=2)
@@ -262,4 +297,8 @@ class MultiHeadLatentAttention(nn.Module):
             .contiguous()
             .view(bsz, seq_len, self.num_heads * self.v_head_dim)
         )
-        return self.w_o(attn_out), present_kv
+        out = self.w_o(attn_out)
+        if return_c_kv:
+            assert c_kv_captured is not None
+            return out, present_kv, c_kv_captured
+        return out, present_kv

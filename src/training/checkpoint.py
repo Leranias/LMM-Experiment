@@ -84,6 +84,7 @@ class CheckpointManager:
         optimizer: torch.optim.Optimizer,
         extra_state: dict[str, Any] | None = None,
         scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
+        aux_modules: dict[str, torch.nn.Module] | None = None,
     ) -> Path:
         """Atomically save a checkpoint and prune old checkpoints to save_total_limit."""
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -109,6 +110,10 @@ class CheckpointManager:
         }
         if scheduler is not None:
             payload["scheduler_state_dict"] = scheduler.state_dict()
+        if aux_modules:
+            payload["aux_modules_state_dict"] = {
+                name: unwrap_model(mod).state_dict() for name, mod in aux_modules.items()
+            }
 
         torch.save(payload, tmp_dir / "checkpoint.pt")
 
@@ -130,6 +135,9 @@ class CheckpointManager:
         checkpoint_path: str | Path | None = None,
         map_location: str | torch.device = "cpu",
         scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
+        aux_modules: dict[str, torch.nn.Module] | None = None,
+        allow_optimizer_switch: bool = False,
+        allow_new_aux_modules: bool = False,
     ) -> dict[str, Any]:
         """Load the specified or latest checkpoint into model (and optional optimizer/scheduler)."""
         ckpt_dir = Path(checkpoint_path) if checkpoint_path is not None else self.latest_checkpoint()
@@ -139,11 +147,93 @@ class CheckpointManager:
         ckpt_file = ckpt_dir / "checkpoint.pt"
         payload = torch.load(ckpt_file, map_location=map_location, weights_only=False)
         raw_model = unwrap_model(model)
-        raw_model.load_state_dict(_strip_compiled_prefix(payload["model_state_dict"]))
+        model_sd = _strip_compiled_prefix(payload["model_state_dict"])
+        if allow_new_aux_modules:
+            incompat = raw_model.load_state_dict(model_sd, strict=False)
+            if incompat.unexpected_keys:
+                raise RuntimeError(
+                    f"Unexpected keys in checkpoint model_state_dict: {incompat.unexpected_keys[:10]}"
+                )
+            disallowed_missing = [
+                k for k in incompat.missing_keys if not k.endswith(".value_res_gate")
+            ]
+            if disallowed_missing:
+                raise RuntimeError(
+                    "Checkpoint missing non-auxiliary model keys even with "
+                    f"allow_new_aux_modules=true: {disallowed_missing[:10]}"
+                )
+        else:
+            raw_model.load_state_dict(model_sd)
+
+        if aux_modules:
+            saved_aux = payload.get("aux_modules_state_dict", {})
+            if not isinstance(saved_aux, dict):
+                saved_aux = {}
+            for name, mod in aux_modules.items():
+                if name in saved_aux:
+                    unwrap_model(mod).load_state_dict(saved_aux[name])
+                elif not allow_new_aux_modules:
+                    raise RuntimeError(
+                        f"Checkpoint missing training auxiliary module '{name}'. "
+                        "Set checkpoint.allow_new_aux_modules=true to initialize newly enabled "
+                        "training-only modules fresh on resume."
+                    )
+
+        optimizer_switched = False
         if optimizer is not None and "optimizer_state_dict" in payload:
-            optimizer.load_state_dict(payload["optimizer_state_dict"])
-        if scheduler is not None and "scheduler_state_dict" in payload:
-            scheduler.load_state_dict(payload["scheduler_state_dict"])
+            opt_sd = payload["optimizer_state_dict"]
+            saved_groups = opt_sd.get("param_groups", []) if isinstance(opt_sd, dict) else []
+            cur_groups = optimizer.param_groups
+            saved_cls = opt_sd.get("optimizer_class") if isinstance(opt_sd, dict) else None
+            cur_cls = type(optimizer).__name__
+            shape_mismatch = len(saved_groups) != len(cur_groups) or any(
+                "params" in sg and len(sg["params"]) != len(cg.get("params", []))
+                for sg, cg in zip(saved_groups, cur_groups)
+            )
+            cls_mismatch = (
+                (saved_cls is not None and saved_cls != cur_cls)
+                or (cur_cls == "NorMuonInt8SR" and "adamw_state_dict" not in opt_sd)
+            )
+            if shape_mismatch or cls_mismatch:
+                if not allow_optimizer_switch:
+                    raise RuntimeError(
+                        f"Optimizer state mismatch on resume (target={cur_cls}, "
+                        f"saved_groups={len(saved_groups)} vs current_groups={len(cur_groups)}). "
+                        "Set checkpoint.allow_optimizer_switch=true to intentionally switch "
+                        "optimizers mid-run with fresh momentum states."
+                    )
+                optimizer_switched = True
+            else:
+                try:
+                    optimizer.load_state_dict(opt_sd)
+                except (ValueError, KeyError) as exc:
+                    if not allow_optimizer_switch:
+                        raise
+                    optimizer_switched = True
+                    payload["_optimizer_switch_reason"] = str(exc)
+
+        payload["_optimizer_switched"] = optimizer_switched
+
+        if scheduler is not None:
+            if optimizer_switched:
+                # Synchronize LR schedule across all new param_groups cleanly to exact saved step
+                resume_step = int(payload["step"])
+                scheduler.last_epoch = resume_step
+                if hasattr(scheduler, "_step_count"):
+                    scheduler._step_count = resume_step + 1
+                if hasattr(scheduler, "lr_lambdas") and hasattr(scheduler, "base_lrs"):
+                    new_lrs = [
+                        float(base_lr) * float(lmbda(resume_step))
+                        for base_lr, lmbda in zip(scheduler.base_lrs, scheduler.lr_lambdas)
+                    ]
+                else:
+                    new_lrs = [float(g["lr"]) for g in scheduler.optimizer.param_groups]
+                for group, lr_val in zip(scheduler.optimizer.param_groups, new_lrs):
+                    group["lr"] = float(lr_val)
+                if hasattr(scheduler, "_last_lr"):
+                    scheduler._last_lr = [float(lr_val) for lr_val in new_lrs]
+            elif "scheduler_state_dict" in payload:
+                scheduler.load_state_dict(payload["scheduler_state_dict"])
         rng_state = payload.get("rng_state")
         if isinstance(rng_state, dict):
             cpu_rng = rng_state.get("torch_cpu")

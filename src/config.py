@@ -35,7 +35,7 @@ ALLOWED_FP8_GRAD_DTYPES = {"e5m2", "e4m3"}
 ALLOWED_EDGE_QUANT_MODES = {"bitlinear", "1.58bit", "1bit"}
 ALLOWED_MAMBA_BACKENDS = {"pytorch_ssm", "mamba_ssm"}
 ALLOWED_MODEL_BACKENDS = {"hybrid_mamba", "mla"}
-ALLOWED_OPTIMIZERS = {"adamw", "adamw8bit", "adamw_fused"}
+ALLOWED_OPTIMIZERS = {"adamw", "adamw8bit", "adamw_fused", "normuon_int8_sr"}
 ALLOWED_LR_SCHEDULES = {"cosine", "constant"}
 ALLOWED_COMPILE_MODES = {
     "default",
@@ -139,6 +139,9 @@ class MLAConfig:
     qk_rope_head_dim: int
     v_head_dim: int
     num_heads: int
+    value_residual: bool = False
+    value_residual_init_bias: float = -4.0
+    value_residual_gate_scale: float = 12.0
 
 
 @dataclass(frozen=True)
@@ -186,6 +189,9 @@ class CheckpointConfig:
     save_total_limit: int
     resume_from_checkpoint: bool
     cleanup_after_smoke_test: bool = False
+    allow_optimizer_switch: bool = False
+    optimizer_switch_warmup_steps: int = 50
+    allow_new_aux_modules: bool = False
 
 
 @dataclass(frozen=True)
@@ -197,6 +203,17 @@ class ExperimentConfig:
     model: ModelConfig
     training: TrainingConfig
     checkpoint: CheckpointConfig
+
+
+@dataclass(frozen=True)
+class DatasetMixItem:
+    """Single source inside an optional weighted streaming dataset mixture."""
+
+    dataset_name: str
+    dataset_config: str | None
+    split: str
+    text_column: str
+    weight: float
 
 
 @dataclass(frozen=True)
@@ -215,6 +232,7 @@ class DataConfig:
     train_on_context: bool = False
     mask_doc_boundaries: bool = False
     reset_attention_at_eos: bool = False
+    dataset_mix: tuple[DatasetMixItem, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -243,6 +261,9 @@ class TrainLoopConfig:
     compile_mode: str = "default"
     in_backward_step: bool = False
     lomo_per_param_clip: float = 0.35
+    mtp_t2_weight: float = 0.0
+    entity_contrastive_weight: float = 0.0
+    compile_muon_step: bool = True
 
 
 @dataclass(frozen=True)
@@ -435,6 +456,13 @@ def _parse_model(raw: dict[str, Any]) -> ModelConfig:
             raise ConfigValidationError(
                 f"model.mla.qk_rope_head_dim ({qk_rope_head_dim}) must be an even integer >= 2 for RoPE."
             )
+        value_residual = bool(mla_raw.get("value_residual", False))
+        value_residual_init_bias = float(mla_raw.get("value_residual_init_bias", -4.0))
+        value_residual_gate_scale = float(mla_raw.get("value_residual_gate_scale", 12.0))
+        if value_residual and num_layers < 2:
+            raise ConfigValidationError(
+                f"model.mla.value_residual=true requires model.num_layers >= 2, got {num_layers}."
+            )
         mla_cfg = MLAConfig(
             kv_lora_rank=kv_lora_rank,
             q_lora_rank=q_lora_rank,
@@ -442,6 +470,9 @@ def _parse_model(raw: dict[str, Any]) -> ModelConfig:
             qk_rope_head_dim=qk_rope_head_dim,
             v_head_dim=v_head_dim,
             num_heads=mla_num_heads,
+            value_residual=value_residual,
+            value_residual_init_bias=value_residual_init_bias,
+            value_residual_gate_scale=value_residual_gate_scale,
         )
 
     bl_raw = _require(m_raw, "bitlinear", "model")
@@ -687,12 +718,22 @@ def _parse_checkpoint(raw: dict[str, Any], require_cleanup_flag: bool) -> Checkp
         if require_cleanup_flag
         else bool(c_raw.get("cleanup_after_smoke_test", False))
     )
+    allow_optimizer_switch = bool(c_raw.get("allow_optimizer_switch", False))
+    optimizer_switch_warmup_steps = int(c_raw.get("optimizer_switch_warmup_steps", 50))
+    if optimizer_switch_warmup_steps < 0:
+        raise ConfigValidationError(
+            f"Invalid checkpoint.optimizer_switch_warmup_steps={optimizer_switch_warmup_steps}. Must be >= 0."
+        )
+    allow_new_aux_modules = bool(c_raw.get("allow_new_aux_modules", False))
     return CheckpointConfig(
         dir=str(_require(c_raw, "dir", "checkpoint")),
         save_every_steps=int(_require(c_raw, "save_every_steps", "checkpoint")),
         save_total_limit=save_total_limit,
         resume_from_checkpoint=bool(_require(c_raw, "resume_from_checkpoint", "checkpoint")),
         cleanup_after_smoke_test=cleanup_flag,
+        allow_optimizer_switch=allow_optimizer_switch,
+        optimizer_switch_warmup_steps=optimizer_switch_warmup_steps,
+        allow_new_aux_modules=allow_new_aux_modules,
     )
 
 
@@ -718,6 +759,10 @@ def parse_config(raw: dict[str, Any]) -> ExperimentConfig:
     if optimizer not in ALLOWED_OPTIMIZERS:
         raise ConfigValidationError(
             f"Invalid training.optimizer='{optimizer}'. Allowed: {sorted(ALLOWED_OPTIMIZERS)}"
+        )
+    if optimizer == "normuon_int8_sr":
+        raise ConfigValidationError(
+            "training.optimizer='normuon_int8_sr' is only supported in streaming training configs (parse_train_config)."
         )
     if precision.master_dtype == "bf16" and optimizer == "adamw8bit":
         raise ConfigValidationError(
@@ -799,11 +844,51 @@ def parse_train_config(raw: dict[str, Any]) -> TrainExperimentConfig:
             f"data.reset_attention_at_eos=True requires model.backend='mla', got '{model.backend}'."
         )
 
+    default_split = str(_require(d_raw, "split", "data"))
+    default_text_col = str(_require(d_raw, "text_column", "data"))
+    mix_raw = d_raw.get("dataset_mix", None)
+    dataset_mix: tuple[DatasetMixItem, ...] | None = None
+    if mix_raw is not None:
+        if not isinstance(mix_raw, list) or len(mix_raw) == 0:
+            raise ConfigValidationError(
+                "Invalid data.dataset_mix: must be a non-empty list of dataset source mappings."
+            )
+        parsed_items: list[DatasetMixItem] = []
+        total_weight = 0.0
+        for idx, item_raw in enumerate(mix_raw):
+            if not isinstance(item_raw, dict):
+                raise ConfigValidationError(
+                    f"Invalid data.dataset_mix[{idx}]: expected a mapping."
+                )
+            item_name = str(_require(item_raw, "dataset_name", f"data.dataset_mix[{idx}]"))
+            item_cfg_raw = item_raw.get("dataset_config", None)
+            item_cfg = None if item_cfg_raw is None else str(item_cfg_raw)
+            item_split = str(item_raw.get("split", default_split))
+            item_col = str(item_raw.get("text_column", default_text_col))
+            item_w = float(_require(item_raw, "weight", f"data.dataset_mix[{idx}]"))
+            if item_w <= 0.0:
+                raise ConfigValidationError(
+                    f"Invalid data.dataset_mix[{idx}].weight={item_w}: must be > 0.0."
+                )
+            total_weight += item_w
+            parsed_items.append(
+                DatasetMixItem(
+                    dataset_name=item_name,
+                    dataset_config=item_cfg,
+                    split=item_split,
+                    text_column=item_col,
+                    weight=item_w,
+                )
+            )
+        if total_weight <= 0.0:
+            raise ConfigValidationError("data.dataset_mix total weight must be > 0.0.")
+        dataset_mix = tuple(parsed_items)
+
     data = DataConfig(
         dataset_name=str(_require(d_raw, "dataset_name", "data")),
         dataset_config=dataset_config,
-        split=str(_require(d_raw, "split", "data")),
-        text_column=str(_require(d_raw, "text_column", "data")),
+        split=default_split,
+        text_column=default_text_col,
         tokenizer_name=str(_require(d_raw, "tokenizer_name", "data")),
         streaming=True,
         shuffle_buffer_size=int(_require(d_raw, "shuffle_buffer_size", "data")),
@@ -812,6 +897,7 @@ def parse_train_config(raw: dict[str, Any]) -> TrainExperimentConfig:
         train_on_context=train_on_context,
         mask_doc_boundaries=mask_doc_boundaries,
         reset_attention_at_eos=reset_attention_at_eos,
+        dataset_mix=dataset_mix,
     )
 
     if model.backend == "mla":
@@ -912,6 +998,34 @@ def parse_train_config(raw: dict[str, Any]) -> TrainExperimentConfig:
         raise ConfigValidationError(
             f"Invalid training.lomo_per_param_clip={lomo_per_param_clip}. Must be >= 0.0."
         )
+    mtp_t2_weight = float(t_raw.get("mtp_t2_weight", 0.0))
+    if mtp_t2_weight < 0.0:
+        raise ConfigValidationError(
+            f"Invalid training.mtp_t2_weight={mtp_t2_weight}. Must be >= 0.0."
+        )
+    entity_contrastive_weight = float(t_raw.get("entity_contrastive_weight", 0.0))
+    if entity_contrastive_weight < 0.0:
+        raise ConfigValidationError(
+            f"Invalid training.entity_contrastive_weight={entity_contrastive_weight}. Must be >= 0.0."
+        )
+    compile_muon_step = bool(t_raw.get("compile_muon_step", True))
+
+    if optimizer == "normuon_int8_sr":
+        if precision.master_dtype != "bf16":
+            raise ConfigValidationError(
+                "Invalid config: training.optimizer='normuon_int8_sr' requires "
+                f"precision.master_dtype='bf16', got '{precision.master_dtype}'."
+            )
+        if not model.bitlinear.enabled or model.bitlinear.mode not in (
+            "1.58bit",
+            "1bit",
+            "lowrank_bitlinear",
+        ):
+            raise ConfigValidationError(
+                "Invalid config: training.optimizer='normuon_int8_sr' requires "
+                "model.bitlinear.enabled=true and mode in ('1.58bit', '1bit', 'lowrank_bitlinear'), "
+                f"got enabled={model.bitlinear.enabled}, mode='{model.bitlinear.mode}'."
+            )
 
     if precision.master_dtype == "fp8_e4m3":
         if optimizer not in ("adamw", "adamw_fused"):
@@ -996,6 +1110,9 @@ def parse_train_config(raw: dict[str, Any]) -> TrainExperimentConfig:
         compile_mode=compile_mode,
         in_backward_step=in_backward_step,
         lomo_per_param_clip=lomo_per_param_clip,
+        mtp_t2_weight=mtp_t2_weight,
+        entity_contrastive_weight=entity_contrastive_weight,
+        compile_muon_step=compile_muon_step,
     )
 
     checkpoint = _parse_checkpoint(raw, require_cleanup_flag=False)

@@ -15,6 +15,7 @@ from collections import deque
 from collections.abc import Iterable, Iterator
 import itertools
 import queue
+import random
 import threading
 from typing import Any, Protocol
 
@@ -51,12 +52,77 @@ def load_qwen_tokenizer(tokenizer_name: str, expected_min_vocab: int | None = No
     return tokenizer
 
 
+class InterleavedTextStream:
+    """Deterministic, schema-agnostic weighted interleaver over multiple streaming text sources.
+
+    Reads each source's configured ``text_column`` and yields normalized ``{target_text_column: text}``
+    dicts so heterogeneous HuggingFace schemas (e.g. FineWeb-Edu + Cosmopedia-v2) never collide.
+    """
+
+    def __init__(
+        self,
+        sources: list[tuple[Iterable[dict[str, Any]], str, float]],
+        *,
+        seed: int,
+        target_text_column: str = "text",
+    ) -> None:
+        if not sources:
+            raise ValueError("InterleavedTextStream requires at least one source.")
+        weights = [float(w) for _, _, w in sources]
+        if any(w <= 0.0 for w in weights):
+            raise ValueError(f"All dataset_mix weights must be > 0.0, got {weights}.")
+        total_w = sum(weights)
+        self._sources = [(src, col) for src, col, _ in sources]
+        self._probs = [w / total_w for w in weights]
+        self._cum_probs: list[float] = []
+        acc = 0.0
+        for p in self._probs:
+            acc += p
+            self._cum_probs.append(acc)
+        self._cum_probs[-1] = 1.0
+        self._seed = int(seed)
+        self._target_text_column = target_text_column
+
+    def __iter__(self) -> Iterator[dict[str, Any]]:
+        rng = random.Random(self._seed)
+        iters: list[Iterator[dict[str, Any]]] = [iter(src) for src, _ in self._sources]
+        exhausted = [False] * len(iters)
+
+        while not all(exhausted):
+            r = rng.random()
+            chosen = 0
+            for idx, cp in enumerate(self._cum_probs):
+                if r <= cp:
+                    chosen = idx
+                    break
+            if exhausted[chosen]:
+                # Pick first non-exhausted source
+                chosen = next(i for i, done in enumerate(exhausted) if not done)
+            src_obj, col_name = self._sources[chosen]
+            try:
+                rec = next(iters[chosen])
+            except StopIteration:
+                # Re-open source once if it's a multi-epoch iterable; mark exhausted if empty
+                iters[chosen] = iter(src_obj)
+                try:
+                    rec = next(iters[chosen])
+                except StopIteration:
+                    exhausted[chosen] = True
+                    continue
+            if col_name not in rec:
+                raise KeyError(
+                    f"Configured dataset_mix text_column='{col_name}' not found in record keys: "
+                    f"{list(rec.keys())}"
+                )
+            yield {self._target_text_column: rec[col_name]}
+
+
 def open_streaming_text_source(
     data_cfg: DataConfig,
     seed: int,
     skip_docs: int = 0,
 ) -> Iterable[dict[str, Any]]:
-    """Open a HuggingFace dataset strictly in streaming=True mode with optional fast native skip."""
+    """Open one or a weighted mixture of HuggingFace datasets strictly in streaming=True mode."""
     if data_cfg.streaming is not True:
         raise ValueError(
             "HARD RULE VIOLATION: Refusing to load HuggingFace dataset with streaming != True."
@@ -64,7 +130,34 @@ def open_streaming_text_source(
 
     from datasets import load_dataset
 
-    load_kwargs: dict[str, Any] = {
+    if data_cfg.dataset_mix:
+        total_w = sum(item.weight for item in data_cfg.dataset_mix)
+        sources: list[tuple[Iterable[dict[str, Any]], str, float]] = []
+        for idx, item in enumerate(data_cfg.dataset_mix):
+            load_kwargs: dict[str, Any] = {
+                "split": item.split,
+                "streaming": True,
+            }
+            if item.dataset_config is not None:
+                ds_i = load_dataset(item.dataset_name, item.dataset_config, **load_kwargs)
+            else:
+                ds_i = load_dataset(item.dataset_name, **load_kwargs)
+            if data_cfg.shuffle_buffer_size > 0:
+                ds_i = ds_i.shuffle(
+                    seed=seed + idx * 1009, buffer_size=data_cfg.shuffle_buffer_size
+                )
+            if skip_docs > 0:
+                sub_skip = int(round(skip_docs * (item.weight / total_w)))
+                if sub_skip > 0:
+                    ds_i = ds_i.skip(sub_skip)
+            sources.append((ds_i, item.text_column, item.weight))
+        return InterleavedTextStream(
+            sources,
+            seed=seed,
+            target_text_column=data_cfg.text_column,
+        )
+
+    load_kwargs = {
         "split": data_cfg.split,
         "streaming": True,
     }

@@ -322,6 +322,9 @@ class HybridTransformerBlock(nn.Module):
                     skip_input_norm=skip_input_norm,
                 ),
                 skip_redundant_double_norm=cfg.bitlinear.skip_redundant_double_norm,
+                value_residual_gate=(cfg.mla.value_residual and layer_idx > 0),
+                value_residual_init_bias=cfg.mla.value_residual_init_bias,
+                value_residual_gate_scale=cfg.mla.value_residual_gate_scale,
             )
         else:
             self.attn = GroupedQueryAttention(cfg, mode_override=block_mode_override)
@@ -350,16 +353,41 @@ class HybridTransformerBlock(nn.Module):
         mem_len: int,
         engram_indices: torch.Tensor | None = None,
         attn_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        c_kv_0: torch.Tensor | None = None,
+        return_c_kv: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        c_kv_out: torch.Tensor | None = None
         if self.is_mla:
-            attn_out, _ = self.attn(
-                self.input_norm(x),
-                cos,
-                sin,
-                past_kv=None,
-                use_cache=False,
-                attn_mask=attn_mask,
-            )
+            if return_c_kv:
+                attn_out, _, c_kv_out = self.attn(
+                    self.input_norm(x),
+                    cos,
+                    sin,
+                    past_kv=None,
+                    use_cache=False,
+                    attn_mask=attn_mask,
+                    c_kv_0=c_kv_0,
+                    return_c_kv=True,
+                )
+            elif c_kv_0 is not None:
+                attn_out, _ = self.attn(
+                    self.input_norm(x),
+                    cos,
+                    sin,
+                    past_kv=None,
+                    use_cache=False,
+                    attn_mask=attn_mask,
+                    c_kv_0=c_kv_0,
+                )
+            else:
+                attn_out, _ = self.attn(
+                    self.input_norm(x),
+                    cos,
+                    sin,
+                    past_kv=None,
+                    use_cache=False,
+                    attn_mask=attn_mask,
+                )
             x = x + attn_out
         else:
             x = x + self.attn(self.input_norm(x), cos, sin)
@@ -376,6 +404,9 @@ class HybridTransformerBlock(nn.Module):
                 x = x + self.engram(x, input_ids, precomputed_indices=engram_indices)
 
         x = x + self.mlp(self.post_attn_norm(x))
+        if return_c_kv:
+            assert c_kv_out is not None
+            return x, c_kv_out
         return x
 
     def forward_cached(
@@ -386,13 +417,34 @@ class HybridTransformerBlock(nn.Module):
         full_input_ids: torch.Tensor,
         past_kv: MLAKVCache | None,
         past_engram_conv: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, MLAKVCache, torch.Tensor | None]:
+        c_kv_0: torch.Tensor | None = None,
+        return_c_kv: bool = False,
+    ) -> (
+        tuple[torch.Tensor, MLAKVCache, torch.Tensor | None]
+        | tuple[torch.Tensor, MLAKVCache, torch.Tensor | None, torch.Tensor]
+    ):
         """Incremental MLA forward storing ONLY compressed (c_kv, k_rope) + Engram conv tail."""
         if not self.is_mla:
             raise RuntimeError("forward_cached is only supported for backend='mla' blocks.")
-        attn_out, present_kv = self.attn(
-            self.input_norm(x), cos, sin, past_kv=past_kv, use_cache=True
-        )
+        c_kv_out: torch.Tensor | None = None
+        if return_c_kv:
+            attn_out, present_kv, c_kv_out = self.attn(
+                self.input_norm(x),
+                cos,
+                sin,
+                past_kv=past_kv,
+                use_cache=True,
+                c_kv_0=c_kv_0,
+                return_c_kv=True,
+            )
+        elif c_kv_0 is not None:
+            attn_out, present_kv = self.attn(
+                self.input_norm(x), cos, sin, past_kv=past_kv, use_cache=True, c_kv_0=c_kv_0
+            )
+        else:
+            attn_out, present_kv = self.attn(
+                self.input_norm(x), cos, sin, past_kv=past_kv, use_cache=True
+            )
         assert present_kv is not None
         x = x + attn_out
 
@@ -404,6 +456,9 @@ class HybridTransformerBlock(nn.Module):
             x = x + eng_delta
 
         x = x + self.mlp(self.post_attn_norm(x))
+        if return_c_kv:
+            assert c_kv_out is not None
+            return x, present_kv, new_engram_conv, c_kv_out
         return x, present_kv, new_engram_conv
 
 
@@ -1015,6 +1070,7 @@ class DummyQwenHybridModel(nn.Module):
         ignore_index: int = -100,
         return_logits: bool | None = None,
         attn_mask: torch.Tensor | None = None,
+        return_aux_hidden: bool = False,
     ) -> dict[str, torch.Tensor]:
         """Forward pass returning optional logits, optional next-token CE loss, and optional aux loss."""
         if self.cfg.backend == "mla":
@@ -1072,10 +1128,85 @@ class DummyQwenHybridModel(nn.Module):
                 compute_dtype=cache_dtype, enable_compiled_cache=use_regional
             )
 
+        use_value_res = (
+            self.cfg.backend == "mla"
+            and self.cfg.mla is not None
+            and self.cfg.mla.value_residual
+            and len(self.layers) >= 2
+        )
+        c_kv_0: torch.Tensor | None = None
         for idx, layer in enumerate(self.layers):
             use_ckpt = ckpt_enabled_global and (
                 self._ckpt_layer_indices is None or idx in self._ckpt_layer_indices
             )
+            if use_value_res:
+                if idx == 0:
+                    if use_ckpt:
+                        hidden, c_kv_0 = ckpt_utils.checkpoint(  # type: ignore[misc]
+                            lambda _x, _c, _s, _ids, _ml, _ei, _am: layer(
+                                _x,
+                                _c,
+                                _s,
+                                input_ids=_ids,
+                                mem_len=_ml,
+                                engram_indices=_ei,
+                                attn_mask=_am,
+                                return_c_kv=True,
+                            ),
+                            hidden,
+                            cos,
+                            sin,
+                            block_input_ids,
+                            block_mem_len,
+                            engram_indices,
+                            attn_mask,
+                            use_reentrant=False,
+                        )
+                    else:
+                        hidden, c_kv_0 = layer(  # type: ignore[misc]
+                            hidden,
+                            cos,
+                            sin,
+                            input_ids=block_input_ids,
+                            mem_len=block_mem_len,
+                            engram_indices=engram_indices,
+                            attn_mask=attn_mask,
+                            return_c_kv=True,
+                        )
+                elif use_ckpt:
+                    hidden = ckpt_utils.checkpoint(  # type: ignore[assignment]
+                        lambda _x, _c, _s, _ids, _ml, _ei, _am, _ck0: layer(
+                            _x,
+                            _c,
+                            _s,
+                            input_ids=_ids,
+                            mem_len=_ml,
+                            engram_indices=_ei,
+                            attn_mask=_am,
+                            c_kv_0=_ck0,
+                        ),
+                        hidden,
+                        cos,
+                        sin,
+                        block_input_ids,
+                        block_mem_len,
+                        engram_indices,
+                        attn_mask,
+                        c_kv_0,
+                        use_reentrant=False,
+                    )
+                else:
+                    hidden = layer(
+                        hidden,
+                        cos,
+                        sin,
+                        input_ids=block_input_ids,
+                        mem_len=block_mem_len,
+                        engram_indices=engram_indices,
+                        attn_mask=attn_mask,
+                        c_kv_0=c_kv_0,
+                    )
+                continue
             if use_regional:
                 if use_ckpt:
                     assert self._compiled_ckpt_block is not None
@@ -1140,11 +1271,16 @@ class DummyQwenHybridModel(nn.Module):
 
         hidden = self.norm(hidden)
         # Window masking: strip Mamba memory prefix or MLA context prefix so loss aligns 1:1 with target input_ids
-        target_hidden = hidden[:, prefix_len:, :] if prefix_len > 0 else hidden
+        target_norm_hidden = hidden[:, prefix_len:, :] if prefix_len > 0 else hidden
         if self.embed_out_proj is not None:
-            target_hidden = self.embed_out_proj(target_hidden)
+            target_hidden = self.embed_out_proj(target_norm_hidden)
+        else:
+            target_hidden = target_norm_hidden
 
         out: dict[str, torch.Tensor] = {}
+        if return_aux_hidden:
+            out["norm_hidden"] = target_norm_hidden
+            out["bottleneck_hidden"] = target_hidden
         aux_loss = self.collect_auxiliary_loss()
         if aux_loss is not None:
             out["aux_loss"] = aux_loss
@@ -1235,17 +1371,44 @@ class DummyQwenHybridModel(nn.Module):
         hidden = self._embed_ids(step_input_ids)
         cos, sin = self.rotary(total_len, dtype=hidden.dtype)
 
+        use_value_res = (
+            self.cfg.mla is not None
+            and self.cfg.mla.value_residual
+            and len(self.layers) >= 2
+        )
+        c_kv_0: torch.Tensor | None = None
         new_kvs: list[MLAKVCache] = []
         new_engrams: list[torch.Tensor | None] = []
         for idx, layer in enumerate(self.layers):
-            hidden, present_kv, new_eng = layer.forward_cached(
-                hidden,
-                cos,
-                sin,
-                full_input_ids=full_input_ids,
-                past_kv=past_kvs[idx],
-                past_engram_conv=past_engrams[idx],
-            )
+            if use_value_res and idx == 0:
+                hidden, present_kv, new_eng, c_kv_0 = layer.forward_cached(  # type: ignore[misc]
+                    hidden,
+                    cos,
+                    sin,
+                    full_input_ids=full_input_ids,
+                    past_kv=past_kvs[idx],
+                    past_engram_conv=past_engrams[idx],
+                    return_c_kv=True,
+                )
+            elif use_value_res:
+                hidden, present_kv, new_eng = layer.forward_cached(  # type: ignore[misc]
+                    hidden,
+                    cos,
+                    sin,
+                    full_input_ids=full_input_ids,
+                    past_kv=past_kvs[idx],
+                    past_engram_conv=past_engrams[idx],
+                    c_kv_0=c_kv_0,
+                )
+            else:
+                hidden, present_kv, new_eng = layer.forward_cached(  # type: ignore[misc]
+                    hidden,
+                    cos,
+                    sin,
+                    full_input_ids=full_input_ids,
+                    past_kv=past_kvs[idx],
+                    past_engram_conv=past_engrams[idx],
+                )
             new_kvs.append(present_kv)
             new_engrams.append(new_eng)
 

@@ -39,6 +39,11 @@ from src.model.dummy_model import (
     QUANTIZED_LINEAR_PROJ_NAMES,
     build_mla_context_primer_ids,
 )
+from src.training.aux_losses import (
+    LightweightMTPHead,
+    compute_entity_contrastive_nce_loss,
+    compute_mtp_t2_loss,
+)
 from src.training.checkpoint import CheckpointManager, unwrap_model
 from src.training.low_precision_optim import BF16MasterAdamW, estimate_static_bytes_per_param
 from src.training.low_vram_modes import (
@@ -52,6 +57,11 @@ from src.training.metrics import (
     StepMetrics,
     build_precision_tag,
     build_timestamped_run_id,
+)
+from src.training.normuon_optim import (
+    NorMuonInt8SR,
+    estimate_hybrid_muon_bytes_per_param,
+    partition_muon_parameters,
 )
 
 
@@ -88,10 +98,41 @@ def _build_optimizer(
     cfg: TrainExperimentConfig,
     *,
     device: torch.device | None = None,
+    extra_adamw_params: list[nn.Parameter] | None = None,
 ) -> torch.optim.Optimizer:
     opt_name = cfg.training.optimizer
     in_backward_step = bool(getattr(cfg.training, "in_backward_step", False))
     lomo_per_param_clip = float(getattr(cfg.training, "lomo_per_param_clip", 0.35))
+
+    if opt_name == "normuon_int8_sr":
+        if cfg.precision.master_dtype != "bf16":
+            raise RuntimeError(
+                f"NorMuonInt8SR requires BF16 master weights, got '{cfg.precision.master_dtype}'."
+            )
+        muon_params, adamw_params = partition_muon_parameters(
+            model, extra_adamw_params=extra_adamw_params
+        )
+        return NorMuonInt8SR(
+            muon_params,
+            adamw_params,
+            lr=cfg.training.learning_rate,
+            weight_decay=cfg.training.weight_decay,
+            betas=cfg.training.betas,
+            stochastic_rounding=cfg.precision.stochastic_rounding,
+            momentum_dtype="int8",
+            momentum_block_size=cfg.precision.optimizer_state_block_size,
+            momentum_stochastic_rounding=cfg.precision.optimizer_state_stochastic_rounding,
+            normuon=True,
+            adamw_state_dtype=cfg.precision.optimizer_state_dtype,  # type: ignore[arg-type]
+            adamw_state_block_size=cfg.precision.optimizer_state_block_size,
+            adamw_state_stochastic_rounding=cfg.precision.optimizer_state_stochastic_rounding,
+            adamw_compile_step=cfg.training.torch_compile,
+            fast_muon_step=True,
+            compile_muon_step=cfg.training.compile_muon_step,
+            sr_seed=None,
+        )
+
+    all_params = list(model.parameters()) + (list(extra_adamw_params) if extra_adamw_params else [])
 
     if cfg.precision.master_dtype == "fp8_e4m3":
         if opt_name not in ("adamw", "adamw_fused"):
@@ -139,7 +180,7 @@ def _build_optimizer(
                 f"BF16 master weights require optimizer 'adamw' or 'adamw_fused', got '{opt_name}'."
             )
         return BF16MasterAdamW(
-            model.parameters(),
+            all_params,
             lr=cfg.training.learning_rate,
             betas=cfg.training.betas,
             weight_decay=cfg.training.weight_decay,
@@ -152,20 +193,20 @@ def _build_optimizer(
 
     if opt_name == "adamw":
         return torch.optim.AdamW(
-            model.parameters(),
+            all_params,
             lr=cfg.training.learning_rate,
             betas=cfg.training.betas,
             weight_decay=cfg.training.weight_decay,
         )
     if opt_name == "adamw_fused":
-        first_param = next(model.parameters(), None)
+        first_param = next(iter(all_params), None)
         if first_param is None or not first_param.is_cuda:
             raise RuntimeError(
                 "Config requested training.optimizer='adamw_fused', which requires CUDA tensors. "
                 "Refusing silent fallback per AGENTS.md."
             )
         return torch.optim.AdamW(
-            model.parameters(),
+            all_params,
             lr=cfg.training.learning_rate,
             betas=cfg.training.betas,
             weight_decay=cfg.training.weight_decay,
@@ -180,7 +221,7 @@ def _build_optimizer(
                 "installed in this environment. Refusing silent fallback per AGENTS.md."
             ) from exc
         return bnb.optim.AdamW8bit(
-            model.parameters(),
+            all_params,
             lr=cfg.training.learning_rate,
             betas=cfg.training.betas,
             weight_decay=cfg.training.weight_decay,
@@ -225,6 +266,7 @@ def _check_and_clip_grads(
     compute_module_breakdown: bool = False,
     extra_scalars: list[torch.Tensor] | None = None,
     extra_sq_norm: float = 0.0,
+    extra_named_params: list[tuple[str, nn.Parameter]] | None = None,
 ) -> dict[str, Any]:
     """Fused 1-sync gradient finiteness check, norm measurement, extra scalar readout, and clipping.
 
@@ -240,10 +282,19 @@ def _check_and_clip_grads(
             if param.requires_grad and param.grad is not None:
                 names.append(name)
                 grads.append(param.grad)
+        if extra_named_params:
+            for name, param in extra_named_params:
+                if param.requires_grad and param.grad is not None:
+                    names.append(name)
+                    grads.append(param.grad)
     else:
         for param in model.parameters():
             if param.requires_grad and param.grad is not None:
                 grads.append(param.grad)
+        if extra_named_params:
+            for _name, param in extra_named_params:
+                if param.requires_grad and param.grad is not None:
+                    grads.append(param.grad)
 
     if not grads:
         if extra_scalars:
@@ -309,6 +360,14 @@ def _check_and_clip_grads(
             for name, param in model.named_parameters()
             if param.requires_grad and param.grad is not None and not torch.isfinite(param.grad).all()
         ]
+        if extra_named_params:
+            bad.extend(
+                name
+                for name, param in extra_named_params
+                if param.requires_grad
+                and param.grad is not None
+                and not torch.isfinite(param.grad).all()
+            )
         raise RuntimeError(
             f"Non-finite (NaN/Inf) gradients detected in {len(bad)} layers: {bad[:10]}. "
             "Aborting without modifying config per AGENTS.md."
@@ -390,13 +449,38 @@ def train_streaming(
         cfg.training.use_chunked_cross_entropy,
         chunk_size=cfg.training.chunked_ce_chunk_size,
     )
+    mtp_head: LightweightMTPHead | None = None
+    aux_modules: dict[str, nn.Module] = {}
+    extra_named_params: list[tuple[str, nn.Parameter]] = []
+    if cfg.training.mtp_t2_weight > 0.0:
+        mtp_head = LightweightMTPHead(
+            hidden_size=cfg.model.hidden_size, rms_norm_eps=cfg.model.rms_norm_eps
+        ).to(device=device)
+        if expected_master != torch.float32:
+            for param in mtp_head.parameters():
+                param.data = param.data.to(dtype=expected_master)
+        aux_modules["mtp_t2_head"] = mtp_head
+        extra_named_params.extend(
+            (f"mtp_t2_head.{n}", p) for n, p in mtp_head.named_parameters()
+        )
+
     for name, param in raw_model.named_parameters():
         if param.dtype != expected_master:
             raise AssertionError(
                 f"Master weight dtype violation on '{name}': {param.dtype} != {expected_master}"
             )
+    for name, param in extra_named_params:
+        if param.dtype != expected_master:
+            raise AssertionError(
+                f"Master weight dtype violation on '{name}': {param.dtype} != {expected_master}"
+            )
 
-    optimizer = _build_optimizer(raw_model, cfg, device=device)
+    optimizer = _build_optimizer(
+        raw_model,
+        cfg,
+        device=device,
+        extra_adamw_params=[p for _, p in extra_named_params] if extra_named_params else None,
+    )
     if isinstance(optimizer, FP8E4M3MasterEngine):
         optimizer.verify_fp8_invariants()
     scheduler = _build_scheduler(optimizer, cfg)
@@ -410,6 +494,7 @@ def train_streaming(
     windows_consumed = 0
     docs_consumed = 0
     resumed_log_run_id: str | None = None
+    optimizer_switched_on_resume = False
 
     if cfg.checkpoint.resume_from_checkpoint:
         latest = ckpt_mgr.latest_checkpoint()
@@ -423,8 +508,12 @@ def train_streaming(
                 scheduler=scheduler,
                 checkpoint_path=latest,
                 map_location=load_map_location,
+                aux_modules=aux_modules if aux_modules else None,
+                allow_optimizer_switch=cfg.checkpoint.allow_optimizer_switch,
+                allow_new_aux_modules=cfg.checkpoint.allow_new_aux_modules,
             )
             start_step = int(payload["step"])
+            optimizer_switched_on_resume = bool(payload.get("_optimizer_switched", False))
             extra = payload.get("extra_state", {})
             total_tokens_seen = int(extra.get("total_tokens_seen", 0))
             windows_consumed = int(extra.get("windows_consumed", 0))
@@ -432,9 +521,15 @@ def train_streaming(
             if extra.get("log_run_id"):
                 resumed_log_run_id = str(extra["log_run_id"])
             if verbose:
+                switch_msg = (
+                    f" | OPT_SWITCH=True (fresh momentum + "
+                    f"{cfg.checkpoint.optimizer_switch_warmup_steps}-step LR micro-ramp)"
+                    if optimizer_switched_on_resume
+                    else ""
+                )
                 print(
                     f"[Resume] Loaded checkpoint {latest} (step={start_step}, "
-                    f"tokens_seen={total_tokens_seen:,}, docs_consumed={docs_consumed:,})"
+                    f"tokens_seen={total_tokens_seen:,}, docs_consumed={docs_consumed:,}){switch_msg}"
                 )
         elif verbose:
             print(f"[Resume] No checkpoint found in {cfg.checkpoint.dir}; starting fresh at step 0.")
@@ -590,14 +685,38 @@ def train_streaming(
             f"| GradCkpt={cfg.training.gradient_checkpointing} "
             f"| Engram={'ON' if cfg.model.engram.enabled else 'OFF'}"
         )
-        static_bpp = estimate_static_bytes_per_param(
-            master_dtype=cfg.precision.master_dtype,
-            optimizer=cfg.training.optimizer,
-            optimizer_state_dtype=cfg.precision.optimizer_state_dtype,
-            optimizer_state_block_size=cfg.precision.optimizer_state_block_size,
-            in_backward_step=cfg.training.in_backward_step,
-        )
-        if isinstance(optimizer, FP8E4M3MasterEngine):
+        if isinstance(optimizer, NorMuonInt8SR):
+            muon_bpp_info = estimate_hybrid_muon_bytes_per_param(
+                raw_model,
+                momentum_dtype="int8",
+                normuon=True,
+                adamw_state_dtype=cfg.precision.optimizer_state_dtype,
+                block_size=cfg.precision.optimizer_state_block_size,
+                extra_adamw_params=[p for _, p in extra_named_params] if extra_named_params else None,
+            )
+            static_bpp = muon_bpp_info["overall_bytes_per_param"]
+        else:
+            static_bpp = estimate_static_bytes_per_param(
+                master_dtype=cfg.precision.master_dtype,
+                optimizer=cfg.training.optimizer,
+                optimizer_state_dtype=cfg.precision.optimizer_state_dtype,
+                optimizer_state_block_size=cfg.precision.optimizer_state_block_size,
+                in_backward_step=cfg.training.in_backward_step,
+            )
+        if isinstance(optimizer, NorMuonInt8SR):
+            opt_label = (
+                f"NorMuonInt8SR(sr={cfg.precision.stochastic_rounding}, "
+                f"state={cfg.precision.optimizer_state_dtype}+mSR, bs={cfg.precision.optimizer_state_block_size}, "
+                f"fast=True, compile_muon={optimizer.compile_muon_step_active}"
+                + (
+                    f"[{optimizer.compile_muon_step_fallback_reason}]"
+                    if not optimizer.compile_muon_step_active
+                    and optimizer.compile_muon_step_fallback_reason
+                    else ""
+                )
+                + ")"
+            )
+        elif isinstance(optimizer, FP8E4M3MasterEngine):
             opt_label = (
                 f"FP8E4M3MasterEngine(sr=True, state=int4+mSR, bs={cfg.precision.optimizer_state_block_size}, "
                 f"lomo={cfg.training.in_backward_step})"
@@ -655,7 +774,10 @@ def train_streaming(
             f"grad={cfg.model.bitlinear.fp8_grad_dtype}, "
             f"fast_accum={cfg.model.bitlinear.fp8_fast_accum}, "
             f"hw_ready={supports_fp8_matmul(device)}) | "
-            f"MatmulPrec={torch.get_float32_matmul_precision()}"
+            f"MatmulPrec={torch.get_float32_matmul_precision()} | "
+            f"MTP_t2={cfg.training.mtp_t2_weight} | "
+            f"EntityNCE={cfg.training.entity_contrastive_weight} | "
+            f"ValueRes={cfg.model.mla.value_residual if cfg.model.mla is not None else False}"
         )
         if device.type == "cuda":
             cinfo = cuda_kernels_cache_info()
@@ -664,8 +786,18 @@ def train_streaming(
                     f"[CudaCache] arch={cinfo.get('arch_tag')} | hit={cinfo.get('cache_hit')} | "
                     f"load_ms={cinfo.get('load_time_ms')} | dir={cinfo.get('cache_dir')}"
                 )
+        if cfg.data.dataset_mix:
+            total_mix_w = sum(it.weight for it in cfg.data.dataset_mix)
+            mix_desc = " + ".join(
+                f"{100.0 * it.weight / total_mix_w:.0f}% {it.dataset_name}"
+                + (f"({it.dataset_config})" if it.dataset_config else "")
+                for it in cfg.data.dataset_mix
+            )
+            dataset_label = f"MIX[{mix_desc}]"
+        else:
+            dataset_label = cfg.data.dataset_name
         print(
-            f"[Data] Dataset={cfg.data.dataset_name} (streaming={cfg.data.streaming}) | "
+            f"[Data] Dataset={dataset_label} (streaming={cfg.data.streaming}) | "
             f"Tokenizer={cfg.data.tokenizer_name} | window={cfg.data.context_len}+{cfg.data.target_len} | "
             f"train_on_context={cfg.data.train_on_context} | "
             f"mask_doc_boundaries={cfg.data.mask_doc_boundaries} | "
@@ -696,10 +828,17 @@ def train_streaming(
         for param in raw_model.parameters():
             if param.requires_grad and param.grad is None:
                 param.grad = torch.zeros_like(param)
+        for _name, param in extra_named_params:
+            if param.requires_grad and param.grad is None:
+                param.grad = torch.zeros_like(param)
 
     cache_compute_dtype = autocast_dtype if use_amp else expected_master
+    need_aux_hidden = (mtp_head is not None) or (cfg.training.entity_contrastive_weight > 0.0)
+    switch_ramp_steps = int(cfg.checkpoint.optimizer_switch_warmup_steps)
 
     model.train()
+    if mtp_head is not None:
+        mtp_head.train()
     try:
         for step in range(start_step + 1, effective_end_step + 1):
             t0 = time.perf_counter()
@@ -750,7 +889,10 @@ def train_streaming(
                             labels=full_labels,
                             return_logits=False,
                             attn_mask=doc_mask,
+                            return_aux_hidden=need_aux_hidden,
                         )
+                        aux_input_ids = full_ids
+                        aux_labels = full_labels
                 else:
                     context_ids, target_ids = stream.next_batch(device)
                     with amp_ctx:
@@ -764,9 +906,33 @@ def train_streaming(
                             context_ids=use_ctx,
                             labels=target_ids,
                             return_logits=False,
+                            return_aux_hidden=need_aux_hidden,
                         )
+                        aux_input_ids = target_ids
+                        aux_labels = target_ids
                 raw_loss = out["loss"]
                 aux_loss = out.get("aux_loss")
+
+                if need_aux_hidden:
+                    with amp_ctx:
+                        if cfg.training.entity_contrastive_weight > 0.0:
+                            nce_term = compute_entity_contrastive_nce_loss(
+                                out["bottleneck_hidden"],
+                                aux_labels,
+                                raw_model.lm_head.weight,
+                                step=step,
+                                lambda_nce=cfg.training.entity_contrastive_weight,
+                            )
+                            aux_loss = nce_term if aux_loss is None else aux_loss + nce_term
+                        if mtp_head is not None and cfg.training.mtp_t2_weight > 0.0:
+                            mtp_term = cfg.training.mtp_t2_weight * compute_mtp_t2_loss(
+                                raw_model,
+                                mtp_head,
+                                out["norm_hidden"],
+                                aux_input_ids,
+                                aux_labels,
+                            )
+                            aux_loss = mtp_term if aux_loss is None else aux_loss + mtp_term
 
                 total_loss = raw_loss + aux_loss if aux_loss is not None else raw_loss
                 scaled_loss = total_loss * inv_accum
@@ -838,6 +1004,7 @@ def train_streaming(
                         compute_module_breakdown=is_log_step,
                         extra_scalars=scalars_to_sync,
                         extra_sq_norm=cpu_eng_sq,
+                        extra_named_params=extra_named_params if extra_named_params else None,
                     )
                 if cpu_eng_sq > 0.0 and is_log_step:
                     grad_norms["engram"] = math.sqrt(grad_norms["engram"] ** 2 + cpu_eng_sq)
@@ -856,7 +1023,25 @@ def train_streaming(
                             f"Non-finite auxiliary loss ({accum_aux_loss}) at step {step}. "
                             "Aborting without modifying config per AGENTS.md."
                         )
+
+                # Smooth post-switch LR micro-ramp (0.1 -> 1.0 of scheduled LR) without mutating scheduler
+                steps_since_resume = step - start_step
+                saved_group_lrs: list[float] | None = None
+                if (
+                    optimizer_switched_on_resume
+                    and switch_ramp_steps > 0
+                    and steps_since_resume <= switch_ramp_steps
+                ):
+                    ramp_mult = 0.1 + 0.9 * (float(steps_since_resume) / float(switch_ramp_steps))
+                    saved_group_lrs = [float(g["lr"]) for g in optimizer.param_groups]
+                    for g, orig_lr in zip(optimizer.param_groups, saved_group_lrs):
+                        g["lr"] = orig_lr * ramp_mult
+                    current_lr = float(optimizer.param_groups[0]["lr"])
+
                 optimizer.step()
+                if saved_group_lrs is not None:
+                    for g, orig_lr in zip(optimizer.param_groups, saved_group_lrs):
+                        g["lr"] = orig_lr
                 if prepared_engrams:
                     clip_coef = float(grad_norms.get("clip_coef", 1.0))
                     for eng, prep in prepared_engrams:
@@ -872,6 +1057,11 @@ def train_streaming(
 
             # Verify master-weight dtype invariant after optimizer update
             for name, param in raw_model.named_parameters():
+                if param.dtype != expected_master:
+                    raise AssertionError(
+                        f"Post-step master weight dtype drift on '{name}': {param.dtype} != {expected_master}"
+                    )
+            for name, param in extra_named_params:
                 if param.dtype != expected_master:
                     raise AssertionError(
                         f"Post-step master weight dtype drift on '{name}': {param.dtype} != {expected_master}"
@@ -953,6 +1143,7 @@ def train_streaming(
                     model=model,
                     optimizer=optimizer,
                     scheduler=scheduler,
+                    aux_modules=aux_modules if aux_modules else None,
                     extra_state={
                         "loss": accum_loss,
                         "total_tokens_seen": total_tokens_seen,
