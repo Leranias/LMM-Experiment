@@ -106,6 +106,9 @@ class BitLinearConfig:
     fp8_fast_accum: bool = False
 
 
+ALLOWED_ENGRAM_MODES = {"standard", "hadamard_int4_ste"}
+
+
 @dataclass(frozen=True)
 class EngramConfig:
     enabled: bool
@@ -116,6 +119,10 @@ class EngramConfig:
     head_dim: int
     conv_kernel_size: int
     offload_to_cpu: bool = False
+    mode: str = "standard"
+    prime_u: int = 7281
+    prime_v: int = 7282
+    product_gain: float = 12.5
 
 
 @dataclass(frozen=True)
@@ -127,6 +134,21 @@ class MambaAdapterConfig:
     d_conv: int
     expand: int
     num_memory_tokens: int
+
+
+@dataclass(frozen=True)
+class HyperloopConfig:
+    """Opt-in v3 Hyperloop (Prelude + Shared Core x K Loops + Adaptive MoD + mHC + Coda)."""
+
+    enabled: bool = False
+    prelude_layers: int = 1
+    core_layers: int = 4
+    coda_layers: int = 1
+    num_loops: int = 3
+    adaptive_mod: bool = True
+    mod_loop_caps: tuple[float, ...] = (0.50, 0.25)
+    mod_router_aux_weight: float = 0.01
+    mhc_sinkhorn_iters: int = 4
 
 
 @dataclass(frozen=True)
@@ -142,6 +164,7 @@ class MLAConfig:
     value_residual: bool = False
     value_residual_init_bias: float = -4.0
     value_residual_gate_scale: float = 12.0
+    hyperloop: HyperloopConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -262,6 +285,8 @@ class TrainLoopConfig:
     in_backward_step: bool = False
     lomo_per_param_clip: float = 0.35
     mtp_t2_weight: float = 0.0
+    mtp_t2_keep_frac: float = 1.0
+    mtp_t2_stride: int = 4
     entity_contrastive_weight: float = 0.0
     compile_muon_step: bool = True
 
@@ -463,6 +488,59 @@ def _parse_model(raw: dict[str, Any]) -> ModelConfig:
             raise ConfigValidationError(
                 f"model.mla.value_residual=true requires model.num_layers >= 2, got {num_layers}."
             )
+        hl_cfg: HyperloopConfig | None = None
+        hl_raw = mla_raw.get("hyperloop", None)
+        if hl_raw is not None:
+            if not isinstance(hl_raw, dict):
+                raise ConfigValidationError("model.mla.hyperloop must be a YAML mapping.")
+            hl_enabled = bool(hl_raw.get("enabled", False))
+            hl_pre = int(hl_raw.get("prelude_layers", 1))
+            hl_core = int(hl_raw.get("core_layers", max(1, num_layers - 2)))
+            hl_coda = int(hl_raw.get("coda_layers", 1))
+            hl_loops = int(hl_raw.get("num_loops", 3))
+            hl_mod = bool(hl_raw.get("adaptive_mod", True))
+            raw_caps = hl_raw.get("mod_loop_caps", [0.50, 0.25])
+            hl_caps = tuple(float(c) for c in raw_caps)
+            hl_aux_w = float(hl_raw.get("mod_router_aux_weight", 0.01))
+            hl_sink = int(hl_raw.get("mhc_sinkhorn_iters", 4))
+            if hl_enabled:
+                if hl_pre < 0 or hl_core < 1 or hl_coda < 0:
+                    raise ConfigValidationError(
+                        "Invalid model.mla.hyperloop layer counts (prelude>=0, core>=1, coda>=0)."
+                    )
+                if hl_pre + hl_core + hl_coda != num_layers:
+                    raise ConfigValidationError(
+                        f"model.mla.hyperloop prelude({hl_pre})+core({hl_core})+coda({hl_coda}) "
+                        f"must equal model.num_layers ({num_layers})."
+                    )
+                if hl_loops < 2:
+                    raise ConfigValidationError(
+                        f"model.mla.hyperloop.num_loops ({hl_loops}) must be >= 2."
+                    )
+                if hl_mod and len(hl_caps) != hl_loops - 1:
+                    raise ConfigValidationError(
+                        f"model.mla.hyperloop.mod_loop_caps length ({len(hl_caps)}) must equal "
+                        f"num_loops - 1 ({hl_loops - 1}) when adaptive_mod=true."
+                    )
+                if any(not (0.0 < c <= 1.0) for c in hl_caps):
+                    raise ConfigValidationError(
+                        f"model.mla.hyperloop.mod_loop_caps values must be in (0.0, 1.0], got {hl_caps}."
+                    )
+                if value_residual:
+                    raise ConfigValidationError(
+                        "model.mla.hyperloop.enabled=true cannot be combined with model.mla.value_residual=true."
+                    )
+            hl_cfg = HyperloopConfig(
+                enabled=hl_enabled,
+                prelude_layers=hl_pre,
+                core_layers=hl_core,
+                coda_layers=hl_coda,
+                num_loops=hl_loops,
+                adaptive_mod=hl_mod,
+                mod_loop_caps=hl_caps,
+                mod_router_aux_weight=hl_aux_w,
+                mhc_sinkhorn_iters=hl_sink,
+            )
         mla_cfg = MLAConfig(
             kv_lora_rank=kv_lora_rank,
             q_lora_rank=q_lora_rank,
@@ -473,6 +551,7 @@ def _parse_model(raw: dict[str, Any]) -> ModelConfig:
             value_residual=value_residual,
             value_residual_init_bias=value_residual_init_bias,
             value_residual_gate_scale=value_residual_gate_scale,
+            hyperloop=hl_cfg,
         )
 
     bl_raw = _require(m_raw, "bitlinear", "model")
@@ -635,6 +714,27 @@ def _parse_model(raw: dict[str, Any]) -> ModelConfig:
         raise ConfigValidationError("model.engram.ngram_orders must contain positive integers >= 1.")
     engram_enabled = bool(_require(eg_raw, "enabled", "model.engram"))
     engram_offload_to_cpu = bool(eg_raw.get("offload_to_cpu", False))
+    engram_mode = str(eg_raw.get("mode", "standard"))
+    if engram_mode not in ALLOWED_ENGRAM_MODES:
+        raise ConfigValidationError(
+            f"Invalid model.engram.mode='{engram_mode}'. Allowed: {sorted(ALLOWED_ENGRAM_MODES)}"
+        )
+    engram_prime_u = int(eg_raw.get("prime_u", 7281))
+    engram_prime_v = int(eg_raw.get("prime_v", 7282))
+    engram_product_gain = float(eg_raw.get("product_gain", 12.5))
+    if engram_mode == "hadamard_int4_ste":
+        import math as _math
+
+        if engram_prime_u < 16 or engram_prime_v < 16 or _math.gcd(engram_prime_u, engram_prime_v) != 1:
+            raise ConfigValidationError(
+                f"model.engram.mode='hadamard_int4_ste' requires coprime prime_u, prime_v >= 16, "
+                f"got ({engram_prime_u}, {engram_prime_v})."
+            )
+        if engram_offload_to_cpu:
+            raise ConfigValidationError(
+                "Invalid config: model.engram.mode='hadamard_int4_ste' cannot be combined with "
+                "model.engram.offload_to_cpu=true."
+            )
     if engram_offload_to_cpu and not engram_enabled:
         raise ConfigValidationError(
             "Invalid config: model.engram.offload_to_cpu=true requires model.engram.enabled=true."
@@ -648,6 +748,10 @@ def _parse_model(raw: dict[str, Any]) -> ModelConfig:
         head_dim=int(_require(eg_raw, "head_dim", "model.engram")),
         conv_kernel_size=int(_require(eg_raw, "conv_kernel_size", "model.engram")),
         offload_to_cpu=engram_offload_to_cpu,
+        mode=engram_mode,
+        prime_u=engram_prime_u,
+        prime_v=engram_prime_v,
+        product_gain=engram_product_gain,
     )
     if engram.table_size < 16 or engram.num_heads < 1 or engram.head_dim < 1:
         raise ConfigValidationError("Invalid Engram table_size / num_heads / head_dim.")
@@ -1003,6 +1107,16 @@ def parse_train_config(raw: dict[str, Any]) -> TrainExperimentConfig:
         raise ConfigValidationError(
             f"Invalid training.mtp_t2_weight={mtp_t2_weight}. Must be >= 0.0."
         )
+    mtp_t2_keep_frac = float(t_raw.get("mtp_t2_keep_frac", 1.0))
+    if not (0.0 < mtp_t2_keep_frac <= 1.0):
+        raise ConfigValidationError(
+            f"Invalid training.mtp_t2_keep_frac={mtp_t2_keep_frac}. Must be in (0.0, 1.0]."
+        )
+    mtp_t2_stride = int(t_raw.get("mtp_t2_stride", 4))
+    if mtp_t2_stride < 1:
+        raise ConfigValidationError(
+            f"Invalid training.mtp_t2_stride={mtp_t2_stride}. Must be >= 1."
+        )
     entity_contrastive_weight = float(t_raw.get("entity_contrastive_weight", 0.0))
     if entity_contrastive_weight < 0.0:
         raise ConfigValidationError(
@@ -1111,6 +1225,8 @@ def parse_train_config(raw: dict[str, Any]) -> TrainExperimentConfig:
         in_backward_step=in_backward_step,
         lomo_per_param_clip=lomo_per_param_clip,
         mtp_t2_weight=mtp_t2_weight,
+        mtp_t2_keep_frac=mtp_t2_keep_frac,
+        mtp_t2_stride=mtp_t2_stride,
         entity_contrastive_weight=entity_contrastive_weight,
         compile_muon_step=compile_muon_step,
     )

@@ -1,5 +1,7 @@
 # LMM_Experiment: Sub-1-Bit MLA + Engram & Ultra-Low-VRAM Training
 
+> **Naming Note:** *LMM* here stands for **Low-Memory Model** — a text-only ultra-low-precision LLM architecture & training systems research repository (not a multimodal/vision model).
+
 An independent, reproducible systems & architecture research repository exploring **0.64-bit Low-Rank ternary language models** (`LowRankBitLinear` + `Multi-Head Latent Attention` + `Engram` N-gram lookup tables) and **low-precision training (`6.03` → `5.03` → `2.05 B/Param`)** on consumer (`RTX 3060 12 GB`) and single-GPU cloud hardware (`L4`, `A100`, `RTX PRO 6000 Blackwell`).
 
 > **Transparency Note (AI-Assisted Development):**  
@@ -60,7 +62,8 @@ An isolated multi-track research branch (`20` single-feature Round-1 ablations @
 | **`r2_super_rehearsal`** *(+ Contrast Active Recall)* | **`6.2902` (`-0.2697`)** | **`539.3` (`-23.6%`)** | **`4.180M` (`81.6%`)** | **`2.294×`** | `1.880×` | `1.1317` | **`3.87` (`+3.5%`)** | **`51.2631 MiB` (`-298 B`)** | **`5.67 B/P`** |
 
 * **Top Isolated Drivers (Round 1, `17/19` beat baseline on Val Loss):** `b2_normuon_int8_sr` (long-axis NorMuon + INT8 SR on `LowRankBitLinear`: `-0.2350` Val, `1.755×` TVM, `0%` dead ranks, `5.666 B/Param` < 8-bit AdamW), `c1_mtp_t2` (`-0.0771`, `0 B` inf), `e3b_fast_slow_consolidate` (`-0.0438`, `0 B` inf), `e4b_ngram_future_bag` (`-0.0324`), `e1b_span_denoise_aux` (`-0.0307`), `a2_engram_int4_ste` (`-0.0306`, `3.555×` physical Engram rows at `-320 B`), `e4a_entity_contrastive_nce` (`-0.0292`, `0` params), `c2_mla_value_res` (`-0.0187`, `+22 B`), and specialist `d2_recurrent_mhc` (`#1` Fact Top-1 `54.54%` / Exact Span `3.61%` at `-23.3 KB`).
-* **Active Round-3 Follow-Up:** Currently benchmarking a lean zero-restart Blackwell production core (`b2 + c1 + e4a + c2` with optimized Muon step) and the `b2_normuon_int8_sr + d2_recurrent_mhc` hypothesis on `exp/knowledge-density-lab` before porting verified winners to `main`.
+* **Round-4 Grand Frontier & Phase-0 Iso-Byte Gate (`exp/knowledge-density-lab`):** Full-stack `Hyperloop + Adaptive MoD (9L) + Hadamard-INT4 Engram + Sparse MTP-2 (50%) + Entity-NCE + NorMuonInt8SR` broke every record on `exp/knowledge-density-lab`—and the controlled **Phase-0 Iso-Byte Gate** (`r4_iso_byte_fullrank_158bit` vs. `r4_dream_combo_v4_bf16`, fixed `hidden_size=512`, `-0.00595%` linear match) proved that **Full-Rank `1.58-Bit BitLinear` beats `LowRankBitLinear` at identical bytes**: **`Val = 6.2596` (`2.323×` TVM, #1 all-time)**, `-13.7 KB` smaller, `-119 MiB` lower VRAM, and **`+37.1%` faster (`+43.2%` wall-clock TVM)**! Track 4E further mapped the real 1B lossless **`395.2 MiB` Sweet Spot** (`Base-3 1.60 b/w + INT8-g64 Embed + INT4-g32 Engram`, `+0.14%` PPL) vs. the `<350 MiB` INT4-Embed Lobotomy Cliff (`+50%..+137%` PPL).
+* **Clean-Room v3 Modules & Downstream Evals on `main`:** Opt-in `HybridMLATransformer` (`src/model/hybrid_model.py`, backward-compatible shim in `dummy_model.py`), `HyperloopMLAStack` (`src/model/v3_hyperloop.py`), `HadamardInt4STEEngram` (`src/model/engram_hadamard.py`), `SparseMTP2(keep_frac=0.50)`, shard-level HF `IterableDataset.state_dict()` streaming resume, `Base-3`/`INT8-g64`/`--include-mtp`/`--speculative-mtp` inference export, `pyproject.toml`, and reproducible downstream benchmarks (`scripts/eval_benchmarks.py`: WikiText-2 PPL, HellaSwag, ARC-Easy/Challenge, PIQA, WinoGrande).
 
 ---
 
@@ -85,9 +88,9 @@ To keep expectations grounded, here is what **did not work** or remains unproven
 ```bash
 git clone https://github.com/Leranias/LMM-Experiment.git
 cd LMM-Experiment
-pip install -r requirements.txt
+pip install -e ".[dev,eval]"
 
-# Run full unit-test suite (140+ tests, incl. CUDA kernel, SR, FP8, LOMO & CPU-Engram checks)
+# Run full unit-test suite (200+ tests, incl. CUDA kernel, SR, FP8, LOMO, v3 Hyperloop & Base-3/MTP checks)
 pytest -v
 ```
 
@@ -97,10 +100,20 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 python scripts/train.py --config configs/p4_1b_v2_maxspeed.yaml --resume
 ```
 
-### 3. Export Lossless 2-Bit Model & Run Local Inference
+### 3. Export Lossless Base-3 / 2-Bit Model, Evaluate Benchmarks & Run Local Inference
 ```bash
-python scripts/export_packed.py --checkpoint path/to/checkpoint.pt --output model_2bit.safetensors
-python scripts/infer_local.py --model model_2bit.safetensors --chat
+# Lossless Base-3 (1.60 b/w) + INT8-g64 Embed + INT4 Engram + opt-in MTP-2 speculative head
+python scripts/export_packed.py --checkpoint path/to/checkpoint.pt --config configs/p4_1b_v2_maxspeed.yaml \
+  --linear-pack-mode base3 --embed-dtype int8_g64 --engram-dtype int4 --include-mtp \
+  --output model_base3_sweetspot.safetensors
+
+# Reproducible downstream benchmarks (WikiText-2 PPL, HellaSwag, ARC-Easy, PIQA, WinoGrande)
+python scripts/eval_benchmarks.py --checkpoint model_base3_sweetspot.safetensors \
+  --tasks wikitext2,hellaswag,arc_easy,piqa,winogrande --output runs/evals/model_eval.json
+
+# Local inference (standard chat or bit-exact greedy --speculative-mtp)
+python scripts/infer_local.py --checkpoint model_base3_sweetspot.safetensors --chat
+python scripts/infer_local.py --checkpoint model_base3_sweetspot.safetensors --speculative-mtp
 ```
 
 ### 4. Reproduce 4.19B / 10.12B-Virtual Probe on 12 GB VRAM (Research Branch)

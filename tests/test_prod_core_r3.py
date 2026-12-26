@@ -510,3 +510,110 @@ def test_normuon_many_sub_buckets_no_dynamo_recompile_limit_and_parity() -> None
     assert opt_fast.fast_plan_summary()["num_super_buckets"] >= 10
     for pf, pr in zip(params_fast, params_ref):
         assert torch.allclose(pf.float(), pr.float(), atol=5e-4, rtol=1e-2)
+
+
+def test_value_residual_with_regional_compile_and_selective_ckpt_executes_compiled_wrappers(
+    tmp_path: Path,
+) -> None:
+    """Phase 1 bugfix regression: value_residual=True + regional compile MUST NOT bypass compiled blocks.
+
+    Verifies BOTH Layer 0 (2-tuple return `(hidden, c_kv_0)`) and Layers 1..N-1 (single tensor)
+    under selective gradient checkpointing (`ratio=0.25`) match eager forward/backward output
+    and actually invoke the compiled regional wrappers (zero silent eager fallback).
+    """
+    from src.model.hybrid_model import HybridMLATransformer
+
+    raw = _base_raw_mla_cfg(
+        tmp_path,
+        optimizer="adamw",
+        value_residual=True,
+    )
+    raw["model"]["num_layers"] = 4
+    raw["model"]["engram"]["layer_indices"] = [1, 3]
+    cfg = parse_train_config(raw)
+    torch.manual_seed(77)
+    eager_model = HybridMLATransformer(cfg.model)
+    compiled_model = HybridMLATransformer(cfg.model)
+    compiled_model.load_state_dict(eager_model.state_dict())
+
+    # Checkpoint Layer 0 explicitly alongside partial checkpoint ratio (ratio=0.25 -> 1 of 4 layers)
+    ckpt_layers = compiled_model.set_gradient_checkpointing(True, ratio=0.25, mode="block")
+    eager_model.set_gradient_checkpointing(True, ratio=0.25, mode="block")
+    # Force Layer 0 into ckpt_layers too in a second pass to cover BOTH Layer-0 plain and Layer-0 ckpt!
+    calls: dict[str, int] = {"l0_plain": 0, "l0_ckpt": 0, "vr_plain": 0, "vr_ckpt": 0}
+
+    compiled_model.enable_regional_compile(dynamic=False, backend="aot_eager")
+    orig_l0_plain = compiled_model._compiled_layer0_vr_plain
+    orig_l0_ckpt = compiled_model._compiled_layer0_vr_ckpt
+    orig_vr_plain = compiled_model._compiled_vr_plain
+    orig_vr_ckpt = compiled_model._compiled_vr_ckpt
+
+    def _wrap(key: str, fn: Any) -> Any:
+        def _inner(*args: Any, **kwargs: Any) -> Any:
+            calls[key] += 1
+            return fn(*args, **kwargs)
+        return _inner
+
+    compiled_model._compiled_layer0_vr_plain = _wrap("l0_plain", orig_l0_plain)
+    compiled_model._compiled_layer0_vr_ckpt = _wrap("l0_ckpt", orig_l0_ckpt)
+    compiled_model._compiled_vr_plain = _wrap("vr_plain", orig_vr_plain)
+    compiled_model._compiled_vr_ckpt = _wrap("vr_ckpt", orig_vr_ckpt)
+
+    x = torch.randint(0, cfg.model.vocab_size, (2, 16))
+    for force_l0_ckpt in (False, True):
+        if force_l0_ckpt:
+            compiled_model._ckpt_layer_indices = {0, 2}
+            eager_model._ckpt_layer_indices = {0, 2}
+        else:
+            assert 0 not in ckpt_layers or len(ckpt_layers) >= 1
+            compiled_model._ckpt_layer_indices = {1}
+            eager_model._ckpt_layer_indices = {1}
+
+        eager_model.zero_grad(set_to_none=True)
+        compiled_model.zero_grad(set_to_none=True)
+        out_e = eager_model(input_ids=x, labels=x)
+        out_c = compiled_model(input_ids=x, labels=x)
+        out_e["loss"].backward()
+        out_c["loss"].backward()
+
+        assert torch.allclose(out_e["loss"], out_c["loss"], atol=1e-4, rtol=1e-4)
+        for (ne, pe), (nc, pc) in zip(
+            eager_model.named_parameters(), compiled_model.named_parameters()
+        ):
+            assert ne == nc
+            if pe.grad is not None:
+                assert pc.grad is not None
+                assert torch.allclose(pe.grad, pc.grad, atol=1e-3, rtol=1e-3), f"grad mismatch on {ne}"
+
+    assert calls["l0_plain"] == 1
+    assert calls["l0_ckpt"] == 1
+    assert calls["vr_plain"] >= 2
+    assert calls["vr_ckpt"] >= 2
+
+
+def test_hybrid_model_rename_shim_and_cpu_engram_single_hoist(tmp_path: Path) -> None:
+    """Phase 1 hygiene: DummyQwenHybridModel aliases HybridMLATransformer transparently and CPU Engram hoists indices once."""
+    from src.model import dummy_model as dm_mod
+    from src.model import hybrid_model as hm_mod
+    from src.training.low_vram_modes import offload_engram_tables_to_cpu
+
+    assert dm_mod is hm_mod
+    assert dm_mod.DummyQwenHybridModel is hm_mod.HybridMLATransformer
+    assert dm_mod.HybridBitMambaEngramModel is hm_mod.HybridMLATransformer
+
+    raw = _base_raw_mla_cfg(tmp_path, optimizer="adamw")
+    raw["model"]["num_layers"] = 4
+    raw["model"]["engram"]["layer_indices"] = [1, 3]
+    cfg = parse_train_config(raw)
+    model = hm_mod.HybridMLATransformer(cfg.model)
+    cpu_engrams = offload_engram_tables_to_cpu(model)
+    assert len(cpu_engrams) == 2
+
+    # Ensure precomputed CPU indices pass cleanly through both CPU-offloaded Engram layers
+    x = torch.randint(0, cfg.model.vocab_size, (2, 16))
+    out = model(input_ids=x, labels=x)
+    out["loss"].backward()
+    for eng in cpu_engrams:
+        uniq, g_uniq, sq = eng.prepare_pending_grad()
+        assert uniq is not None and g_uniq is not None and sq >= 0.0
+

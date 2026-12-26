@@ -40,7 +40,7 @@ from src.model.cuda_kernels import (
     cuda_kernels_available,
     cuda_kernels_build_error,
 )
-from src.model.dummy_model import QUANTIZED_LINEAR_PROJ_NAMES
+from src.model.hybrid_model import QUANTIZED_LINEAR_PROJ_NAMES
 from src.model.engram import EngramTable, _HASH_MOD
 from src.model.sub1bit import TERNARY_BITS, LowRankBitLinear
 from src.model.triton_kernels import fused_quant_act_int8, fused_quant_ternary_int8
@@ -74,16 +74,20 @@ class _SparseCPUEngramLookupFn(torch.autograd.Function):
     @staticmethod
     def forward(
         ctx: Any,
-        indices_gpu: torch.Tensor,
+        indices_or_cpu: torch.Tensor,
         table_cpu: torch.Tensor,
         holder: list[tuple[torch.Tensor, torch.Tensor]],
         _grad_anchor: torch.Tensor,
     ) -> torch.Tensor:
-        idx_cpu = indices_gpu.detach().to("cpu", dtype=torch.long)
+        idx_cpu = (
+            indices_or_cpu
+            if (indices_or_cpu.device.type == "cpu" and indices_or_cpu.dtype == torch.long)
+            else indices_or_cpu.detach().to("cpu", dtype=torch.long)
+        )
         emb_cpu = F.embedding(idx_cpu, table_cpu)
         ctx.idx_cpu = idx_cpu
         ctx.holder = holder
-        return emb_cpu.to(device=indices_gpu.device, non_blocking=False)
+        return emb_cpu.to(device=_grad_anchor.device, non_blocking=False)
 
     @staticmethod
     def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[None, None, None, None]:
@@ -232,7 +236,11 @@ class TrainableCPUOffloadEngram(nn.Module):
             anchor = hidden_states if hidden_states.requires_grad else self.key_proj.weight
             emb = _SparseCPUEngramLookupFn.apply(indices, self.table_cpu, self._pending_grads, anchor)
         else:
-            idx_cpu = indices.detach().to("cpu", dtype=torch.long)
+            idx_cpu = (
+                indices
+                if (indices.device.type == "cpu" and indices.dtype == torch.long)
+                else indices.detach().to("cpu", dtype=torch.long)
+            )
             emb = F.embedding(idx_cpu, self.table_cpu).to(
                 device=hidden_states.device, non_blocking=False
             )

@@ -34,8 +34,8 @@ from src.data.streaming import (
 from src.model.chunked_ce import resolve_chunked_ce_chunk_size
 from src.model.cuda_kernels import cuda_kernels_cache_info, sm80_int8_gemm_available
 from src.model.triton_kernels import supports_fp8_matmul
-from src.model.dummy_model import (
-    DummyQwenHybridModel,
+from src.model.hybrid_model import (
+    HybridMLATransformer,
     QUANTIZED_LINEAR_PROJ_NAMES,
     build_mla_context_primer_ids,
 )
@@ -426,14 +426,14 @@ def train_streaming(
     cpu_engrams: list[TrainableCPUOffloadEngram] = []
     if cfg.model.engram.offload_to_cpu:
         # Build on CPU first so large Engram tables stay strictly in host RAM and never spike GPU VRAM.
-        raw_model = DummyQwenHybridModel(cfg.model)
+        raw_model = HybridMLATransformer(cfg.model)
         if expected_master != torch.float32:
             for param in raw_model.parameters():
                 param.data = param.data.to(dtype=expected_master)
         cpu_engrams = offload_engram_tables_to_cpu(raw_model)
         raw_model = raw_model.to(device=device)
     else:
-        raw_model = DummyQwenHybridModel(cfg.model).to(device=device)
+        raw_model = HybridMLATransformer(cfg.model).to(device=device)
         if expected_master != torch.float32:
             # Cast trainable master weights to expected_master while preserving int64 hash tables,
             # FP32 RoPE tables, FP32 EMA accumulators, and tied embedding/LM-head parameter identity.
@@ -494,6 +494,7 @@ def train_streaming(
     windows_consumed = 0
     docs_consumed = 0
     resumed_log_run_id: str | None = None
+    resumed_stream_state: dict[str, Any] | None = None
     optimizer_switched_on_resume = False
 
     if cfg.checkpoint.resume_from_checkpoint:
@@ -518,6 +519,9 @@ def train_streaming(
             total_tokens_seen = int(extra.get("total_tokens_seen", 0))
             windows_consumed = int(extra.get("windows_consumed", 0))
             docs_consumed = int(extra.get("docs_consumed", 0))
+            raw_ss = extra.get("stream_state_dict")
+            if isinstance(raw_ss, dict):
+                resumed_stream_state = raw_ss
             if extra.get("log_run_id"):
                 resumed_log_run_id = str(extra["log_run_id"])
             if verbose:
@@ -527,9 +531,15 @@ def train_streaming(
                     if optimizer_switched_on_resume
                     else ""
                 )
+                stream_msg = (
+                    " | stream=shard_state_dict"
+                    if resumed_stream_state is not None
+                    else " | stream=legacy_skip_docs"
+                )
                 print(
                     f"[Resume] Loaded checkpoint {latest} (step={start_step}, "
-                    f"tokens_seen={total_tokens_seen:,}, docs_consumed={docs_consumed:,}){switch_msg}"
+                    f"tokens_seen={total_tokens_seen:,}, docs_consumed={docs_consumed:,})"
+                    f"{switch_msg}{stream_msg}"
                 )
         elif verbose:
             print(f"[Resume] No checkpoint found in {cfg.checkpoint.dir}; starting fresh at step 0.")
@@ -611,12 +621,22 @@ def train_streaming(
             context_len=cfg.data.context_len,
             target_len=cfg.data.target_len,
             batch_size=cfg.training.batch_size,
-            skip_docs=docs_consumed,
-            skip_windows=windows_consumed if docs_consumed == 0 else 0,
+            skip_docs=0 if resumed_stream_state is not None else docs_consumed,
+            skip_windows=(
+                0
+                if (resumed_stream_state is not None or docs_consumed > 0)
+                else windows_consumed
+            ),
+            stream_state=resumed_stream_state,
         )
         stream: PackedWindowStream | PrefetchWindowStream = raw_stream
     else:
-        records = open_streaming_text_source(cfg.data, seed=cfg.seed, skip_docs=docs_consumed)
+        records = open_streaming_text_source(
+            cfg.data,
+            seed=cfg.seed,
+            skip_docs=docs_consumed,
+            stream_state=resumed_stream_state,
+        )
         raw_stream = PackedWindowStream(
             records=records,
             tokenizer=tokenizer,
@@ -625,6 +645,8 @@ def train_streaming(
             target_len=cfg.data.target_len,
             batch_size=cfg.training.batch_size,
             already_skipped_docs=docs_consumed,
+            stream_state=resumed_stream_state,
+            records_already_restored=(resumed_stream_state is not None),
         )
         prefetch_stream = PrefetchWindowStream(
             raw_stream,
@@ -934,6 +956,8 @@ def train_streaming(
                                 out["norm_hidden"],
                                 aux_input_ids,
                                 aux_labels,
+                                keep_frac=cfg.training.mtp_t2_keep_frac,
+                                stride=cfg.training.mtp_t2_stride,
                             )
                             aux_loss = mtp_term if aux_loss is None else aux_loss + mtp_term
 
@@ -1058,12 +1082,14 @@ def train_streaming(
                         )
                 scheduler.step()
 
-            # Verify master-weight dtype invariant after optimizer update
-            for name, param in raw_model.named_parameters():
-                if param.dtype != expected_master:
-                    raise AssertionError(
-                        f"Post-step master weight dtype drift on '{name}': {param.dtype} != {expected_master}"
-                    )
+            # Verify master-weight dtype invariant on step 1, post-resume, and logging steps
+            # (avoiding a full Python named_parameters() loop on every intermediate hot step)
+            if step == 1 or step == start_step + 1 or is_log_step:
+                for name, param in raw_model.named_parameters():
+                    if param.dtype != expected_master:
+                        raise AssertionError(
+                            f"Post-step master weight dtype drift on '{name}': {param.dtype} != {expected_master}"
+                        )
             for name, param in extra_named_params:
                 if param.dtype != expected_master:
                     raise AssertionError(
@@ -1157,6 +1183,7 @@ def train_streaming(
                         "total_tokens_seen": total_tokens_seen,
                         "windows_consumed": stream.windows_consumed,
                         "docs_consumed": stream.docs_consumed,
+                        "stream_state_dict": stream.state_dict(),
                         "log_run_id": active_run_id if cfg.logging.timestamped_naming else None,
                     },
                 )

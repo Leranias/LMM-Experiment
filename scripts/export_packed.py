@@ -36,8 +36,10 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.config import TrainExperimentConfig, load_train_config, parse_train_config
 from src.model import HybridBitMambaEngramModel
 from src.model.packed import (
+    EmbedDtype,
     EngramDevice,
     EngramDtype,
+    LinearPackMode,
     pack_model_for_inference,
     save_packed_checkpoint,
 )
@@ -63,9 +65,12 @@ def export_packed_checkpoint(
     config_path: str | Path,
     output_path: str | Path,
     *,
+    linear_pack_mode: LinearPackMode = "2bit",
+    embed_dtype: EmbedDtype = "bf16",
     engram_dtype: EngramDtype = "bf16",
     engram_device: EngramDevice = "cuda",
     non_packed_dtype: str = "bf16",
+    include_mtp: bool = False,
     verbose: bool = True,
 ) -> dict[str, Any]:
     ckpt_file = Path(checkpoint_path)
@@ -125,11 +130,26 @@ def export_packed_checkpoint(
     dtype_obj = _resolve_non_packed_dtype(non_packed_dtype)
     pack_meta = pack_model_for_inference(
         model,
+        linear_pack_mode=linear_pack_mode,
+        embed_dtype=embed_dtype,
         engram_dtype=engram_dtype,
         engram_device=engram_device,
         non_packed_dtype=dtype_obj,
     )
     t_pack = time.perf_counter() - t1
+
+    mtp_head_sd: dict[str, torch.Tensor] | None = None
+    if include_mtp:
+        aux_sd = payload.get("aux_modules_state_dict")
+        if isinstance(aux_sd, dict) and isinstance(aux_sd.get("mtp_t2_head"), dict):
+            mtp_head_sd = {
+                k: (v.detach().to(device="cpu", dtype=dtype_obj) if v.is_floating_point() else v.detach().cpu())
+                for k, v in _strip_compiled_prefix(aux_sd["mtp_t2_head"]).items()
+            }
+        else:
+            raise ValueError(
+                "--include-mtp was requested, but checkpoint has no aux_modules_state_dict['mtp_t2_head']."
+            )
 
     source_meta = {
         "step": payload.get("step"),
@@ -146,6 +166,7 @@ def export_packed_checkpoint(
         output_path,
         pack_meta=pack_meta,
         source_meta=source_meta,
+        mtp_head_state_dict=mtp_head_sd,
     )
     t_save = time.perf_counter() - t2
     dst_size_mb = saved_path.stat().st_size / (1024.0**2)
@@ -201,6 +222,25 @@ def main() -> int:
         help="Destination path (.safetensors or .pt).",
     )
     parser.add_argument(
+        "--linear-pack-mode",
+        type=str,
+        choices=("2bit", "base3"),
+        default="2bit",
+        help="Ternary linear packing: '2bit' (4 trits/B) or lossless 'base3' (5 trits/B = 1.60 b/w, -20%% linear size).",
+    )
+    parser.add_argument(
+        "--embed-dtype",
+        type=str,
+        choices=("bf16", "int8_g64"),
+        default="bf16",
+        help="Tied embed_tokens/lm_head storage: 'bf16' or Track 4E Tier-1 sweet spot 'int8_g64' (-47%% size, +0.14%% PPL).",
+    )
+    parser.add_argument(
+        "--include-mtp",
+        action="store_true",
+        help="Opt-in: embed trained aux_modules_state_dict['mtp_t2_head'] for lossless --speculative-mtp decoding (omitted = 0 B overhead).",
+    )
+    parser.add_argument(
         "--engram-dtype",
         type=str,
         choices=("bf16", "int8", "int4"),
@@ -227,9 +267,12 @@ def main() -> int:
         checkpoint_path=args.checkpoint,
         config_path=args.config,
         output_path=args.output,
+        linear_pack_mode=args.linear_pack_mode,
+        embed_dtype=args.embed_dtype,
         engram_dtype=args.engram_dtype,
         engram_device=args.engram_device,
         non_packed_dtype=args.non_packed_dtype,
+        include_mtp=args.include_mtp,
         verbose=True,
     )
     return 0

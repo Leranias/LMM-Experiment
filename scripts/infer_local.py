@@ -163,10 +163,22 @@ def load_model_for_inference(
     del state_dict
     model = model.to(device).eval()
 
+    mtp_head_obj: Any = None
+    aux_sd = payload.get("aux_modules_state_dict")
+    if isinstance(aux_sd, dict) and isinstance(aux_sd.get("mtp_t2_head"), dict):
+        from src.training.aux_losses import LightweightMTPHead
+
+        mtp_head_obj = LightweightMTPHead(
+            hidden_size=cfg.model.hidden_size, rms_norm_eps=cfg.model.rms_norm_eps
+        )
+        mtp_head_obj.load_state_dict(_strip_compiled_prefix(aux_sd["mtp_t2_head"]), strict=True)
+        mtp_head_obj = mtp_head_obj.to(device=device, dtype=weight_dtype).eval()
+
     meta = {
         "packed": False,
         "step": payload.get("step"),
         "extra_state": payload.get("extra_state", {}),
+        "mtp_t2_head": mtp_head_obj,
         "load_sec": time.perf_counter() - t0,
         "file_size_mb": round(file_size_mb, 2),
     }
@@ -483,6 +495,11 @@ def main() -> int:
         action="store_true",
         help="Disable single-token CUDA Graph capture for packed CUDA inference.",
     )
+    parser.add_argument(
+        "--speculative-mtp",
+        action="store_true",
+        help="Use trained LightweightMTPHead for bit-exact greedy M=2 self-speculative decoding (requires MTP-2 head in checkpoint).",
+    )
     args = parser.parse_args()
 
     device = torch.device(args.device if (args.device == "cpu" or torch.cuda.is_available()) else "cpu")
@@ -581,24 +598,58 @@ def main() -> int:
         f"top_k={args.top_k} | top_p={args.top_p} | rep_pen={args.repetition_penalty}"
     )
 
-    text, tps, n_tok = generate_text(
-        model,
-        tok,
-        args.prompt,
-        device,
-        max_new_tokens=args.max_new_tokens,
-        temperature=args.temperature,
-        top_k=args.top_k,
-        top_p=args.top_p,
-        repetition_penalty=args.repetition_penalty,
-        use_cache=use_cache,
-        autocast_dtype=autocast_dtype,
-        primer_len=eff_primer,
-        seed=args.seed,
-    )
-    peak_mb = torch.cuda.max_memory_allocated(device) / (1024.0**2) if device.type == "cuda" else 0.0
-    print(f"\n--- Output ({n_tok} new tokens @ {tps:.1f} tok/s | Peak VRAM {peak_mb:.0f} MiB) ---")
-    print(text)
+    if args.speculative_mtp:
+        mtp_head_obj = meta.get("mtp_t2_head")
+        if mtp_head_obj is None:
+            raise RuntimeError(
+                "--speculative-mtp requires a checkpoint containing mtp_t2_head "
+                "(export with --include-mtp or load an unpacked training checkpoint with mtp_t2_weight > 0)."
+            )
+        p_ids = tok.encode(args.prompt, add_special_tokens=False)
+        prim = _build_primer_ids(tok, eff_primer) if eff_primer > 0 else []
+        in_t = torch.tensor([prim + p_ids], dtype=torch.long, device=device)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        t_spec = time.perf_counter()
+        out_ids, spec_stats = model.generate_speculative_mtp(
+            prompt_ids=in_t,
+            max_new_tokens=args.max_new_tokens,
+            mtp_head=mtp_head_obj,
+            eos_token_id=tok.eos_token_id,
+            autocast_dtype=autocast_dtype,
+        )
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        dt_spec = max(1e-6, time.perf_counter() - t_spec)
+        n_tok = int(out_ids.shape[1] - in_t.shape[1])
+        tps = n_tok / dt_spec
+        text = tok.decode(out_ids[0, len(prim) :].tolist(), skip_special_tokens=False)
+        peak_mb = torch.cuda.max_memory_allocated(device) / (1024.0**2) if device.type == "cuda" else 0.0
+        print(
+            f"\n--- Speculative MTP-2 Greedy Output ({n_tok} new tok @ {tps:.1f} tok/s | "
+            f"alpha={spec_stats['acceptance_rate']*100:.1f}% ({spec_stats['tokens_per_step']:.2f} tok/step) | "
+            f"Peak VRAM {peak_mb:.0f} MiB) ---"
+        )
+        print(text)
+    else:
+        text, tps, n_tok = generate_text(
+            model,
+            tok,
+            args.prompt,
+            device,
+            max_new_tokens=args.max_new_tokens,
+            temperature=args.temperature,
+            top_k=args.top_k,
+            top_p=args.top_p,
+            repetition_penalty=args.repetition_penalty,
+            use_cache=use_cache,
+            autocast_dtype=autocast_dtype,
+            primer_len=eff_primer,
+            seed=args.seed,
+        )
+        peak_mb = torch.cuda.max_memory_allocated(device) / (1024.0**2) if device.type == "cuda" else 0.0
+        print(f"\n--- Output ({n_tok} new tokens @ {tps:.1f} tok/s | Peak VRAM {peak_mb:.0f} MiB) ---")
+        print(text)
 
     if args.interactive:
         print("\n[Interactive Mode] Type a prompt (or 'quit' to exit):")

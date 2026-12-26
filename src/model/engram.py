@@ -195,13 +195,18 @@ class EngramTable(nn.Module):
         hidden_states: torch.Tensor,
         full_input_ids: torch.Tensor,
         past_conv_state: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        *,
+        return_rollback_state: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Causal cached step matching uncached forward() 1:1 during autoregressive generation.
 
         Args:
-            hidden_states: (B, P, D) on prefill or (B, 1, D) on single-token decode.
+            hidden_states: (B, P, D) on prefill or (B, step_len, D) on decode/speculative verify.
             full_input_ids: All token IDs generated so far (B, L_so_far), used to extract exact N-gram hashes.
             past_conv_state: Previous (B, D, conv_kernel_size - 1) conv input tail, or None on prefill.
+            return_rollback_state: When True and step_len >= 2, also returns the exact conv state
+                after position 0 (excluding rejected draft token at position 1) for bit-exact
+                self-speculative rollback.
         """
         step_len = hidden_states.shape[1]
         max_order = max(self.ngram_orders)
@@ -218,7 +223,15 @@ class EngramTable(nn.Module):
                 else conv_in[:, :, :0].detach()
             )
             conv_out = F.silu(self.conv(conv_in)).transpose(1, 2)
-            return gated_v + conv_out, new_state
+            out = gated_v + conv_out
+            if return_rollback_state:
+                rb_state = (
+                    conv_in[:, :, -(pad_len + 1) : -1].detach()
+                    if (pad_len > 0 and step_len >= 2)
+                    else new_state
+                )
+                return out, new_state, rb_state
+            return out, new_state
 
         # Incremental decode step(s): slice minimum tail of full_input_ids needed for exact N-gram hashing
         keep_tokens = step_len + max_order - 1
@@ -232,8 +245,17 @@ class EngramTable(nn.Module):
         if pad_len > 0:
             conv_in = torch.cat([past_conv_state.to(conv_raw.dtype), conv_raw], dim=2)
             new_state = conv_in[:, :, -pad_len:].detach()
+            rb_state = (
+                conv_in[:, :, -(pad_len + 1) : -1].detach()
+                if step_len >= 2
+                else new_state
+            )
         else:
             conv_in = conv_raw
             new_state = conv_raw[:, :, :0].detach()
+            rb_state = new_state
         conv_out = F.silu(self.conv(conv_in)).transpose(1, 2)
-        return gated_v + conv_out, new_state
+        out = gated_v + conv_out
+        if return_rollback_state:
+            return out, new_state, rb_state
+        return out, new_state

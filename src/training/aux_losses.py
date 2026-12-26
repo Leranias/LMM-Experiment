@@ -61,6 +61,51 @@ class LightweightMTPHead(nn.Module):
         return self.out_norm(h_n + delta)
 
 
+def _select_sparse_mtp_positions(
+    h_t: torch.Tensor,
+    e_next: torch.Tensor,
+    mtp_labels: torch.Tensor,
+    *,
+    keep_frac: float,
+    stride: int = 4,
+    ignore_index: int = -100,
+) -> torch.Tensor:
+    """Deterministically select exact `k = round(N * keep_frac)` flat positions for Sparse MTP-2.
+
+    Combines strided uniform coverage (1 / stride) with rarest/most-surprising top-k tokens
+    (zero extra CE pass, static output shape, -50% MTP-2 LM-head FLOPs & HBM at keep_frac=0.50).
+    """
+    n_total = int(mtp_labels.numel())
+    k_target = max(1, min(n_total, int(round(n_total * float(keep_frac)))))
+    if k_target >= n_total:
+        return torch.arange(n_total, device=mtp_labels.device, dtype=torch.long)
+
+    flat_y = mtp_labels.reshape(-1)
+    valid = flat_y != ignore_index
+    with torch.no_grad():
+        # Proxy surprise: L2 cosine distance between h_t and e_{t+1} + batch rarity of target token
+        h_n = F.normalize(h_t.detach().reshape(n_total, -1).float(), p=2, dim=-1, eps=1e-6)
+        e_n = F.normalize(e_next.detach().reshape(n_total, -1).float(), p=2, dim=-1, eps=1e-6)
+        surprise = (1.0 - (h_n * e_n).sum(dim=-1)).clamp(0.0, 2.0)
+
+        safe_y = torch.where(valid, flat_y.clamp(min=0), torch.zeros_like(flat_y))
+        _, inv, counts = torch.unique(safe_y, return_inverse=True, return_counts=True)
+        rarity = torch.rsqrt(counts.index_select(0, inv).float())
+        score = rarity * (0.5 + surprise)
+
+        # Guarantee periodic uniform anchor positions (stride) so easy transitions stay calibrated
+        pos_idx = torch.arange(n_total, device=mtp_labels.device, dtype=torch.long)
+        is_strided = (pos_idx % max(1, int(stride))) == 0
+        # Give valid strided tokens priority boost; push ignored (-100) slots strictly to the bottom
+        priority = torch.where(
+            valid,
+            torch.where(is_strided, score + 100.0, score),
+            torch.full_like(score, -1e9),
+        )
+        _, sel = torch.topk(priority, k=k_target, largest=True, sorted=False)
+    return sel
+
+
 def compute_mtp_t2_loss(
     model: nn.Module,
     mtp_head: LightweightMTPHead,
@@ -69,8 +114,16 @@ def compute_mtp_t2_loss(
     labels: torch.Tensor,
     *,
     ignore_index: int = -100,
+    keep_frac: float = 1.0,
+    stride: int = 4,
 ) -> torch.Tensor:
-    """Compute causal t+2 cross-entropy via ChunkedLinearCE (0 VRAM logits spike, 0 CPU syncs)."""
+    """Compute causal t+2 cross-entropy via ChunkedLinearCE (0 VRAM logits spike, 0 CPU syncs).
+
+    When ``0 < keep_frac < 1.0`` (e.g. ``0.50`` from Round-4 Track 4D `r4d_sparse_mtp_50pct`),
+    runs ``mtp_head`` + ``lm_head`` CE only on the selected top-k hard+strided tokens — cutting
+    MTP-2 FLOPs and 152k-vocab HBM traffic by `(1 - keep_frac)` across all GPUs while improving
+    generalization.
+    """
     target_len = int(input_ids.shape[1])
     if target_len < 3 or int(labels.shape[1]) < 3:
         return norm_hidden.new_zeros((), dtype=torch.float32)
@@ -89,7 +142,24 @@ def compute_mtp_t2_loss(
         labels[:, 2:],
     )
 
-    h_mtp = mtp_head(h_t, e_next)
+    if 0.0 < float(keep_frac) < 1.0:
+        sel = _select_sparse_mtp_positions(
+            h_t,
+            e_next,
+            mtp_labels,
+            keep_frac=keep_frac,
+            stride=stride,
+            ignore_index=ignore_index,
+        )
+        h_sel = h_t.reshape(-1, h_t.shape[-1]).index_select(0, sel).unsqueeze(0)
+        e_sel = e_next.reshape(-1, e_next.shape[-1]).index_select(0, sel).unsqueeze(0)
+        y_sel = mtp_labels.reshape(-1).index_select(0, sel).unsqueeze(0)
+        h_mtp = mtp_head(h_sel, e_sel)
+        mtp_labels_eff = y_sel
+    else:
+        h_mtp = mtp_head(h_t, e_next)
+        mtp_labels_eff = mtp_labels
+
     embed_out_proj = getattr(model, "embed_out_proj", None)
     if embed_out_proj is not None:
         if not torch.is_autocast_enabled() and h_mtp.dtype != embed_out_proj.weight.dtype:
@@ -115,11 +185,42 @@ def compute_mtp_t2_loss(
     return chunked_linear_cross_entropy(
         mtp_emb,
         lm_head.weight,
-        mtp_labels,
+        mtp_labels_eff,
         chunk_size=chunk_size,
         ignore_index=ignore_index,
         bias=lm_head.bias,
     ).float()
+
+
+@torch.no_grad()
+def predict_mtp_t2_draft_token(
+    model: nn.Module,
+    mtp_head: LightweightMTPHead,
+    last_norm_hidden: torch.Tensor,
+    accepted_token_id: torch.Tensor,
+) -> torch.Tensor:
+    """Draft the greedy t+2 token from the last normalized hidden state h_t and accepted token t+1.
+
+    Args:
+        last_norm_hidden: (B, 1, D) post-final-RMSNorm hidden state at position t.
+        accepted_token_id: (B, 1) greedy token predicted at position t (i.e. token t+1).
+    Returns:
+        (B, 1) greedy draft token ID for position t+2.
+    """
+    e_next = model._embed_ids(accepted_token_id)  # type: ignore[operator]
+    h_mtp = mtp_head(last_norm_hidden, e_next)
+    embed_out_proj = getattr(model, "embed_out_proj", None)
+    if embed_out_proj is not None:
+        if not torch.is_autocast_enabled() and h_mtp.dtype != embed_out_proj.weight.dtype:
+            h_mtp = h_mtp.to(embed_out_proj.weight.dtype)
+        mtp_emb = embed_out_proj(h_mtp)
+    else:
+        mtp_emb = h_mtp
+    lm_head = getattr(model, "lm_head")
+    if not torch.is_autocast_enabled() and mtp_emb.dtype != lm_head.weight.dtype:
+        mtp_emb = mtp_emb.to(lm_head.weight.dtype)
+    draft_logits = lm_head(mtp_emb)
+    return draft_logits[:, -1, :].argmax(dim=-1, keepdim=True)
 
 
 def _select_contrastive_anchors(

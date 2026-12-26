@@ -6,13 +6,18 @@ Hard rules enforced here:
   model.vocab_size >= len(tokenizer).
 - Continuously packs tokenized documents with EOS separators into fixed (context_len, target_len)
   windows so zero tokens are wasted on padding.
-- Tracks docs_consumed and uses native ds.skip(docs_consumed) for fast Colab/RunPod resumes.
+- Supports instant shard-level checkpoint resume via native HuggingFace
+  `IterableDataset.state_dict()` / `load_state_dict()`, exact `InterleavedTextStream` RNG
+  checkpointing, and mid-document `token_buffer` snapshots (zero multi-million-row `ds.skip()`
+  stalls on long Colab/RunPod runs), while keeping backward-compatible `skip_docs` fallback for
+  legacy checkpoints.
 """
 
 from __future__ import annotations
 
 from collections import deque
 from collections.abc import Iterable, Iterator
+import copy
 import itertools
 import queue
 import random
@@ -57,6 +62,8 @@ class InterleavedTextStream:
 
     Reads each source's configured ``text_column`` and yields normalized ``{target_text_column: text}``
     dicts so heterogeneous HuggingFace schemas (e.g. FineWeb-Edu + Cosmopedia-v2) never collide.
+    Supports exact ``state_dict()`` / ``load_state_dict()`` checkpointing of both the interleaving
+    RNG state and every underlying source's native shard state.
     """
 
     def __init__(
@@ -82,21 +89,90 @@ class InterleavedTextStream:
         self._cum_probs[-1] = 1.0
         self._seed = int(seed)
         self._target_text_column = target_text_column
+        self._rng = random.Random(self._seed)
+        self._source_counts: list[int] = [0] * len(self._sources)
+        self._initial_source_skips: list[int] = [0] * len(self._sources)
+        self._has_loaded_state: bool = False
+
+    def state_dict(self) -> dict[str, Any]:
+        """Snapshot exact interleaving RNG state and per-source native shard state."""
+        source_states: list[Any] = []
+        for src, _ in self._sources:
+            if hasattr(src, "state_dict") and callable(getattr(src, "state_dict")):
+                source_states.append(copy.deepcopy(src.state_dict()))  # type: ignore[attr-defined]
+            else:
+                source_states.append(None)
+        return {
+            "kind": "interleaved_v1",
+            "rng_state": self._rng.getstate(),
+            "num_sources": len(self._sources),
+            "source_counts": list(self._source_counts),
+            "source_states": source_states,
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> bool:
+        """Restore interleaving RNG state and per-source native shard positions."""
+        if not isinstance(state, dict) or state.get("kind") != "interleaved_v1":
+            return False
+        if int(state.get("num_sources", -1)) != len(self._sources):
+            return False
+        rng_state = state.get("rng_state")
+        source_states = state.get("source_states", [])
+        source_counts = state.get("source_counts", [])
+        if (
+            rng_state is None
+            or not isinstance(source_states, list)
+            or len(source_states) != len(self._sources)
+        ):
+            return False
+
+        self._rng.setstate(rng_state)
+        self._initial_source_skips = [0] * len(self._sources)
+        self._source_counts = [
+            int(source_counts[i]) if i < len(source_counts) else 0
+            for i in range(len(self._sources))
+        ]
+        for idx, (src, _) in enumerate(self._sources):
+            src_sd = source_states[idx]
+            if (
+                src_sd is not None
+                and hasattr(src, "load_state_dict")
+                and callable(getattr(src, "load_state_dict"))
+            ):
+                src.load_state_dict(copy.deepcopy(src_sd))  # type: ignore[attr-defined]
+                self._initial_source_skips[idx] = 0
+            else:
+                # Plain Python iterable fallback (used in offline unit tests)
+                self._initial_source_skips[idx] = self._source_counts[idx]
+        self._has_loaded_state = True
+        return True
 
     def __iter__(self) -> Iterator[dict[str, Any]]:
-        rng = random.Random(self._seed)
-        iters: list[Iterator[dict[str, Any]]] = [iter(src) for src, _ in self._sources]
+        if not self._has_loaded_state:
+            self._rng = random.Random(self._seed)
+            self._source_counts = [0] * len(self._sources)
+            initial_skips = [0] * len(self._sources)
+        else:
+            initial_skips = list(self._initial_source_skips)
+            self._initial_source_skips = [0] * len(self._sources)
+            self._has_loaded_state = False
+
+        iters: list[Iterator[dict[str, Any]]] = []
+        for idx, (src, _) in enumerate(self._sources):
+            it = iter(src)
+            if initial_skips[idx] > 0:
+                it = itertools.islice(it, initial_skips[idx], None)
+            iters.append(it)
         exhausted = [False] * len(iters)
 
         while not all(exhausted):
-            r = rng.random()
+            r = self._rng.random()
             chosen = 0
             for idx, cp in enumerate(self._cum_probs):
                 if r <= cp:
                     chosen = idx
                     break
             if exhausted[chosen]:
-                # Pick first non-exhausted source
                 chosen = next(i for i, done in enumerate(exhausted) if not done)
             src_obj, col_name = self._sources[chosen]
             try:
@@ -109,6 +185,7 @@ class InterleavedTextStream:
                 except StopIteration:
                     exhausted[chosen] = True
                     continue
+            self._source_counts[chosen] += 1
             if col_name not in rec:
                 raise KeyError(
                     f"Configured dataset_mix text_column='{col_name}' not found in record keys: "
@@ -117,18 +194,69 @@ class InterleavedTextStream:
             yield {self._target_text_column: rec[col_name]}
 
 
+def _capture_records_state(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    """Capture native shard/RNG state from a streaming source when supported."""
+    if isinstance(records, InterleavedTextStream):
+        return records.state_dict()
+    if hasattr(records, "state_dict") and callable(getattr(records, "state_dict")):
+        return {
+            "kind": "hf_iterable_v1",
+            "state": copy.deepcopy(records.state_dict()),  # type: ignore[attr-defined]
+        }
+    return {"kind": "generic_count_v1"}
+
+
+def _restore_records_state(
+    records: Iterable[dict[str, Any]],
+    rec_state: Any,
+) -> bool:
+    """Restore native shard/RNG state onto a streaming source. Returns True if natively restored."""
+    if not isinstance(rec_state, dict):
+        return False
+    kind = rec_state.get("kind")
+    if kind == "interleaved_v1" and isinstance(records, InterleavedTextStream):
+        return records.load_state_dict(rec_state)
+    if (
+        kind == "hf_iterable_v1"
+        and hasattr(records, "load_state_dict")
+        and callable(getattr(records, "load_state_dict"))
+    ):
+        records.load_state_dict(copy.deepcopy(rec_state["state"]))  # type: ignore[attr-defined]
+        return True
+    return False
+
+
+def _has_native_records_state(stream_state: dict[str, Any] | None) -> bool:
+    if not isinstance(stream_state, dict) or stream_state.get("version") != 1:
+        return False
+    rec_state = stream_state.get("records_state")
+    if not isinstance(rec_state, dict):
+        return False
+    return rec_state.get("kind") in ("hf_iterable_v1", "interleaved_v1")
+
+
 def open_streaming_text_source(
     data_cfg: DataConfig,
     seed: int,
     skip_docs: int = 0,
+    stream_state: dict[str, Any] | None = None,
 ) -> Iterable[dict[str, Any]]:
-    """Open one or a weighted mixture of HuggingFace datasets strictly in streaming=True mode."""
+    """Open one or a weighted mixture of HuggingFace datasets strictly in streaming=True mode.
+
+    When `stream_state` carries a compatible native HuggingFace `IterableDataset.state_dict()`
+    (or `InterleavedTextStream` state), restores shard positions directly via `load_state_dict()`
+    in seconds with zero sequential `ds.skip(skip_docs)` overhead. Falls back to `skip_docs` only
+    for legacy checkpoints without `stream_state` or incompatible dataset mixes.
+    """
     if data_cfg.streaming is not True:
         raise ValueError(
             "HARD RULE VIOLATION: Refusing to load HuggingFace dataset with streaming != True."
         )
 
     from datasets import load_dataset
+
+    use_native_state = _has_native_records_state(stream_state)
+    effective_skip = 0 if use_native_state else max(0, int(skip_docs))
 
     if data_cfg.dataset_mix:
         total_w = sum(item.weight for item in data_cfg.dataset_mix)
@@ -146,16 +274,24 @@ def open_streaming_text_source(
                 ds_i = ds_i.shuffle(
                     seed=seed + idx * 1009, buffer_size=data_cfg.shuffle_buffer_size
                 )
-            if skip_docs > 0:
-                sub_skip = int(round(skip_docs * (item.weight / total_w)))
+            if effective_skip > 0:
+                sub_skip = int(round(effective_skip * (item.weight / total_w)))
                 if sub_skip > 0:
                     ds_i = ds_i.skip(sub_skip)
             sources.append((ds_i, item.text_column, item.weight))
-        return InterleavedTextStream(
+        stream = InterleavedTextStream(
             sources,
             seed=seed,
             target_text_column=data_cfg.text_column,
         )
+        if use_native_state and stream_state is not None:
+            restored = _restore_records_state(stream, stream_state.get("records_state"))
+            if not restored and skip_docs > 0:
+                # Dataset mix changed vs saved state: fall back cleanly to proportional skip_docs
+                return open_streaming_text_source(
+                    data_cfg, seed=seed, skip_docs=skip_docs, stream_state=None
+                )
+        return stream
 
     load_kwargs = {
         "split": data_cfg.split,
@@ -168,8 +304,13 @@ def open_streaming_text_source(
 
     if data_cfg.shuffle_buffer_size > 0:
         ds = ds.shuffle(seed=seed, buffer_size=data_cfg.shuffle_buffer_size)
-    if skip_docs > 0:
-        ds = ds.skip(skip_docs)
+    if use_native_state and stream_state is not None:
+        restored = _restore_records_state(ds, stream_state.get("records_state"))
+        if not restored and skip_docs > 0:
+            ds = ds.skip(skip_docs)
+        return ds
+    if effective_skip > 0:
+        ds = ds.skip(effective_skip)
     return ds
 
 
@@ -187,6 +328,8 @@ class PackedWindowStream:
         skip_windows: int = 0,
         skip_docs: int = 0,
         already_skipped_docs: int = 0,
+        stream_state: dict[str, Any] | None = None,
+        records_already_restored: bool = False,
     ) -> None:
         if context_len < 1 or target_len < 2:
             raise ValueError("context_len >= 1 and target_len >= 2 required.")
@@ -204,19 +347,58 @@ class PackedWindowStream:
         self.batch_size = batch_size
         self.eos_id = int(tokenizer.eos_token_id)
 
-        self._initial_skip_docs = max(0, skip_docs)
+        self._token_buffer: deque[int] = deque()
+        self._initial_skip_docs: int = max(0, skip_docs)
+        self._skip_already_counted: bool = False
         self.docs_consumed: int = max(0, already_skipped_docs)
         self.windows_consumed: int = 0
+        self.restored_from_state_dict: bool = False
+
+        if isinstance(stream_state, dict) and stream_state.get("version") == 1:
+            self._token_buffer = deque(int(t) for t in stream_state.get("token_buffer", []))
+            self.docs_consumed = int(stream_state.get("docs_consumed", self.docs_consumed))
+            self.windows_consumed = int(stream_state.get("windows_consumed", 0))
+            if records_already_restored:
+                self._initial_skip_docs = 0
+                self.restored_from_state_dict = True
+            else:
+                native_ok = _restore_records_state(self.records, stream_state.get("records_state"))
+                if native_ok:
+                    self._initial_skip_docs = 0
+                    self.restored_from_state_dict = True
+                else:
+                    # Generic iterable fallback (plain lists/generators without native state_dict)
+                    self._initial_skip_docs = self.docs_consumed
+                    self._skip_already_counted = True
+                    self.restored_from_state_dict = True
+
         self._window_iter = self._iter_windows()
 
         # Optional fine-grained window fast-forward (used when resuming legacy checkpoints or tests)
-        if skip_windows > 0:
+        if skip_windows > 0 and not self.restored_from_state_dict:
             for _ in range(skip_windows):
                 next(self._window_iter)
 
+    def state_dict(self) -> dict[str, Any]:
+        """Snapshot exact shard position, RNG state (if interleaved), and remaining token buffer."""
+        return {
+            "version": 1,
+            "docs_consumed": int(self.docs_consumed),
+            "windows_consumed": int(self.windows_consumed),
+            "token_buffer": list(self._token_buffer),
+            "records_state": _capture_records_state(self.records),
+        }
+
     def _iter_windows(self) -> Iterator[tuple[list[int], list[int]]]:
-        token_buffer: deque[int] = deque()
         first_epoch = True
+
+        # Drain any complete windows still buffered from a resumed mid-document token_buffer
+        while len(self._token_buffer) >= self.window_len:
+            window = [self._token_buffer.popleft() for _ in range(self.window_len)]
+            ctx = window[: self.context_len]
+            tgt = window[self.context_len :]
+            self.windows_consumed += 1
+            yield ctx, tgt
 
         while True:
             emitted_any_in_epoch = False
@@ -226,7 +408,8 @@ class PackedWindowStream:
                     source_iter = source_iter.skip(self._initial_skip_docs)  # type: ignore[attr-defined]
                 else:
                     source_iter = itertools.islice(source_iter, self._initial_skip_docs, None)
-                self.docs_consumed += self._initial_skip_docs
+                if not self._skip_already_counted:
+                    self.docs_consumed += self._initial_skip_docs
             first_epoch = False
 
             for record in source_iter:
@@ -243,18 +426,18 @@ class PackedWindowStream:
                 ids = self.tokenizer.encode(text, add_special_tokens=False)
                 if not ids:
                     continue
-                token_buffer.extend(ids)
-                token_buffer.append(self.eos_id)
+                self._token_buffer.extend(ids)
+                self._token_buffer.append(self.eos_id)
 
-                while len(token_buffer) >= self.window_len:
-                    window = [token_buffer.popleft() for _ in range(self.window_len)]
+                while len(self._token_buffer) >= self.window_len:
+                    window = [self._token_buffer.popleft() for _ in range(self.window_len)]
                     ctx = window[: self.context_len]
                     tgt = window[self.context_len :]
                     self.windows_consumed += 1
                     emitted_any_in_epoch = True
                     yield ctx, tgt
 
-            if not emitted_any_in_epoch and len(token_buffer) < self.window_len:
+            if not emitted_any_in_epoch and len(self._token_buffer) < self.window_len:
                 raise RuntimeError(
                     "Streaming dataset exhausted without producing enough tokens for even one window."
                 )
@@ -284,9 +467,9 @@ class PrefetchWindowStream:
     """Asynchronous background-thread prefetcher for PackedWindowStream.
 
     Overlaps HuggingFace streaming I/O, tokenization, and window packing with GPU compute
-    using pinned host memory and non_blocking H2D transfers, while tracking exact
-    docs_consumed / windows_consumed strictly for batches consumed by the training loop
-    (preserving 1:1 exact --resume semantics).
+    using pinned host memory and non_blocking H2D transfers, while snapshotting exact
+    per-batch `docs_consumed`, `windows_consumed`, and shard-level `state_dict()` inside the
+    producer thread (zero race conditions, 1:1 exact `--resume` semantics).
     """
 
     def __init__(
@@ -304,6 +487,7 @@ class PrefetchWindowStream:
         self._stop_event = threading.Event()
         self.docs_consumed: int = stream.docs_consumed
         self.windows_consumed: int = stream.windows_consumed
+        self._last_stream_state: dict[str, Any] = stream.state_dict()
         self._closed = False
         self._thread = threading.Thread(
             target=self._producer_loop,
@@ -326,6 +510,7 @@ class PrefetchWindowStream:
                     win_cpu,
                     self._stream.docs_consumed,
                     self._stream.windows_consumed,
+                    self._stream.state_dict(),
                 )
                 while not self._stop_event.is_set():
                     try:
@@ -342,6 +527,10 @@ class PrefetchWindowStream:
                     except queue.Full:
                         continue
 
+    def state_dict(self) -> dict[str, Any]:
+        """Return the exact stream state aligned to the last batch consumed by the training loop."""
+        return copy.deepcopy(self._last_stream_state)
+
     def next_packed_window(self, device: torch.device) -> torch.Tensor:
         """Pop the next prefetched contiguous (B, context_len + target_len) batch in 1 async DMA transfer."""
         if self._closed:
@@ -349,9 +538,10 @@ class PrefetchWindowStream:
         item = self._queue.get()
         if isinstance(item, _StreamError):
             raise item.exc
-        win_cpu, docs_c, wins_c = item
+        win_cpu, docs_c, wins_c, snap_state = item
         self.docs_consumed = docs_c
         self.windows_consumed = wins_c
+        self._last_stream_state = snap_state
         non_blocking = self._pin_memory and device.type == "cuda"
         return win_cpu.to(device, non_blocking=non_blocking)
 
