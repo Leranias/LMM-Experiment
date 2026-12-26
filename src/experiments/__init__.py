@@ -36,6 +36,7 @@ TRACK_MODULES: tuple[str, ...] = (
     "src.experiments.token_rehearsal",
     "src.experiments.token_multiplier_wild",
     "src.experiments.round2_combo",
+    "src.experiments.round3_sprint",
 )
 
 _EMBED_TOP_PREFIXES = (
