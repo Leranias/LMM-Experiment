@@ -1,0 +1,64 @@
+name: CI (CPU Tests)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpu-tests:
+    name: Pytest (CPU-only, Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: "pip"
+          cache-dependency-path: |
+            pyproject.toml
+            requirements.txt
+
+      - name: Install CPU-only PyTorch and package dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.4.0"
+          pip install -e ".[dev,eval]"
+
+      - name: Validate all repository YAML configs
+        run: |
+          python - <<'PYEOF'
+          import glob
+          from src.config import load_config, load_train_config
+
+          load_config("configs/smoke_test.yaml")
+          validated = 1
+          for path in sorted(glob.glob("configs/*.yaml")):
+              if path.endswith(("smoke_test.yaml", "sft_1b.yaml")):
+                  continue
+              load_train_config(path)
+              validated += 1
+          print(f"[CI] Validated {validated} YAML configs with strict schema checks.")
+          PYEOF
+
+      - name: Run unit test suite (CPU)
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          HF_HUB_DISABLE_TELEMETRY: "1"
+        run: |
+          pytest -v --tb=short
