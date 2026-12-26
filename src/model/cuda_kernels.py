@@ -536,6 +536,53 @@ def _load_or_build_lib() -> ctypes.CDLL | None:
         ]
         lib.launch_transpose_i8_2d.restype = ctypes.c_int
 
+        lib.launch_fp8_quant_bf16.argtypes = [
+            ctypes.c_void_p,   # src [R, C] BF16
+            ctypes.c_void_p,   # out_row [R, C] FP8
+            ctypes.c_void_p,   # out_t [C, R] FP8 (or NULL)
+            ctypes.c_void_p,   # scale_out () FP32
+            ctypes.c_void_p,   # amax_scratch () FP32
+            ctypes.c_int,      # R
+            ctypes.c_int,      # C
+            ctypes.c_float,    # eps
+            ctypes.c_int,      # is_e5m2
+            ctypes.c_void_p,   # stream
+        ]
+        lib.launch_fp8_quant_bf16.restype = ctypes.c_int
+
+        lib.launch_rmsnorm_fp8_rstd_bf16.argtypes = [
+            ctypes.c_void_p,   # x [M, K] BF16
+            ctypes.c_void_p,   # w [K] BF16
+            ctypes.c_void_p,   # xn_tmp [M, K] BF16
+            ctypes.c_void_p,   # out_fp8 [M, K] E4M3
+            ctypes.c_void_p,   # scale_out () FP32
+            ctypes.c_void_p,   # rstd [M, 1] FP32
+            ctypes.c_void_p,   # amax_scratch () FP32
+            ctypes.c_int,      # M
+            ctypes.c_int,      # K
+            ctypes.c_float,    # norm_eps
+            ctypes.c_float,    # quant_eps
+            ctypes.c_void_p,   # stream
+        ]
+        lib.launch_rmsnorm_fp8_rstd_bf16.restype = ctypes.c_int
+
+        lib.launch_swiglu_rmsnorm_fp8_rstd_bf16.argtypes = [
+            ctypes.c_void_p,   # gate [M, K] BF16
+            ctypes.c_void_p,   # up [M, K] BF16
+            ctypes.c_void_p,   # w [K] BF16
+            ctypes.c_void_p,   # hn_tmp [M, K] BF16
+            ctypes.c_void_p,   # out_fp8 [M, K] E4M3
+            ctypes.c_void_p,   # scale_out () FP32
+            ctypes.c_void_p,   # rstd [M, 1] FP32
+            ctypes.c_void_p,   # amax_scratch () FP32
+            ctypes.c_int,      # M
+            ctypes.c_int,      # K
+            ctypes.c_float,    # norm_eps
+            ctypes.c_float,    # quant_eps
+            ctypes.c_void_p,   # stream
+        ]
+        lib.launch_swiglu_rmsnorm_fp8_rstd_bf16.restype = ctypes.c_int
+
         _LIB = lib
         _CACHE_INFO = {
             "cache_dir": str(cache_dir),
@@ -1803,6 +1850,94 @@ def cuda_rmsnorm_quant_int8_rstd_bf16(
     return y_i8, sx, rstd
 
 
+def _run_rmsnorm_bwd_scaled_bf16_impl(
+    dx_raw_2d: torch.Tensor,
+    sw: torch.Tensor | None,
+    x_2d: torch.Tensor,
+    norm_weight: torch.Tensor,
+    rstd: torch.Tensor,
+    need_dx: bool,
+    need_dw: bool,
+    dw_fp32: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = int(x_2d.shape[0]), int(x_2d.shape[1])
+    dw_dtype = torch.float32 if dw_fp32 else torch.bfloat16
+    empty_dx = torch.empty((0,), device=x_2d.device, dtype=torch.bfloat16)
+    empty_dw = torch.empty((0,), device=x_2d.device, dtype=dw_dtype)
+    if m == 0 or k == 0:
+        return (
+            torch.empty_like(x_2d) if need_dx else empty_dx,
+            torch.zeros((k,), device=x_2d.device, dtype=dw_dtype) if need_dw else empty_dw,
+        )
+    lib = _load_or_build_lib()
+    dx_raw_c = dx_raw_2d.contiguous()
+    x_c = x_2d.contiguous()
+    w_c = (
+        norm_weight if norm_weight.dtype == torch.bfloat16 else norm_weight.to(torch.bfloat16)
+    ).contiguous()
+    rstd_c = (rstd if rstd.dtype == torch.float32 else rstd.to(torch.float32)).contiguous()
+    sw_c = (
+        (sw if sw.dtype == torch.float32 else sw.to(torch.float32)).contiguous()
+        if sw is not None
+        else None
+    )
+    if (
+        lib is not None
+        and (k & 7) == 0
+        and k <= 8192
+        and (dx_raw_c.data_ptr() & 15) == 0
+        and (x_c.data_ptr() & 15) == 0
+        and (w_c.data_ptr() & 15) == 0
+    ):
+        sm_count = _get_sm_count(x_c.device)
+        if k <= 512:
+            target_groups = min(m, max(sm_count * 8, 64), 512)
+        elif k <= 2048:
+            target_groups = min(m, max(sm_count * 4, 64), 256)
+        else:
+            target_groups = min(m, max(sm_count * 2, 56), 224)
+
+        dx_out = torch.empty_like(x_c) if need_dx else empty_dx
+        partial_dw = (
+            torch.empty((target_groups, k), device=x_c.device, dtype=torch.float32)
+            if need_dw
+            else None
+        )
+        dw_out = torch.empty((k,), device=x_c.device, dtype=dw_dtype) if need_dw else empty_dw
+        stream = torch.cuda.current_stream(x_c.device).cuda_stream
+
+        err = lib.launch_rmsnorm_bwd_scaled_bf16(
+            dx_raw_c.data_ptr(),
+            sw_c.data_ptr() if sw_c is not None else 0,
+            x_c.data_ptr(),
+            w_c.data_ptr(),
+            rstd_c.data_ptr(),
+            dx_out.data_ptr() if need_dx else 0,
+            partial_dw.data_ptr() if partial_dw is not None else 0,
+            dw_out.data_ptr() if need_dw else 0,
+            m,
+            k,
+            int(target_groups),
+            1 if need_dx else 0,
+            1 if need_dw else 0,
+            1 if dw_fp32 else 0,
+            stream,
+        )
+        if err != 0:
+            raise RuntimeError(f"launch_rmsnorm_bwd_scaled_bf16 failed with CUDA error {err}")
+        return dx_out, dw_out
+
+    # Graceful exact eager PyTorch fallback (no nvcc / odd K / unaligned)
+    dx_norm = dx_raw_c if sw_c is None else (dx_raw_c.float() * sw_c).to(torch.bfloat16)
+    dx_fb, dw_fb = torch.ops.aten._fused_rms_norm_backward(
+        dx_norm, x_c, [k], rstd_c, w_c, [need_dx, need_dw]
+    )
+    return (
+        dx_fb.to(torch.bfloat16) if (need_dx and dx_fb is not None) else empty_dx,
+        dw_fb.to(dw_dtype) if (need_dw and dw_fb is not None) else empty_dw,
+    )
+
+
 def cuda_rmsnorm_bwd_scaled_bf16(
     dx_raw_2d: torch.Tensor,
     sw: torch.Tensor | None,
@@ -1814,7 +1949,7 @@ def cuda_rmsnorm_bwd_scaled_bf16(
     need_dw: bool = True,
     dw_dtype: torch.dtype = torch.bfloat16,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None] | None:
-    """1-pass persistent-CTA vectorized CUDA RMSNorm backward with fused scalar `* sw`."""
+    """1-pass persistent-CTA vectorized CUDA RMSNorm backward with fused scalar `* sw` (compile & CUDAGraph safe)."""
     if (
         not dx_raw_2d.is_cuda
         or not x_2d.is_cuda
@@ -1823,63 +1958,25 @@ def cuda_rmsnorm_bwd_scaled_bf16(
         or dx_raw_2d.ndim != 2
         or x_2d.shape != dx_raw_2d.shape
         or dw_dtype not in (torch.bfloat16, torch.float32)
-        or torch.compiler.is_compiling()
     ):
         return None
-    m, k = x_2d.shape
+    m, k = int(x_2d.shape[0]), int(x_2d.shape[1])
     if m == 0 or k == 0 or (k & 7) != 0 or k > 8192:
         return None
-    lib = _load_or_build_lib()
-    if lib is None:
+    if _load_or_build_lib() is None:
         return None
-    dx_raw_c = dx_raw_2d.contiguous()
-    x_c = x_2d.contiguous()
-    w_c = (norm_weight if norm_weight.dtype == torch.bfloat16 else norm_weight.to(torch.bfloat16)).contiguous()
-    rstd_c = (rstd if rstd.dtype == torch.float32 else rstd.to(torch.float32)).contiguous()
-    sw_c = (sw if sw.dtype == torch.float32 else sw.to(torch.float32)).contiguous() if sw is not None else None
-
-    if (
-        (dx_raw_c.data_ptr() & 15) != 0
-        or (x_c.data_ptr() & 15) != 0
-        or (w_c.data_ptr() & 15) != 0
-    ):
-        return None
-
-    sm_count = _get_sm_count(x_c.device)
-    if k <= 512:
-        target_groups = min(m, max(sm_count * 8, 64), 512)
-    elif k <= 2048:
-        target_groups = min(m, max(sm_count * 4, 64), 256)
-    else:
-        target_groups = min(m, max(sm_count * 2, 56), 224)
-
-    dx_out = torch.empty_like(x_c) if need_dx else None
-    partial_dw = (
-        torch.empty((target_groups, k), device=x_c.device, dtype=torch.float32) if need_dw else None
+    dw_fp32 = dw_dtype == torch.float32
+    if torch.compiler.is_compiling():
+        if not _HAS_TORCH_CUSTOM_OP:
+            return None
+        dx_out, dw_out = _rmsnorm_bwd_scaled_bf16_op(
+            dx_raw_2d, sw, x_2d, norm_weight, rstd, bool(need_dx), bool(need_dw), bool(dw_fp32)
+        )
+        return (dx_out if need_dx else None), (dw_out if need_dw else None)
+    dx_out, dw_out = _run_rmsnorm_bwd_scaled_bf16_impl(
+        dx_raw_2d, sw, x_2d, norm_weight, rstd, bool(need_dx), bool(need_dw), bool(dw_fp32)
     )
-    dw_out = torch.empty((k,), device=x_c.device, dtype=dw_dtype) if need_dw else None
-    stream = torch.cuda.current_stream(x_c.device).cuda_stream
-
-    err = lib.launch_rmsnorm_bwd_scaled_bf16(
-        dx_raw_c.data_ptr(),
-        sw_c.data_ptr() if sw_c is not None else 0,
-        x_c.data_ptr(),
-        w_c.data_ptr(),
-        rstd_c.data_ptr(),
-        dx_out.data_ptr() if dx_out is not None else 0,
-        partial_dw.data_ptr() if partial_dw is not None else 0,
-        dw_out.data_ptr() if dw_out is not None else 0,
-        int(m),
-        int(k),
-        int(target_groups),
-        1 if need_dx else 0,
-        1 if need_dw else 0,
-        1 if dw_dtype == torch.float32 else 0,
-        stream,
-    )
-    if err != 0:
-        raise RuntimeError(f"launch_rmsnorm_bwd_scaled_bf16 failed with CUDA error {err}")
-    return dx_out, dw_out
+    return (dx_out if need_dx else None), (dw_out if need_dw else None)
 
 
 def cuda_swiglu_rmsnorm_quant_int8_rstd_bf16(
@@ -1934,6 +2031,108 @@ def cuda_swiglu_rmsnorm_quant_int8_rstd_bf16(
     return y_i8, sx, rstd
 
 
+def _run_swiglu_rmsnorm_bwd_scaled_bf16_impl(
+    dx_raw_2d: torch.Tensor,
+    sw: torch.Tensor | None,
+    gate_2d: torch.Tensor,
+    up_2d: torch.Tensor,
+    norm_weight: torch.Tensor,
+    rstd: torch.Tensor,
+    need_dg: bool,
+    need_du: bool,
+    need_dw: bool,
+    dw_fp32: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    m, k = int(gate_2d.shape[0]), int(gate_2d.shape[1])
+    dw_dtype = torch.float32 if dw_fp32 else torch.bfloat16
+    empty_bf = torch.empty((0,), device=gate_2d.device, dtype=torch.bfloat16)
+    empty_dw = torch.empty((0,), device=gate_2d.device, dtype=dw_dtype)
+    if m == 0 or k == 0:
+        return (
+            torch.empty_like(gate_2d) if need_dg else empty_bf,
+            torch.empty_like(up_2d) if need_du else empty_bf,
+            torch.zeros((k,), device=gate_2d.device, dtype=dw_dtype) if need_dw else empty_dw,
+        )
+    lib = _load_or_build_lib()
+    gr_c = dx_raw_2d.contiguous()
+    g_c = gate_2d.contiguous()
+    u_c = up_2d.contiguous()
+    w_c = (
+        norm_weight if norm_weight.dtype == torch.bfloat16 else norm_weight.to(torch.bfloat16)
+    ).contiguous()
+    rstd_c = (rstd if rstd.dtype == torch.float32 else rstd.to(torch.float32)).contiguous()
+    sw_c = (
+        (sw if sw.dtype == torch.float32 else sw.to(torch.float32)).contiguous()
+        if sw is not None
+        else None
+    )
+    if (
+        lib is not None
+        and (k & 7) == 0
+        and k <= 8192
+        and (gr_c.data_ptr() & 15) == 0
+        and (g_c.data_ptr() & 15) == 0
+        and (u_c.data_ptr() & 15) == 0
+        and (w_c.data_ptr() & 15) == 0
+    ):
+        sm_count = _get_sm_count(g_c.device)
+        if k <= 512:
+            target_groups = min(m, max(sm_count * 8, 64), 512)
+        elif k <= 2048:
+            target_groups = min(m, max(sm_count * 4, 64), 256)
+        else:
+            target_groups = min(m, max(sm_count * 2, 56), 224)
+
+        dg_out = torch.empty_like(g_c) if need_dg else empty_bf
+        du_out = torch.empty_like(u_c) if need_du else empty_bf
+        partial_dw = (
+            torch.empty((target_groups, k), device=g_c.device, dtype=torch.float32)
+            if need_dw
+            else None
+        )
+        dw_out = torch.empty((k,), device=g_c.device, dtype=dw_dtype) if need_dw else empty_dw
+        stream = torch.cuda.current_stream(g_c.device).cuda_stream
+
+        err = lib.launch_swiglu_rmsnorm_bwd_scaled_bf16(
+            gr_c.data_ptr(),
+            sw_c.data_ptr() if sw_c is not None else 0,
+            g_c.data_ptr(),
+            u_c.data_ptr(),
+            w_c.data_ptr(),
+            rstd_c.data_ptr(),
+            dg_out.data_ptr() if need_dg else 0,
+            du_out.data_ptr() if need_du else 0,
+            partial_dw.data_ptr() if partial_dw is not None else 0,
+            dw_out.data_ptr() if need_dw else 0,
+            m,
+            k,
+            int(target_groups),
+            1 if need_dg else 0,
+            1 if need_du else 0,
+            1 if need_dw else 0,
+            1 if dw_fp32 else 0,
+            stream,
+        )
+        if err != 0:
+            raise RuntimeError(f"launch_swiglu_rmsnorm_bwd_scaled_bf16 failed with CUDA error {err}")
+        return dg_out, du_out, dw_out
+
+    # Graceful exact eager PyTorch fallback
+    gf = g_c.float()
+    uf = u_c.float()
+    sig = torch.sigmoid(gf)
+    silu_g = gf * sig
+    hf = silu_g * uf
+    dx_norm = gr_c if sw_c is None else (gr_c.float() * sw_c).to(torch.bfloat16)
+    dh, dw_fb = torch.ops.aten._fused_rms_norm_backward(
+        dx_norm, hf.to(torch.bfloat16), [k], rstd_c, w_c, [need_dg or need_du, need_dw]
+    )
+    dh_f = dh.float() if dh is not None else None
+    dg_fb = (dh_f * uf * (sig * (1.0 + gf * (1.0 - sig)))).to(torch.bfloat16) if (need_dg and dh_f is not None) else empty_bf
+    du_fb = (dh_f * silu_g).to(torch.bfloat16) if (need_du and dh_f is not None) else empty_bf
+    return dg_fb, du_fb, (dw_fb.to(dw_dtype) if (need_dw and dw_fb is not None) else empty_dw)
+
+
 def cuda_swiglu_rmsnorm_bwd_scaled_bf16(
     dx_raw_2d: torch.Tensor,
     sw: torch.Tensor | None,
@@ -1947,7 +2146,7 @@ def cuda_swiglu_rmsnorm_bwd_scaled_bf16(
     need_dw: bool = True,
     dw_dtype: torch.dtype = torch.bfloat16,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None] | None:
-    """1-pass persistent-CTA vectorized CUDA fused Scaled-RMSNorm + SwiGLU backward."""
+    """1-pass persistent-CTA vectorized CUDA fused Scaled-RMSNorm + SwiGLU backward (compile & CUDAGraph safe)."""
     if (
         not dx_raw_2d.is_cuda
         or not gate_2d.is_cuda
@@ -1959,68 +2158,43 @@ def cuda_swiglu_rmsnorm_bwd_scaled_bf16(
         or gate_2d.shape != dx_raw_2d.shape
         or up_2d.shape != dx_raw_2d.shape
         or dw_dtype not in (torch.bfloat16, torch.float32)
-        or torch.compiler.is_compiling()
     ):
         return None
-    m, k = gate_2d.shape
+    m, k = int(gate_2d.shape[0]), int(gate_2d.shape[1])
     if m == 0 or k == 0 or (k & 7) != 0 or k > 8192:
         return None
-    lib = _load_or_build_lib()
-    if lib is None:
+    if _load_or_build_lib() is None:
         return None
-    gr_c = dx_raw_2d.contiguous()
-    g_c = gate_2d.contiguous()
-    u_c = up_2d.contiguous()
-    w_c = (norm_weight if norm_weight.dtype == torch.bfloat16 else norm_weight.to(torch.bfloat16)).contiguous()
-    rstd_c = (rstd if rstd.dtype == torch.float32 else rstd.to(torch.float32)).contiguous()
-    sw_c = (sw if sw.dtype == torch.float32 else sw.to(torch.float32)).contiguous() if sw is not None else None
-    if (
-        (gr_c.data_ptr() & 15) != 0
-        or (g_c.data_ptr() & 15) != 0
-        or (u_c.data_ptr() & 15) != 0
-        or (w_c.data_ptr() & 15) != 0
-    ):
-        return None
-
-    sm_count = _get_sm_count(g_c.device)
-    if k <= 512:
-        target_groups = min(m, max(sm_count * 8, 64), 512)
-    elif k <= 2048:
-        target_groups = min(m, max(sm_count * 4, 64), 256)
-    else:
-        target_groups = min(m, max(sm_count * 2, 56), 224)
-
-    dg_out = torch.empty_like(g_c) if need_dg else None
-    du_out = torch.empty_like(u_c) if need_du else None
-    partial_dw = (
-        torch.empty((target_groups, k), device=g_c.device, dtype=torch.float32) if need_dw else None
+    dw_fp32 = dw_dtype == torch.float32
+    if torch.compiler.is_compiling():
+        if not _HAS_TORCH_CUSTOM_OP:
+            return None
+        dg_out, du_out, dw_out = _swiglu_rmsnorm_bwd_scaled_bf16_op(
+            dx_raw_2d,
+            sw,
+            gate_2d,
+            up_2d,
+            norm_weight,
+            rstd,
+            bool(need_dg),
+            bool(need_du),
+            bool(need_dw),
+            bool(dw_fp32),
+        )
+        return (dg_out if need_dg else None), (du_out if need_du else None), (dw_out if need_dw else None)
+    dg_out, du_out, dw_out = _run_swiglu_rmsnorm_bwd_scaled_bf16_impl(
+        dx_raw_2d,
+        sw,
+        gate_2d,
+        up_2d,
+        norm_weight,
+        rstd,
+        bool(need_dg),
+        bool(need_du),
+        bool(need_dw),
+        bool(dw_fp32),
     )
-    dw_out = torch.empty((k,), device=g_c.device, dtype=dw_dtype) if need_dw else None
-    stream = torch.cuda.current_stream(g_c.device).cuda_stream
-
-    err = lib.launch_swiglu_rmsnorm_bwd_scaled_bf16(
-        gr_c.data_ptr(),
-        sw_c.data_ptr() if sw_c is not None else 0,
-        g_c.data_ptr(),
-        u_c.data_ptr(),
-        w_c.data_ptr(),
-        rstd_c.data_ptr(),
-        dg_out.data_ptr() if dg_out is not None else 0,
-        du_out.data_ptr() if du_out is not None else 0,
-        partial_dw.data_ptr() if partial_dw is not None else 0,
-        dw_out.data_ptr() if dw_out is not None else 0,
-        int(m),
-        int(k),
-        int(target_groups),
-        1 if need_dg else 0,
-        1 if need_du else 0,
-        1 if need_dw else 0,
-        1 if dw_dtype == torch.float32 else 0,
-        stream,
-    )
-    if err != 0:
-        raise RuntimeError(f"launch_swiglu_rmsnorm_bwd_scaled_bf16 failed with CUDA error {err}")
-    return dg_out, du_out, dw_out
+    return (dg_out if need_dg else None), (du_out if need_du else None), (dw_out if need_dw else None)
 
 
 def cuda_transpose_i8_2d_inplace(src: torch.Tensor, dst: torch.Tensor) -> bool:
@@ -2144,6 +2318,191 @@ if _HAS_TORCH_CUSTOM_OP:
     ) -> torch.Tensor:
         return torch.empty((a_i8.shape[0], b_i8.shape[0]), device=a_i8.device, dtype=torch.bfloat16)
 
+def _run_fp8_quant_bf16_impl(
+    src_2d: torch.Tensor,
+    is_e5m2: bool,
+    eps: float,
+    need_t: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact dynamic per-tensor FP8 quantizer (+ optional fused 1-pass dual-output transpose)."""
+    fp8_dtype = torch.float8_e5m2 if is_e5m2 else torch.float8_e4m3fn
+    src_c = (
+        src_2d
+        if (src_2d.dtype == torch.bfloat16 and src_2d.is_contiguous())
+        else src_2d.to(torch.bfloat16).contiguous()
+    )
+    r, c = int(src_c.shape[0]), int(src_c.shape[1])
+    empty_t = torch.empty((0,), device=src_c.device, dtype=fp8_dtype)
+    if r == 0 or c == 0:
+        return (
+            torch.empty((r, c), device=src_c.device, dtype=fp8_dtype),
+            torch.empty((c, r), device=src_c.device, dtype=fp8_dtype) if need_t else empty_t,
+            torch.full((), eps / (57344.0 if is_e5m2 else 448.0), device=src_c.device, dtype=torch.float32),
+        )
+    if src_c.is_cuda:
+        lib = _load_or_build_lib()
+        if lib is not None:
+            out_row = torch.empty((r, c), device=src_c.device, dtype=fp8_dtype)
+            out_t = torch.empty((c, r), device=src_c.device, dtype=fp8_dtype) if need_t else empty_t
+            scale_out = torch.empty((), device=src_c.device, dtype=torch.float32)
+            amax_scratch = torch.empty((), device=src_c.device, dtype=torch.float32)
+            stream = torch.cuda.current_stream(src_c.device).cuda_stream
+            err = lib.launch_fp8_quant_bf16(
+                src_c.data_ptr(),
+                out_row.data_ptr(),
+                out_t.data_ptr() if need_t else 0,
+                scale_out.data_ptr(),
+                amax_scratch.data_ptr(),
+                r,
+                c,
+                float(eps),
+                1 if is_e5m2 else 0,
+                stream,
+            )
+            if err != 0:
+                raise RuntimeError(f"launch_fp8_quant_bf16 failed with CUDA error {err}")
+            return out_row, out_t, scale_out
+
+    # Graceful exact eager PyTorch fallback (CPU or no nvcc; still opaque to Inductor!)
+    fp8_max = 57344.0 if is_e5m2 else 448.0
+    xf = src_c.float()
+    amax = xf.abs().amax().clamp(min=eps)
+    scale_out = (amax / fp8_max).reshape(())
+    inv_scale = fp8_max / amax
+    out_row = (xf * inv_scale).clamp(-fp8_max, fp8_max).to(fp8_dtype).contiguous()
+    out_t = (
+        out_row.view(torch.uint8).t().contiguous().view(fp8_dtype) if need_t else empty_t
+    )
+    return out_row, out_t, scale_out
+
+
+def _run_rmsnorm_fp8_rstd_bf16_impl(
+    x_2d: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    quant_eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """1-pass RMSNorm + RSTD + Global-Amax -> FP8 E4M3 (exact dynamic per-tensor scaling)."""
+    x_c = (
+        x_2d
+        if (x_2d.dtype == torch.bfloat16 and x_2d.is_contiguous())
+        else x_2d.to(torch.bfloat16).contiguous()
+    )
+    w_c = (
+        norm_weight
+        if (norm_weight.dtype == torch.bfloat16 and norm_weight.is_contiguous())
+        else norm_weight.to(torch.bfloat16).contiguous()
+    )
+    m, k = int(x_c.shape[0]), int(x_c.shape[1])
+    if x_c.is_cuda and m > 0 and k > 0 and (k & 7) == 0 and k <= 8192:
+        lib = _load_or_build_lib()
+        if lib is not None and (x_c.data_ptr() & 15) == 0 and (w_c.data_ptr() & 15) == 0:
+            xn_tmp = torch.empty((m, k), device=x_c.device, dtype=torch.bfloat16)
+            out_fp8 = torch.empty((m, k), device=x_c.device, dtype=torch.float8_e4m3fn)
+            scale_out = torch.empty((), device=x_c.device, dtype=torch.float32)
+            rstd = torch.empty((m, 1), device=x_c.device, dtype=torch.float32)
+            amax_scratch = torch.empty((), device=x_c.device, dtype=torch.float32)
+            stream = torch.cuda.current_stream(x_c.device).cuda_stream
+            err = lib.launch_rmsnorm_fp8_rstd_bf16(
+                x_c.data_ptr(),
+                w_c.data_ptr(),
+                xn_tmp.data_ptr(),
+                out_fp8.data_ptr(),
+                scale_out.data_ptr(),
+                rstd.data_ptr(),
+                amax_scratch.data_ptr(),
+                m,
+                k,
+                float(norm_eps),
+                float(quant_eps),
+                stream,
+            )
+            if err != 0:
+                raise RuntimeError(f"launch_rmsnorm_fp8_rstd_bf16 failed with CUDA error {err}")
+            return out_fp8, scale_out, rstd
+
+    # Graceful exact PyTorch fallback
+    xf = x_c.float()
+    rstd = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + norm_eps)
+    xn = xf * rstd * w_c.float()
+    amax = xn.abs().amax().clamp(min=quant_eps)
+    scale_out = (amax / 448.0).reshape(())
+    out_fp8 = (xn * (448.0 / amax)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+    return out_fp8, scale_out, rstd
+
+
+def _run_swiglu_rmsnorm_fp8_rstd_bf16_impl(
+    gate_2d: torch.Tensor,
+    up_2d: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    quant_eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """1-pass SwiGLU + RMSNorm + RSTD + Global-Amax -> FP8 E4M3 (zero intermediate `h`)."""
+    g_c = (
+        gate_2d
+        if (gate_2d.dtype == torch.bfloat16 and gate_2d.is_contiguous())
+        else gate_2d.to(torch.bfloat16).contiguous()
+    )
+    u_c = (
+        up_2d
+        if (up_2d.dtype == torch.bfloat16 and up_2d.is_contiguous())
+        else up_2d.to(torch.bfloat16).contiguous()
+    )
+    w_c = (
+        norm_weight
+        if (norm_weight.dtype == torch.bfloat16 and norm_weight.is_contiguous())
+        else norm_weight.to(torch.bfloat16).contiguous()
+    )
+    m, k = int(g_c.shape[0]), int(g_c.shape[1])
+    if g_c.is_cuda and m > 0 and k > 0 and (k & 7) == 0 and k <= 8192:
+        lib = _load_or_build_lib()
+        if (
+            lib is not None
+            and (g_c.data_ptr() & 15) == 0
+            and (u_c.data_ptr() & 15) == 0
+            and (w_c.data_ptr() & 15) == 0
+        ):
+            hn_tmp = torch.empty((m, k), device=g_c.device, dtype=torch.bfloat16)
+            out_fp8 = torch.empty((m, k), device=g_c.device, dtype=torch.float8_e4m3fn)
+            scale_out = torch.empty((), device=g_c.device, dtype=torch.float32)
+            rstd = torch.empty((m, 1), device=g_c.device, dtype=torch.float32)
+            amax_scratch = torch.empty((), device=g_c.device, dtype=torch.float32)
+            stream = torch.cuda.current_stream(g_c.device).cuda_stream
+            err = lib.launch_swiglu_rmsnorm_fp8_rstd_bf16(
+                g_c.data_ptr(),
+                u_c.data_ptr(),
+                w_c.data_ptr(),
+                hn_tmp.data_ptr(),
+                out_fp8.data_ptr(),
+                scale_out.data_ptr(),
+                rstd.data_ptr(),
+                amax_scratch.data_ptr(),
+                m,
+                k,
+                float(norm_eps),
+                float(quant_eps),
+                stream,
+            )
+            if err != 0:
+                raise RuntimeError(
+                    f"launch_swiglu_rmsnorm_fp8_rstd_bf16 failed with CUDA error {err}"
+                )
+            return out_fp8, scale_out, rstd
+
+    # Graceful exact PyTorch fallback
+    gf = g_c.float()
+    hf = (gf * torch.sigmoid(gf)) * u_c.float()
+    rstd = torch.rsqrt(hf.pow(2).mean(dim=-1, keepdim=True) + norm_eps)
+    hn = hf * rstd * w_c.float()
+    amax = hn.abs().amax().clamp(min=quant_eps)
+    scale_out = (amax / 448.0).reshape(())
+    out_fp8 = (hn * (448.0 / amax)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+    return out_fp8, scale_out, rstd
+
+
+if _HAS_TORCH_CUSTOM_OP:
+
     @torch.library.custom_op(
         "lmm::transpose_1byte_2d",
         mutates_args=(),
@@ -2155,6 +2514,203 @@ if _HAS_TORCH_CUSTOM_OP:
     @_transpose_1byte_2d_op.register_fake
     def _transpose_1byte_2d_fake(src: torch.Tensor) -> torch.Tensor:
         return torch.empty((src.shape[1], src.shape[0]), device=src.device, dtype=src.dtype)
+
+    @torch.library.custom_op(
+        "lmm::fp8_quant_bf16",
+        mutates_args=(),
+        schema="(Tensor src, bool is_e5m2, float eps, bool need_t) -> (Tensor, Tensor, Tensor)",
+    )
+    def _fp8_quant_bf16_op(
+        src: torch.Tensor, is_e5m2: bool, eps: float, need_t: bool
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return _run_fp8_quant_bf16_impl(src, is_e5m2, eps, need_t)
+
+    @_fp8_quant_bf16_op.register_fake
+    def _fp8_quant_bf16_fake(
+        src: torch.Tensor, is_e5m2: bool, eps: float, need_t: bool
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        dt = torch.float8_e5m2 if is_e5m2 else torch.float8_e4m3fn
+        out_row = torch.empty((src.shape[0], src.shape[1]), device=src.device, dtype=dt)
+        out_t = (
+            torch.empty((src.shape[1], src.shape[0]), device=src.device, dtype=dt)
+            if need_t
+            else torch.empty((0,), device=src.device, dtype=dt)
+        )
+        scale = torch.empty((), device=src.device, dtype=torch.float32)
+        return out_row, out_t, scale
+
+    @torch.library.custom_op(
+        "lmm::rmsnorm_fp8_rstd_bf16",
+        mutates_args=(),
+        schema="(Tensor x, Tensor norm_w, float norm_eps, float quant_eps) -> (Tensor, Tensor, Tensor)",
+    )
+    def _rmsnorm_fp8_rstd_bf16_op(
+        x: torch.Tensor, norm_w: torch.Tensor, norm_eps: float, quant_eps: float
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return _run_rmsnorm_fp8_rstd_bf16_impl(x, norm_w, norm_eps, quant_eps)
+
+    @_rmsnorm_fp8_rstd_bf16_op.register_fake
+    def _rmsnorm_fp8_rstd_bf16_fake(
+        x: torch.Tensor, norm_w: torch.Tensor, norm_eps: float, quant_eps: float
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return (
+            torch.empty((x.shape[0], x.shape[1]), device=x.device, dtype=torch.float8_e4m3fn),
+            torch.empty((), device=x.device, dtype=torch.float32),
+            torch.empty((x.shape[0], 1), device=x.device, dtype=torch.float32),
+        )
+
+    @torch.library.custom_op(
+        "lmm::swiglu_rmsnorm_fp8_rstd_bf16",
+        mutates_args=(),
+        schema="(Tensor gate, Tensor up, Tensor norm_w, float norm_eps, float quant_eps) -> (Tensor, Tensor, Tensor)",
+    )
+    def _swiglu_rmsnorm_fp8_rstd_bf16_op(
+        gate: torch.Tensor,
+        up: torch.Tensor,
+        norm_w: torch.Tensor,
+        norm_eps: float,
+        quant_eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return _run_swiglu_rmsnorm_fp8_rstd_bf16_impl(gate, up, norm_w, norm_eps, quant_eps)
+
+    @_swiglu_rmsnorm_fp8_rstd_bf16_op.register_fake
+    def _swiglu_rmsnorm_fp8_rstd_bf16_fake(
+        gate: torch.Tensor,
+        up: torch.Tensor,
+        norm_w: torch.Tensor,
+        norm_eps: float,
+        quant_eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return (
+            torch.empty((gate.shape[0], gate.shape[1]), device=gate.device, dtype=torch.float8_e4m3fn),
+            torch.empty((), device=gate.device, dtype=torch.float32),
+            torch.empty((gate.shape[0], 1), device=gate.device, dtype=torch.float32),
+        )
+
+    @torch.library.custom_op(
+        "lmm::rmsnorm_bwd_scaled_bf16",
+        mutates_args=(),
+        schema="(Tensor dx_raw, Tensor? sw, Tensor x, Tensor norm_w, Tensor rstd, bool need_dx, bool need_dw, bool dw_fp32) -> (Tensor, Tensor)",
+    )
+    def _rmsnorm_bwd_scaled_bf16_op(
+        dx_raw: torch.Tensor,
+        sw: Optional[torch.Tensor],
+        x: torch.Tensor,
+        norm_w: torch.Tensor,
+        rstd: torch.Tensor,
+        need_dx: bool,
+        need_dw: bool,
+        dw_fp32: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return _run_rmsnorm_bwd_scaled_bf16_impl(
+            dx_raw, sw, x, norm_w, rstd, need_dx, need_dw, dw_fp32
+        )
+
+    @_rmsnorm_bwd_scaled_bf16_op.register_fake
+    def _rmsnorm_bwd_scaled_bf16_fake(
+        dx_raw: torch.Tensor,
+        sw: Optional[torch.Tensor],
+        x: torch.Tensor,
+        norm_w: torch.Tensor,
+        rstd: torch.Tensor,
+        need_dx: bool,
+        need_dw: bool,
+        dw_fp32: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        dw_dt = torch.float32 if dw_fp32 else torch.bfloat16
+        return (
+            torch.empty_like(x) if need_dx else torch.empty((0,), device=x.device, dtype=torch.bfloat16),
+            torch.empty((x.shape[1],), device=x.device, dtype=dw_dt) if need_dw else torch.empty((0,), device=x.device, dtype=dw_dt),
+        )
+
+    @torch.library.custom_op(
+        "lmm::swiglu_rmsnorm_bwd_scaled_bf16",
+        mutates_args=(),
+        schema="(Tensor dx_raw, Tensor? sw, Tensor gate, Tensor up, Tensor norm_w, Tensor rstd, bool need_dg, bool need_du, bool need_dw, bool dw_fp32) -> (Tensor, Tensor, Tensor)",
+    )
+    def _swiglu_rmsnorm_bwd_scaled_bf16_op(
+        dx_raw: torch.Tensor,
+        sw: Optional[torch.Tensor],
+        gate: torch.Tensor,
+        up: torch.Tensor,
+        norm_w: torch.Tensor,
+        rstd: torch.Tensor,
+        need_dg: bool,
+        need_du: bool,
+        need_dw: bool,
+        dw_fp32: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return _run_swiglu_rmsnorm_bwd_scaled_bf16_impl(
+            dx_raw, sw, gate, up, norm_w, rstd, need_dg, need_du, need_dw, dw_fp32
+        )
+
+    @_swiglu_rmsnorm_bwd_scaled_bf16_op.register_fake
+    def _swiglu_rmsnorm_bwd_scaled_bf16_fake(
+        dx_raw: torch.Tensor,
+        sw: Optional[torch.Tensor],
+        gate: torch.Tensor,
+        up: torch.Tensor,
+        norm_w: torch.Tensor,
+        rstd: torch.Tensor,
+        need_dg: bool,
+        need_du: bool,
+        need_dw: bool,
+        dw_fp32: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        dw_dt = torch.float32 if dw_fp32 else torch.bfloat16
+        return (
+            torch.empty_like(gate) if need_dg else torch.empty((0,), device=gate.device, dtype=torch.bfloat16),
+            torch.empty_like(up) if need_du else torch.empty((0,), device=up.device, dtype=torch.bfloat16),
+            torch.empty((gate.shape[1],), device=gate.device, dtype=dw_dt) if need_dw else torch.empty((0,), device=gate.device, dtype=dw_dt),
+        )
+
+
+def cuda_fp8_quant_bf16(
+    src_2d: torch.Tensor,
+    fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+    eps: float = 1e-12,
+    *,
+    need_t: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    """Opaque, compile- & CUDAGraph-safe exact dynamic FP8 quantizer (+ optional fused 1-pass transpose).
+
+    Returns `(out_row [R, C], out_t [C, R] or None, scale_fp32 ())`.
+    """
+    is_e5m2 = fp8_dtype == torch.float8_e5m2
+    if torch.compiler.is_compiling() and _HAS_TORCH_CUSTOM_OP:
+        out_row, out_t, scale = _fp8_quant_bf16_op(src_2d, bool(is_e5m2), float(eps), bool(need_t))
+        return out_row, (out_t if need_t else None), scale
+    out_row, out_t, scale = _run_fp8_quant_bf16_impl(src_2d, bool(is_e5m2), float(eps), bool(need_t))
+    return out_row, (out_t if need_t else None), scale
+
+
+def cuda_rmsnorm_fp8_rstd_bf16(
+    x_2d: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float = 1e-5,
+    quant_eps: float = 1e-5,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Opaque, compile- & CUDAGraph-safe 1-pass RMSNorm + RSTD + Global-Amax -> FP8 E4M3."""
+    if torch.compiler.is_compiling() and _HAS_TORCH_CUSTOM_OP:
+        return _rmsnorm_fp8_rstd_bf16_op(x_2d, norm_weight, float(norm_eps), float(quant_eps))
+    return _run_rmsnorm_fp8_rstd_bf16_impl(x_2d, norm_weight, float(norm_eps), float(quant_eps))
+
+
+def cuda_swiglu_rmsnorm_fp8_rstd_bf16(
+    gate_2d: torch.Tensor,
+    up_2d: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float = 1e-5,
+    quant_eps: float = 1e-5,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Opaque, compile- & CUDAGraph-safe 1-pass SwiGLU + RMSNorm + RSTD + Global-Amax -> FP8 E4M3."""
+    if torch.compiler.is_compiling() and _HAS_TORCH_CUSTOM_OP:
+        return _swiglu_rmsnorm_fp8_rstd_bf16_op(
+            gate_2d, up_2d, norm_weight, float(norm_eps), float(quant_eps)
+        )
+    return _run_swiglu_rmsnorm_fp8_rstd_bf16_impl(
+        gate_2d, up_2d, norm_weight, float(norm_eps), float(quant_eps)
+    )
 
 
 def cuda_transpose_1byte_2d(src: torch.Tensor) -> torch.Tensor:

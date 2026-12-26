@@ -23,7 +23,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .bitlinear import RMSNorm, prequantize_shared_act
+from .bitlinear import RMSNorm, prequantize_shared_act, prequantize_shared_fp8
 from .triton_kernels import (
     fused_mla_kv_assemble,
     fused_mla_q_rope_transpose,
@@ -164,13 +164,24 @@ class MultiHeadLatentAttention(nn.Module):
             )
             else None
         )
+        shared_fp8 = (
+            prequantize_shared_fp8(x, eps=self.w_dq.eps)
+            if (
+                shared_prequant is None
+                and getattr(self.w_dq, "accepts_prequant_fp8", False)
+                and getattr(self.w_dkv, "accepts_prequant_fp8", False)
+                and self.w_dq.eps == self.w_dkv.eps
+            )
+            else None
+        )
 
         # 1. Compressed Query -> fused (B, H, T, d_nope + d_rope)
-        dq_out = (
-            self.w_dq(x, prequant_act=shared_prequant)
-            if shared_prequant is not None
-            else self.w_dq(x)
-        )
+        if shared_prequant is not None:
+            dq_out = self.w_dq(x, prequant_act=shared_prequant)
+        elif shared_fp8 is not None:
+            dq_out = self.w_dq(x, prequant_fp8=shared_fp8)
+        else:
+            dq_out = self.w_dq(x)
         if getattr(self.w_uq, "accepts_fused_in_norm", False) and dq_out.is_cuda:
             q_proj_out = self.w_uq(dq_out, fused_in_norm=self.q_norm)
         else:
@@ -182,11 +193,12 @@ class MultiHeadLatentAttention(nn.Module):
         )
 
         # 2. Compressed Latent KV + Decoupled Shared k_rope
-        dkv_out = (
-            self.w_dkv(x, prequant_act=shared_prequant)
-            if shared_prequant is not None
-            else self.w_dkv(x)
-        )
+        if shared_prequant is not None:
+            dkv_out = self.w_dkv(x, prequant_act=shared_prequant)
+        elif shared_fp8 is not None:
+            dkv_out = self.w_dkv(x, prequant_fp8=shared_fp8)
+        else:
+            dkv_out = self.w_dkv(x)
         if not torch.is_autocast_enabled() and self.w_kr.weight.dtype != x.dtype:
             k_rope_proj = F.linear(x, self.w_kr.weight.to(x.dtype))
         else:

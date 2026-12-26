@@ -653,6 +653,7 @@ def train_streaming(
             f"FP8(backend={cfg.model.bitlinear.matmul_backend}, "
             f"bwd={cfg.model.bitlinear.fp8_backward}, "
             f"grad={cfg.model.bitlinear.fp8_grad_dtype}, "
+            f"fast_accum={cfg.model.bitlinear.fp8_fast_accum}, "
             f"hw_ready={supports_fp8_matmul(device)}) | "
             f"MatmulPrec={torch.get_float32_matmul_precision()}"
         )

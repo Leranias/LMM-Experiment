@@ -613,6 +613,7 @@ def run_profile(
         f"FP8(backend={cfg.model.bitlinear.matmul_backend}, "
         f"bwd={cfg.model.bitlinear.fp8_backward}, "
         f"grad={cfg.model.bitlinear.fp8_grad_dtype}, "
+        f"fast_accum={cfg.model.bitlinear.fp8_fast_accum}, "
         f"hw_ready={supports_fp8_matmul(device)}) | "
         f"Compile={compile_desc}"
     )
@@ -743,6 +744,8 @@ def run_profile(
                         device=device,
                         eos_id_int=eos_id_int,
                         record_events=False,
+                        uses_cudagraphs=uses_cudagraphs,
+                        cache_compute_dtype=cache_compute_dtype,
                     )
                 _sync_device(device)
 

@@ -20,7 +20,7 @@ import torch.utils.checkpoint as ckpt_utils
 
 from src.config import ModelConfig
 
-from .bitlinear import BitLinear, RMSNorm, prequantize_shared_act
+from .bitlinear import BitLinear, RMSNorm, prequantize_shared_act, prequantize_shared_fp8
 from .chunked_ce import chunked_linear_cross_entropy
 from .engram import EngramTable
 from .mamba_adapter import MambaContextAdapter
@@ -76,6 +76,7 @@ def _build_linear(
             cutlass_int8_backward_dx=cfg.bitlinear.cutlass_int8_backward_dx,
             fp8_backward=cfg.bitlinear.fp8_backward,
             fp8_grad_dtype=cfg.bitlinear.fp8_grad_dtype,
+            fp8_fast_accum=cfg.bitlinear.fp8_fast_accum,
         )
     if mode == "lowrank_bitlinear":
         assert cfg.bitlinear.target_bits is not None
@@ -96,6 +97,7 @@ def _build_linear(
             cutlass_int8_backward_dx=cfg.bitlinear.cutlass_int8_backward_dx,
             fp8_backward=cfg.bitlinear.fp8_backward,
             fp8_grad_dtype=cfg.bitlinear.fp8_grad_dtype,
+            fp8_fast_accum=cfg.bitlinear.fp8_fast_accum,
         )
     if mode == "codebook":
         assert cfg.bitlinear.codebook_size is not None
@@ -258,14 +260,30 @@ class SwiGLUMLP(nn.Module):
             )
             gate = self.gate_proj(x, prequant_act=prequant)
             up = self.up_proj(x, prequant_act=prequant)
+        elif (
+            getattr(self.gate_proj, "accepts_prequant_fp8", False)
+            and getattr(self.up_proj, "accepts_prequant_fp8", False)
+            and self.gate_proj.eps == self.up_proj.eps
+        ):
+            prequant_fp8 = prequantize_shared_fp8(x, eps=self.gate_proj.eps)
+            if prequant_fp8 is not None:
+                gate = self.gate_proj(x, prequant_fp8=prequant_fp8)
+                up = self.up_proj(x, prequant_fp8=prequant_fp8)
+            else:
+                gate = self.gate_proj(x)
+                up = self.up_proj(x)
         else:
             gate = self.gate_proj(x)
             up = self.up_proj(x)
         if (
-            self.use_triton_swiglu
-            and gate.shape == up.shape
+            gate.shape == up.shape
             and gate.is_cuda
             and getattr(self.down_proj, "accepts_fused_swiglu", False)
+            and (
+                self.use_triton_swiglu
+                or getattr(self.down_proj, "use_fp8_mm", False)
+                or getattr(self.down_proj, "use_fp8_mm_a", False)
+            )
         ):
             return self.down_proj.forward_from_swiglu(gate, up)
         if self.use_triton_swiglu:

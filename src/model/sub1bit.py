@@ -22,7 +22,9 @@ import torch.nn.functional as F
 
 from .bitlinear import (
     FastTernaryLinearFn,
+    FusedRMSNormFP8LinearFn,
     FusedRMSNormTernaryLinearFn,
+    FusedSwiGLURMSNormFP8LinearFn,
     FusedSwiGLURMSNormTernaryLinearFn,
     Int8TernaryLinearFn,
     RMSNorm,
@@ -73,6 +75,7 @@ class LowRankBitLinear(nn.Module):
         cutlass_int8_backward_dx: bool = False,
         fp8_backward: bool = False,
         fp8_grad_dtype: str = "e5m2",
+        fp8_fast_accum: bool = False,
     ) -> None:
         super().__init__()
         if target_bits <= 0.0 or target_bits >= TERNARY_BITS:
@@ -154,6 +157,8 @@ class LowRankBitLinear(nn.Module):
         self.use_fp8_bwd_a = bool(fp8_backward) and self.use_fp8_mm_a and self.fast_ternary_autograd
         self.use_fp8_bwd_b = bool(fp8_backward) and self.use_fp8_mm_b and self.fast_ternary_autograd
         self.fp8_grad_dtype = str(fp8_grad_dtype).lower()
+        self.fp8_fast_accum_a = bool(fp8_fast_accum) and self.use_fp8_mm_a
+        self.fp8_fast_accum_b = bool(fp8_fast_accum) and self.use_fp8_mm_b
         self._cache_key_a: tuple[int, int, torch.device, torch.dtype] | None = None
         self._cached_wa_i8: torch.Tensor | None = None
         self._cached_wa_i8_t: torch.Tensor | None = None
@@ -515,14 +520,26 @@ class LowRankBitLinear(nn.Module):
         return self.in_norm is None and self.fast_ternary_autograd and not self.use_fp8_mm_a
 
     @property
+    def accepts_prequant_fp8(self) -> bool:
+        """True when sibling projections can share one FP8 E4M3 quantization of a normalized input."""
+        return self.in_norm is None and self.fast_ternary_autograd and self.use_fp8_mm_a
+
+    @property
     def accepts_fused_in_norm(self) -> bool:
-        """True when an external input RMSNorm can be fused into FusedRMSNormTernaryLinearFn."""
-        return self.in_norm is None and self.fast_ternary_autograd and not self.use_fp8_mm_a
+        """True when an external input RMSNorm can be fused into FusedRMSNorm(Ternary|FP8)LinearFn."""
+        return self.in_norm is None and self.fast_ternary_autograd
 
     @property
     def accepts_fused_swiglu(self) -> bool:
         """True when SwiGLU(gate, up) can fuse directly into `in_norm` + `weight_a`."""
-        return self.in_norm is not None and self.fast_ternary_autograd and not self.use_fp8_mm_a
+        return self.in_norm is not None and self.fast_ternary_autograd
+
+    @staticmethod
+    def _can_run_fp8_shape(x: torch.Tensor, k: int, n: int, use_fp8: bool) -> bool:
+        if not (use_fp8 and x.is_cuda and supports_fp8_matmul(x.device)):
+            return False
+        m = x.numel() // k if k > 0 else 0
+        return m >= 16 and (m % 16 == 0) and (k % 16 == 0) and (n % 16 == 0)
 
     def forward_from_swiglu(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
         """Execute fused `self(silu(gate) * up)` without materializing intermediate `[M, K]` BF16."""
@@ -532,31 +549,71 @@ class LowRankBitLinear(nn.Module):
             if torch.is_autocast_enabled()
             else gate.dtype
         )
-        cwa, csa, cwas, cwat, _, _ = self._get_cached_a(out_dtype_a)
-        mid = FusedSwiGLURMSNormTernaryLinearFn.apply(
-            gate,
-            up,
-            self.in_norm.weight,
-            self.weight_a,
-            None,
-            self.in_norm.eps,
-            self.eps,
-            False,
-            self.use_int8_mm_a,
-            self.use_triton_kernels,
-            cwa,
-            csa,
-            cwas,
-            self.use_fused_int8_fwd_a,
-            self.use_int8_bwd_dx_a,
-            cwat,
-        )
+        cwa, csa, cwas, cwat, cwa_fp8, cwa_fp8_t = self._get_cached_a(out_dtype_a)
+        if self._can_run_fp8_shape(gate, self.in_features, self.rank, self.use_fp8_mm_a):
+            mid = FusedSwiGLURMSNormFP8LinearFn.apply(
+                gate,
+                up,
+                self.in_norm.weight,
+                self.weight_a,
+                None,
+                self.in_norm.eps,
+                self.eps,
+                False,
+                self.use_triton_kernels,
+                cwa,
+                csa,
+                cwas,
+                cwa_fp8,
+                cwa_fp8_t,
+                self.use_fp8_bwd_a,
+                self.fp8_grad_dtype,
+                self.fp8_fast_accum_a,
+            )
+        else:
+            mid = FusedSwiGLURMSNormTernaryLinearFn.apply(
+                gate,
+                up,
+                self.in_norm.weight,
+                self.weight_a,
+                None,
+                self.in_norm.eps,
+                self.eps,
+                False,
+                self.use_int8_mm_a,
+                self.use_triton_kernels,
+                cwa,
+                csa,
+                cwas,
+                self.use_fused_int8_fwd_a,
+                self.use_int8_bwd_dx_a,
+                cwat,
+            )
         out_dtype_b = (
             torch.get_autocast_dtype(mid.device.type)
             if torch.is_autocast_enabled()
             else mid.dtype
         )
         cwb, csb, cwbs, cwbt, cwb_fp8, cwb_fp8_t = self._get_cached_b(out_dtype_b)
+        if self._can_run_fp8_shape(mid, self.rank, self.out_features, self.use_fp8_mm_b):
+            return FusedRMSNormFP8LinearFn.apply(
+                mid,
+                self.mid_norm.weight,
+                self.weight_b,
+                self.bias,
+                self.mid_norm.eps,
+                self.eps,
+                False,
+                self.use_triton_kernels,
+                cwb,
+                csb,
+                cwbs,
+                cwb_fp8,
+                cwb_fp8_t,
+                self.use_fp8_bwd_b,
+                self.fp8_grad_dtype,
+                self.fp8_fast_accum_b,
+            )
         if not self.use_fp8_mm_b and mid.is_cuda:
             return FusedRMSNormTernaryLinearFn.apply(
                 mid,
@@ -597,6 +654,9 @@ class LowRankBitLinear(nn.Module):
             self.fp8_grad_dtype,
             cwb_fp8,
             cwb_fp8_t,
+            None,
+            None,
+            self.fp8_fast_accum_b,
         )
 
     def forward(
@@ -604,6 +664,7 @@ class LowRankBitLinear(nn.Module):
         x: torch.Tensor,
         *,
         prequant_act: tuple[torch.Tensor, torch.Tensor] | None = None,
+        prequant_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
         fused_in_norm: RMSNorm | None = None,
     ) -> torch.Tensor:
         eff_in_norm = self.in_norm if self.in_norm is not None else fused_in_norm
@@ -614,7 +675,28 @@ class LowRankBitLinear(nn.Module):
                 else x.dtype
             )
             cwa, csa, cwas, cwat, cwa_fp8, cwa_fp8_t = self._get_cached_a(out_dtype_a)
-            if eff_in_norm is not None and not self.use_fp8_mm_a and x.is_cuda:
+            if eff_in_norm is not None and x.is_cuda and self._can_run_fp8_shape(
+                x, self.in_features, self.rank, self.use_fp8_mm_a
+            ):
+                mid = FusedRMSNormFP8LinearFn.apply(
+                    x,
+                    eff_in_norm.weight,
+                    self.weight_a,
+                    None,
+                    eff_in_norm.eps,
+                    self.eps,
+                    False,
+                    self.use_triton_kernels,
+                    cwa,
+                    csa,
+                    cwas,
+                    cwa_fp8,
+                    cwa_fp8_t,
+                    self.use_fp8_bwd_a,
+                    self.fp8_grad_dtype,
+                    self.fp8_fast_accum_a,
+                )
+            elif eff_in_norm is not None and not self.use_fp8_mm_a and x.is_cuda:
                 mid = FusedRMSNormTernaryLinearFn.apply(
                     x,
                     eff_in_norm.weight,
@@ -639,6 +721,11 @@ class LowRankBitLinear(nn.Module):
                     if (prequant_act is not None and eff_in_norm is None)
                     else (None, None)
                 )
+                pq_fp8, pq_sx_fp8 = (
+                    prequant_fp8
+                    if (prequant_fp8 is not None and eff_in_norm is None)
+                    else (None, None)
+                )
                 mid = FastTernaryLinearFn.apply(
                     x_norm,
                     self.weight_a,
@@ -660,6 +747,9 @@ class LowRankBitLinear(nn.Module):
                     self.fp8_grad_dtype,
                     cwa_fp8,
                     cwa_fp8_t,
+                    pq_fp8,
+                    pq_sx_fp8,
+                    self.fp8_fast_accum_a,
                 )
         elif self.use_int8_mm_a:
             x_norm = x if eff_in_norm is None else eff_in_norm(x)
@@ -679,6 +769,25 @@ class LowRankBitLinear(nn.Module):
                 else mid.dtype
             )
             cwb, csb, cwbs, cwbt, cwb_fp8, cwb_fp8_t = self._get_cached_b(out_dtype_b)
+            if self._can_run_fp8_shape(mid, self.rank, self.out_features, self.use_fp8_mm_b):
+                return FusedRMSNormFP8LinearFn.apply(
+                    mid,
+                    self.mid_norm.weight,
+                    self.weight_b,
+                    self.bias,
+                    self.mid_norm.eps,
+                    self.eps,
+                    False,
+                    self.use_triton_kernels,
+                    cwb,
+                    csb,
+                    cwbs,
+                    cwb_fp8,
+                    cwb_fp8_t,
+                    self.use_fp8_bwd_b,
+                    self.fp8_grad_dtype,
+                    self.fp8_fast_accum_b,
+                )
             if not self.use_fp8_mm_b and mid.is_cuda:
                 return FusedRMSNormTernaryLinearFn.apply(
                     mid,
@@ -719,6 +828,9 @@ class LowRankBitLinear(nn.Module):
                 self.fp8_grad_dtype,
                 cwb_fp8,
                 cwb_fp8_t,
+                None,
+                None,
+                self.fp8_fast_accum_b,
             )
 
         mid_norm = self.mid_norm(mid)

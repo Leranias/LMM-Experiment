@@ -1795,6 +1795,11 @@ def test_fp8_backward_config_validation_cublaslt_contract_20step_drift_and_resum
     torch._dynamo.reset()
     scaled_mm_counts = {"fwd": 0, "bwd": 0}
     transpose_op_counts = {"fwd": 0, "bwd": 0}
+    fp8_quant_counts = {"fwd": 0, "bwd": 0}
+    rmsnorm_fp8_counts = {"fwd": 0, "bwd": 0}
+    swiglu_fp8_counts = {"fwd": 0, "bwd": 0}
+    rmsnorm_bwd_counts = {"fwd": 0, "bwd": 0}
+    swiglu_bwd_counts = {"fwd": 0, "bwd": 0}
 
     def _inspect_graph(gm: torch.fx.GraphModule, key: str) -> Any:
         for node in gm.graph.nodes:
@@ -1803,6 +1808,16 @@ def test_fp8_backward_config_validation_cublaslt_contract_20step_drift_and_resum
                 scaled_mm_counts[key] += 1
             if node.op == "call_function" and "transpose_1byte_2d" in target_s:
                 transpose_op_counts[key] += 1
+            if node.op == "call_function" and "fp8_quant_bf16" in target_s:
+                fp8_quant_counts[key] += 1
+            if node.op == "call_function" and "swiglu_rmsnorm_fp8_rstd_bf16" in target_s:
+                swiglu_fp8_counts[key] += 1
+            elif node.op == "call_function" and "rmsnorm_fp8_rstd_bf16" in target_s:
+                rmsnorm_fp8_counts[key] += 1
+            if node.op == "call_function" and "swiglu_rmsnorm_bwd_scaled_bf16" in target_s:
+                swiglu_bwd_counts[key] += 1
+            elif node.op == "call_function" and "rmsnorm_bwd_scaled_bf16" in target_s:
+                rmsnorm_bwd_counts[key] += 1
             # Guard against direct int8 -> fp8 casts in Inductor/Triton graphs
             if node.op == "call_function" and "_to_copy" in target_s:
                 dst_dt = node.kwargs.get("dtype")
@@ -1842,14 +1857,25 @@ def test_fp8_backward_config_validation_cublaslt_contract_20step_drift_and_resum
             fake_loss = compiled_m(input_ids=fake_ids, labels=fake_ids, return_logits=False)["loss"]
         fake_loss.backward()
 
-    # 4L MLA (2 Edge BitLinear + 2 Inner LowRankBitLinear):
-    # Each Edge block has 8 BitLinear projections (w_dq, w_uq, w_dkv, w_ukv, w_o, gate, up, down) = 8 FP8 GEMMs;
+    # 4L MLA (2 Edge BitLinear + 2 Inner LowRankBitLinear, skip_redundant_double_norm=True):
+    # Each Edge block has 8 BitLinear projections = 8 FP8 GEMMs;
     # Each Inner block has 8 LowRankBitLinear projections x 2 (A & B) = 16 FP8 GEMMs -> 48 fwd, 96 bwd!
+    # With Packets 1-3:
+    # - Fwd: 8 shared pre-quants (w_dq/w_dkv + gate/up) + 28 fused RMSNorm+FP8 (q_norm, kv_norm, w_o, mid_norm)
+    #   + 4 fused SwiGLU+RMSNorm+FP8 (down_proj) = 40 quant ops instead of 48!
+    # - Bwd: 48 fused dual-output dy quant+transpose (`lmm::fp8_quant_bf16`), 48 opaque x_t transposes
+    #   (`lmm::transpose_1byte_2d`), 28 fused RMSNorm bwds, and 4 fused SwiGLU+RMSNorm bwds!
     assert scaled_mm_counts["fwd"] == 48, f"Expected 48 fwd _scaled_mm, got {scaled_mm_counts}"
     assert scaled_mm_counts["bwd"] == 96, f"Expected 96 bwd _scaled_mm, got {scaled_mm_counts}"
-    assert transpose_op_counts["bwd"] == 96, (
-        f"Expected 96 opaque lmm::transpose_1byte_2d calls in bwd (dy_t + x_t per layer), got {transpose_op_counts}"
+    assert fp8_quant_counts["fwd"] == 8, f"Expected 8 shared fwd fp8_quant_bf16, got {fp8_quant_counts}"
+    assert fp8_quant_counts["bwd"] == 48, f"Expected 48 fused bwd dy fp8_quant_bf16, got {fp8_quant_counts}"
+    assert transpose_op_counts["bwd"] == 48, (
+        f"Expected 48 opaque lmm::transpose_1byte_2d calls in bwd (x_t only; dy_t is fused), got {transpose_op_counts}"
     )
+    assert rmsnorm_fp8_counts["fwd"] == 28, f"Expected 28 fused fwd rmsnorm_fp8, got {rmsnorm_fp8_counts}"
+    assert swiglu_fp8_counts["fwd"] == 4, f"Expected 4 fused fwd swiglu_rmsnorm_fp8, got {swiglu_fp8_counts}"
+    assert rmsnorm_bwd_counts["bwd"] == 28, f"Expected 28 fused bwd rmsnorm_bwd_scaled, got {rmsnorm_bwd_counts}"
+    assert swiglu_bwd_counts["bwd"] == 4, f"Expected 4 fused bwd swiglu_rmsnorm_bwd_scaled, got {swiglu_bwd_counts}"
     torch._dynamo.reset()
 
     # 5. Verify in-place FP8 weight cache pointer stability & regional_cudagraphs compatibility
@@ -1984,7 +2010,7 @@ def test_fp8_transpose_1byte_2d_bit_exact_cudagraphs_and_no_dual_layout_fusion(
                 lr.refresh_quantized_weight_cache(torch.bfloat16, enable_compiled_cache=True)
             x = torch.randn(2, 64, 2048, device=device, dtype=torch.bfloat16, requires_grad=True)
 
-            stats = {"fwd_tr": 0, "bwd_tr": 0, "bwd_mm": 0}
+            stats = {"fwd_tr": 0, "bwd_tr": 0, "bwd_mm": 0, "bwd_q": 0, "fwd_rn": 0, "bwd_rn": 0}
 
             def _check(gm: torch.fx.GraphModule, phase: str) -> Any:
                 for node in gm.graph.nodes:
@@ -1993,6 +2019,12 @@ def test_fp8_transpose_1byte_2d_bit_exact_cudagraphs_and_no_dual_layout_fusion(
                         stats[f"{phase}_tr"] += 1
                     if node.op == "call_function" and phase == "bwd" and "_scaled_mm" in ts:
                         stats["bwd_mm"] += 1
+                    if node.op == "call_function" and phase == "bwd" and "fp8_quant_bf16" in ts:
+                        stats["bwd_q"] += 1
+                    if node.op == "call_function" and phase == "fwd" and "rmsnorm_fp8_rstd_bf16" in ts:
+                        stats["fwd_rn"] += 1
+                    if node.op == "call_function" and phase == "bwd" and "rmsnorm_bwd_scaled_bf16" in ts:
+                        stats["bwd_rn"] += 1
                     if node.op == "call_function" and "aten.clone" in ts and node.args:
                         val = getattr(node, "meta", {}).get("val")
                         if val is not None and val.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
@@ -2020,11 +2052,14 @@ def test_fp8_transpose_1byte_2d_bit_exact_cudagraphs_and_no_dual_layout_fusion(
                 fy.sum().backward()
 
             assert stats["bwd_mm"] == 4
+            assert stats["bwd_q"] == 2
+            assert stats["fwd_rn"] == 2 and stats["bwd_rn"] == 2
             if cache_w:
-                assert stats["fwd_tr"] == 0 and stats["bwd_tr"] == 4
+                # x_t for A and B (dy_t is produced in-pass by lmm::fp8_quant_bf16)
+                assert stats["fwd_tr"] == 0 and stats["bwd_tr"] == 2
             else:
                 # AOTAutograd min-cut partitioner may place w_a_t / w_b_t in fwd or bwd
-                assert stats["fwd_tr"] + stats["bwd_tr"] == 6
+                assert stats["fwd_tr"] + stats["bwd_tr"] == 4
             torch._dynamo.reset()
 
     # 4. Live GA=4 CUDAGraph parity on LowRankBitLinear (w_o shape) for both e5m2 & e4m3
@@ -2102,3 +2137,368 @@ def test_fp8_transpose_1byte_2d_bit_exact_cudagraphs_and_no_dual_layout_fusion(
                 f"CUDAGraph GA=4 grad mismatch on {ne} ({gdtype})"
             )
     torch._dynamo.reset()
+
+
+def test_fp8_blackwell_packets_1_to_4_exact_dynamic_fusions_and_fast_accum(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Comprehensive verification of Blackwell sm_120 FP8 Packets 1–4 (100% exact dynamic scaling).
+
+    Covers:
+      - Packet 4: `fp8_fast_accum` default `False` + strict config validation + forwarding to `_scaled_mm`.
+      - Packet 2: CUDA C exact dynamic `cuda_fp8_quant_bf16` (single + fused dual-output),
+        `cuda_rmsnorm_fp8_rstd_bf16`, `cuda_swiglu_rmsnorm_fp8_rstd_bf16`, and 64x64 vec4 transpose.
+      - Packet 3: `FusedRMSNormFP8LinearFn` & `FusedSwiGLURMSNormFP8LinearFn` fwd+bwd parity
+        (both `use_fp8_bwd=True` and `False`, `requires_grad=False` inputs, `bias=True`, `M=1` fallback).
+      - Packet 1: Shared-input `prequantize_shared_fp8` in `MultiHeadLatentAttention` (`w_dq`/`w_dkv`)
+        and `SwiGLUMLP` (`gate_proj`/`up_proj`), plus `M=1` decode (`use_cache=True`) safety.
+      - 1B `p4_1b_v2_maxspeed.yaml` meta-device `state_dict` parity (exact 890 keys, 0 new keys).
+    """
+    import torch.nn.functional as F
+    from src.model import bitlinear as bl_mod
+    from src.model import cuda_kernels as ck_mod
+    from src.model import dummy_model as dm_mod
+    from src.model import mla as mla_mod
+    from src.model import sub1bit as s1_mod
+    from src.model import triton_kernels as tk_mod
+
+    # 1. Packet 4: fp8_fast_accum defaults to False everywhere & validates strictly
+    raw_def = _make_tiny_mla_raw(tmp_path, train_on_context=True)
+    cfg_def = parse_train_config(raw_def)
+    assert cfg_def.model.bitlinear.fp8_fast_accum is False
+
+    raw_1b = yaml.safe_load((ROOT_DIR / "configs" / "p4_1b_v2_maxspeed.yaml").read_text(encoding="utf-8"))
+    cfg_1b_base = parse_train_config(raw_1b)
+    assert cfg_1b_base.model.bitlinear.fp8_fast_accum is False
+
+    raw_bad_fa = _make_tiny_mla_raw(tmp_path, train_on_context=True)
+    raw_bad_fa["model"]["bitlinear"]["matmul_backend"] = "auto"
+    raw_bad_fa["model"]["bitlinear"]["fp8_fast_accum"] = True
+    with pytest.raises(ConfigValidationError, match="fp8_fast_accum"):
+        parse_train_config(raw_bad_fa)
+
+    # 2. 1B meta-device state_dict key/shape exact parity (890 keys, 0 new keys)
+    raw_1b_fp8 = yaml.safe_load((ROOT_DIR / "configs" / "p4_1b_v2_maxspeed.yaml").read_text(encoding="utf-8"))
+    raw_1b_fp8["model"]["bitlinear"]["matmul_backend"] = "fp8"
+    raw_1b_fp8["model"]["bitlinear"]["fp8_backward"] = True
+    raw_1b_fp8["model"]["bitlinear"]["fp8_grad_dtype"] = "e5m2"
+    raw_1b_fp8["model"]["bitlinear"]["fp8_fast_accum"] = False
+    cfg_1b_fp8 = parse_train_config(raw_1b_fp8)
+    with torch.device("meta"):
+        m_1b_base = DummyQwenHybridModel(cfg_1b_base.model)
+        m_1b_fp8 = DummyQwenHybridModel(cfg_1b_fp8.model)
+    sd_base = m_1b_base.state_dict()
+    sd_fp8 = m_1b_fp8.state_dict()
+    assert len(sd_base) == 890
+    assert list(sd_base.keys()) == list(sd_fp8.keys())
+    for k in sd_base:
+        assert sd_base[k].shape == sd_fp8[k].shape
+
+    if not torch.cuda.is_available():
+        return
+
+    device = torch.device("cuda")
+    real_fp8_hw = tk_mod.supports_fp8_matmul(device)
+
+    # 3. Packet 2: Exact dynamic CUDA C FP8 kernels (single, dual, all-zero, RMSNorm+FP8, SwiGLU+RMSNorm+FP8)
+    torch.manual_seed(77)
+    for dt, fp8_max in ((torch.float8_e4m3fn, 448.0), (torch.float8_e5m2, 57344.0)):
+        for r, c in ((512, 2048), (128, 576), (37, 131)):
+            x = torch.randn(r, c, device=device, dtype=torch.bfloat16) * 3.5
+            xf = x.float()
+            amax = xf.abs().amax().clamp(min=1e-12)
+            ref_scale = amax / fp8_max
+            ref_row = (xf * (fp8_max / amax)).clamp(-fp8_max, fp8_max).to(dt)
+            ref_t = ref_row.view(torch.uint8).t().contiguous()
+
+            out_r1, out_t1, s1 = ck_mod.cuda_fp8_quant_bf16(x, dt, 1e-12, need_t=False)
+            assert out_t1 is None
+            assert torch.equal(out_r1.view(torch.uint8), ref_row.view(torch.uint8))
+            assert torch.allclose(s1, ref_scale, rtol=1e-6, atol=1e-12)
+
+            out_r2, out_t2, s2 = ck_mod.cuda_fp8_quant_bf16(x, dt, 1e-12, need_t=True)
+            assert out_t2 is not None and out_t2.shape == (c, r) and out_t2.is_contiguous()
+            assert torch.equal(out_r2.view(torch.uint8), ref_row.view(torch.uint8))
+            assert torch.equal(out_t2.view(torch.uint8), ref_t)
+            assert torch.allclose(s2, ref_scale, rtol=1e-6, atol=1e-12)
+
+        # All-zero tensor must clamp cleanly to eps (zero NaN/Inf)
+        z = torch.zeros(64, 128, device=device, dtype=torch.bfloat16)
+        zr, zt, zs = ck_mod.cuda_fp8_quant_bf16(z, dt, 1e-12, need_t=True)
+        assert zt is not None and torch.isfinite(zs).all() and float(zs.item()) > 0.0
+        assert (zr.view(torch.uint8) == 0).all() and (zt.view(torch.uint8) == 0).all()
+
+    for k in (128, 384, 576, 2048, 6656):
+        x = torch.randn(192, k, device=device, dtype=torch.bfloat16) * 2.0
+        nw = (torch.randn(k, device=device, dtype=torch.bfloat16) * 0.25 + 1.0)
+        xf = x.float()
+        ref_rstd = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + 1e-5)
+        xn_fp32 = xf * ref_rstd * nw.float()
+        ref_s = xn_fp32.abs().amax().clamp(min=1e-12) / 448.0
+        q_fp8, s, rstd = ck_mod.cuda_rmsnorm_fp8_rstd_bf16(x, nw, 1e-5, 1e-12)
+        assert torch.allclose(rstd, ref_rstd, rtol=1e-4, atol=1e-5)
+        assert abs(float(s.item()) - float(ref_s.item())) / float(ref_s.item()) < 1e-5
+        dq = q_fp8.float() * s.float()
+        assert F.cosine_similarity(dq.flatten(), xn_fp32.flatten(), dim=0).item() > 0.999
+
+    for k in (256, 768, 6656):
+        g = torch.randn(128, k, device=device, dtype=torch.bfloat16)
+        u = torch.randn(128, k, device=device, dtype=torch.bfloat16)
+        nw = (torch.randn(k, device=device, dtype=torch.bfloat16) * 0.25 + 1.0)
+        gf = g.float()
+        hf = (gf * torch.sigmoid(gf)) * u.float()
+        ref_rstd = torch.rsqrt(hf.pow(2).mean(dim=-1, keepdim=True) + 1e-5)
+        hn_fp32 = hf * ref_rstd * nw.float()
+        ref_s = hn_fp32.abs().amax().clamp(min=1e-12) / 448.0
+        q_fp8, s, rstd = ck_mod.cuda_swiglu_rmsnorm_fp8_rstd_bf16(g, u, nw, 1e-5, 1e-12)
+        assert torch.allclose(rstd, ref_rstd, rtol=1e-4, atol=1e-5)
+        assert abs(float(s.item()) - float(ref_s.item())) / float(ref_s.item()) < 1e-5
+        dq = q_fp8.float() * s.float()
+        assert F.cosine_similarity(dq.flatten(), hn_fp32.flatten(), dim=0).item() > 0.999
+
+    # 4. Patch FP8 capability + _scaled_mm spy to verify Packet 1, 3, and 4 end-to-end on any CUDA GPU
+    orig_scaled_mm = torch._scaled_mm
+    fast_accum_flags: list[tuple[torch.dtype, bool]] = []
+
+    def _spy_scaled_mm(
+        a: torch.Tensor,
+        b: torch.Tensor,
+        *,
+        scale_a: torch.Tensor,
+        scale_b: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        scale_result: torch.Tensor | None = None,
+        out_dtype: torch.dtype | None = None,
+        use_fast_accum: bool = False,
+    ) -> torch.Tensor:
+        fast_accum_flags.append((a.dtype, bool(use_fast_accum)))
+        if real_fp8_hw:
+            return orig_scaled_mm(
+                a,
+                b,
+                scale_a=scale_a,
+                scale_b=scale_b,
+                bias=bias,
+                scale_result=scale_result,
+                out_dtype=out_dtype,
+                use_fast_accum=use_fast_accum,
+            )
+        out = (a.float() @ b.float()) * (scale_a.float() * scale_b.float())
+        if bias is not None:
+            out = out + bias.float()
+        return out.to(out_dtype or torch.bfloat16)
+
+    monkeypatch.setattr(tk_mod, "supports_fp8_matmul", lambda _d=None: True)
+    monkeypatch.setattr(bl_mod, "supports_fp8_matmul", lambda _d=None: True)
+    monkeypatch.setattr(s1_mod, "supports_fp8_matmul", lambda _d=None: True)
+    monkeypatch.setattr(torch, "_scaled_mm", _spy_scaled_mm)
+
+    # 5. Packet 4: verify use_fast_accum=False by default and True ONLY in fwd when fp8_fast_accum=True
+    for fa_opt in (False, True):
+        fast_accum_flags.clear()
+        bl = bl_mod.BitLinear(
+            256,
+            256,
+            fast_ternary_autograd=True,
+            cache_quantized_weights=True,
+            matmul_backend="fp8",
+            fp8_backward=True,
+            fp8_grad_dtype="e5m2",
+            fp8_fast_accum=fa_opt,
+        ).to(device=device, dtype=torch.bfloat16)
+        bl.refresh_quantized_weight_cache(torch.bfloat16)
+        xin = torch.randn(2, 64, 256, device=device, dtype=torch.bfloat16, requires_grad=True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            y = bl(xin)
+        y.sum().backward()
+        assert len(fast_accum_flags) == 3  # 1 fwd (e4m3) + 2 bwd (e5m2)
+        assert fast_accum_flags[0] == (torch.float8_e4m3fn, fa_opt)
+        assert fast_accum_flags[1] == (torch.float8_e5m2, False)
+        assert fast_accum_flags[2] == (torch.float8_e5m2, False)
+
+    # 6. Packet 3: FusedRMSNormFP8LinearFn & FusedSwiGLURMSNormFP8LinearFn (fp8_bwd True & False + frozen x)
+    for use_fp8_bwd in (False, True):
+        torch.manual_seed(11)
+        g = torch.randn(2, 64, 512, device=device, dtype=torch.bfloat16)
+        u = torch.randn(2, 64, 512, device=device, dtype=torch.bfloat16)
+        dy = torch.randn(2, 64, 256, device=device, dtype=torch.bfloat16)
+        lr_ref = s1_mod.LowRankBitLinear(
+            512,
+            256,
+            target_bits=0.56,
+            rank_align=64,
+            bias=True,
+            fast_ternary_autograd=True,
+            cache_quantized_weights=True,
+            matmul_backend="auto",
+        ).to(device=device, dtype=torch.bfloat16)
+        lr_fp8 = s1_mod.LowRankBitLinear(
+            512,
+            256,
+            target_bits=0.56,
+            rank_align=64,
+            bias=True,
+            fast_ternary_autograd=True,
+            cache_quantized_weights=True,
+            matmul_backend="fp8",
+            fp8_backward=use_fp8_bwd,
+            fp8_grad_dtype="e5m2",
+        ).to(device=device, dtype=torch.bfloat16)
+        lr_fp8.load_state_dict(lr_ref.state_dict())
+        lr_ref.refresh_quantized_weight_cache(torch.bfloat16)
+        lr_fp8.refresh_quantized_weight_cache(torch.bfloat16)
+
+        g1, u1 = g.clone().requires_grad_(True), u.clone().requires_grad_(True)
+        g2, u2 = g.clone().requires_grad_(True), u.clone().requires_grad_(True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            y1 = lr_ref.forward_from_swiglu(g1, u1)
+            y2 = lr_fp8.forward_from_swiglu(g2, u2)
+        y1.backward(dy)
+        y2.backward(dy)
+        assert F.cosine_similarity(y1.float().flatten(), y2.float().flatten(), dim=0).item() > 0.996
+        assert F.cosine_similarity(g1.grad.float().flatten(), g2.grad.float().flatten(), dim=0).item() > 0.99
+        assert F.cosine_similarity(u1.grad.float().flatten(), u2.grad.float().flatten(), dim=0).item() > 0.99
+        assert F.cosine_similarity(
+            lr_ref.in_norm.weight.grad.float().flatten(),
+            lr_fp8.in_norm.weight.grad.float().flatten(),
+            dim=0,
+        ).item() > 0.99
+        assert F.cosine_similarity(
+            lr_ref.mid_norm.weight.grad.float().flatten(),
+            lr_fp8.mid_norm.weight.grad.float().flatten(),
+            dim=0,
+        ).item() > 0.99
+        assert F.cosine_similarity(
+            lr_ref.weight_a.grad.float().flatten(), lr_fp8.weight_a.grad.float().flatten(), dim=0
+        ).item() > 0.99
+        assert F.cosine_similarity(
+            lr_ref.weight_b.grad.float().flatten(), lr_fp8.weight_b.grad.float().flatten(), dim=0
+        ).item() > 0.99
+
+        # Frozen inputs (requires_grad=False): norm_weight & weight grads still populate cleanly
+        lr_fp8.zero_grad()
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            y_frz = lr_fp8.forward_from_swiglu(g.detach(), u.detach())
+        y_frz.backward(dy)
+        assert lr_fp8.in_norm.weight.grad is not None and torch.isfinite(lr_fp8.in_norm.weight.grad).all()
+        assert lr_fp8.mid_norm.weight.grad is not None and torch.isfinite(lr_fp8.mid_norm.weight.grad).all()
+        assert lr_fp8.weight_a.grad is not None and torch.isfinite(lr_fp8.weight_a.grad).all()
+        assert lr_fp8.weight_b.grad is not None and torch.isfinite(lr_fp8.weight_b.grad).all()
+
+        # M=1 decode fallback on forward_from_swiglu
+        g_dec = torch.randn(1, 1, 512, device=device, dtype=torch.bfloat16)
+        u_dec = torch.randn(1, 1, 512, device=device, dtype=torch.bfloat16)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            y_dec = lr_fp8.forward_from_swiglu(g_dec, u_dec)
+        assert y_dec.shape == (1, 1, 256) and torch.isfinite(y_dec).all()
+
+    # 7. Packet 1: Shared-input FP8 pre-quantization in MLA & SwiGLUMLP matches unshared reference bit-exact
+    raw_s = _make_tiny_mla_raw(tmp_path, train_on_context=True)
+    raw_s["model"]["hidden_size"] = 256
+    raw_s["model"]["intermediate_size"] = 512
+    raw_s["model"]["mla"]["num_heads"] = 4
+    raw_s["model"]["mla"]["q_lora_rank"] = 128
+    raw_s["model"]["mla"]["kv_lora_rank"] = 64
+    raw_s["model"]["mla"]["qk_nope_head_dim"] = 32
+    raw_s["model"]["mla"]["qk_rope_head_dim"] = 32
+    raw_s["model"]["mla"]["v_head_dim"] = 64
+    raw_s["model"]["bitlinear"]["rank_align"] = 64
+    raw_s["model"]["bitlinear"]["skip_redundant_double_norm"] = True
+    raw_s["model"]["bitlinear"]["fast_ternary_autograd"] = True
+    raw_s["model"]["bitlinear"]["cache_quantized_weights"] = True
+    raw_s["model"]["bitlinear"]["matmul_backend"] = "fp8"
+    raw_s["model"]["bitlinear"]["fp8_backward"] = True
+    cfg_s = parse_train_config(raw_s)
+
+    torch.manual_seed(55)
+    mlp_shared = dm_mod.SwiGLUMLP(cfg_s.model).to(device=device, dtype=torch.bfloat16)
+    mlp_unshared = dm_mod.SwiGLUMLP(cfg_s.model).to(device=device, dtype=torch.bfloat16)
+    mlp_unshared.load_state_dict(mlp_shared.state_dict())
+    for m_sub in (mlp_shared, mlp_unshared):
+        for mod in m_sub.modules():
+            if isinstance(mod, (bl_mod.BitLinear, s1_mod.LowRankBitLinear)):
+                mod.refresh_quantized_weight_cache(torch.bfloat16)
+
+    x_mlp = torch.randn(2, 64, 256, device=device, dtype=torch.bfloat16)
+    dy_mlp = torch.randn(2, 64, 256, device=device, dtype=torch.bfloat16)
+    x_s = x_mlp.clone().requires_grad_(True)
+    x_u = x_mlp.clone().requires_grad_(True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        y_s = mlp_shared(x_s)
+    y_s.backward(dy_mlp)
+    with monkeypatch.context() as mp:
+        mp.setattr(dm_mod, "prequantize_shared_fp8", lambda *_a, **_kw: None)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            y_u = mlp_unshared(x_u)
+        y_u.backward(dy_mlp)
+    assert torch.equal(y_s, y_u)
+    assert torch.allclose(x_s.grad.float(), x_u.grad.float(), atol=1e-5, rtol=1e-5)
+
+    # MLA shared FP8 pre-quant parity + M=1 cached decoding safety
+    mla_shared = mla_mod.MultiHeadLatentAttention(
+        hidden_size=256,
+        num_heads=4,
+        kv_lora_rank=64,
+        q_lora_rank=128,
+        qk_nope_head_dim=32,
+        qk_rope_head_dim=32,
+        v_head_dim=64,
+        rms_norm_eps=1e-5,
+        linear_builder=lambda i, o, skip_input_norm=False: dm_mod._build_linear(
+            i, o, cfg_s.model, skip_input_norm=skip_input_norm
+        ),
+        skip_redundant_double_norm=True,
+    ).to(device=device, dtype=torch.bfloat16)
+    mla_unshared = mla_mod.MultiHeadLatentAttention(
+        hidden_size=256,
+        num_heads=4,
+        kv_lora_rank=64,
+        q_lora_rank=128,
+        qk_nope_head_dim=32,
+        qk_rope_head_dim=32,
+        v_head_dim=64,
+        rms_norm_eps=1e-5,
+        linear_builder=lambda i, o, skip_input_norm=False: dm_mod._build_linear(
+            i, o, cfg_s.model, skip_input_norm=skip_input_norm
+        ),
+        skip_redundant_double_norm=True,
+    ).to(device=device, dtype=torch.bfloat16)
+    mla_unshared.load_state_dict(mla_shared.state_dict())
+    for m_sub in (mla_shared, mla_unshared):
+        for mod in m_sub.modules():
+            if isinstance(mod, (bl_mod.BitLinear, s1_mod.LowRankBitLinear)):
+                mod.refresh_quantized_weight_cache(torch.bfloat16)
+
+    rot = dm_mod.RotaryEmbedding(head_dim=32, max_seq_len=128).to(device)
+    cos, sin = rot(64, torch.bfloat16)
+    xm_s = x_mlp.clone().requires_grad_(True)
+    xm_u = x_mlp.clone().requires_grad_(True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        ym_s, _ = mla_shared(xm_s, cos, sin)
+    ym_s.backward(dy_mlp)
+    with monkeypatch.context() as mp:
+        mp.setattr(mla_mod, "prequantize_shared_fp8", lambda *_a, **_kw: None)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            ym_u, _ = mla_unshared(xm_u, cos, sin)
+        ym_u.backward(dy_mlp)
+    assert torch.equal(ym_s, ym_u)
+    assert torch.allclose(xm_s.grad.float(), xm_u.grad.float(), atol=1e-5, rtol=1e-5)
+
+    # Incremental KV-cache decode (prefill 5 tokens + 1 decode token — M not mult-16!)
+    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        cos_d, sin_d = rot(8, torch.bfloat16)
+        y_pre, kv = mla_shared(
+            torch.randn(1, 5, 256, device=device, dtype=torch.bfloat16),
+            cos_d[:5],
+            sin_d[:5],
+            use_cache=True,
+        )
+        assert kv is not None and torch.isfinite(y_pre).all()
+        y_tok, kv2 = mla_shared(
+            torch.randn(1, 1, 256, device=device, dtype=torch.bfloat16),
+            cos_d,
+            sin_d,
+            past_kv=kv,
+            use_cache=True,
+        )
+        assert kv2 is not None and y_tok.shape == (1, 1, 256) and torch.isfinite(y_tok).all()

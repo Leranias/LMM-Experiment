@@ -26,6 +26,7 @@ import torch.nn.functional as F
 
 from .cuda_kernels import (
     cuda_dequant_act_int8_bf16,
+    cuda_fp8_quant_bf16,
     cuda_fused_ce_logits_bwd_bf16,
     cuda_int32_dequant_bf16,
     cuda_kernels_available,
@@ -37,11 +38,13 @@ from .cuda_kernels import (
     cuda_quant_act_int8_dequant_bf16,
     cuda_quant_ternary_bf16,
     cuda_quant_ternary_scaled_bf16_inplace,
+    cuda_rmsnorm_fp8_rstd_bf16,
     cuda_rmsnorm_quant_int8_rstd_bf16,
     cuda_rope_single_bf16,
     cuda_swiglu_bwd_bf16,
     cuda_swiglu_fwd_bf16,
     cuda_swiglu_rmsnorm_bwd_scaled_bf16,
+    cuda_swiglu_rmsnorm_fp8_rstd_bf16,
     cuda_swiglu_rmsnorm_quant_int8_rstd_bf16,
     cuda_transpose_1byte_2d,
 )
@@ -1217,22 +1220,22 @@ def fused_swiglu_rmsnorm_bwd_scaled(
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """1-pass fused `* sw` + RMSNorm backward + SwiGLU backward (CUDA C / Triton / PyTorch fallback)."""
     m, k = gate_2d.shape
-    if not torch.compiler.is_compiling():
-        cu_res = cuda_swiglu_rmsnorm_bwd_scaled_bf16(
-            dx_raw_2d,
-            sw,
-            gate_2d,
-            up_2d,
-            norm_weight,
-            rstd,
-            need_dg=need_dg,
-            need_du=need_du,
-            need_dw=need_dw,
-            dw_dtype=dw_dtype,
-        )
-        if cu_res is not None:
-            return cu_res
+    cu_res = cuda_swiglu_rmsnorm_bwd_scaled_bf16(
+        dx_raw_2d,
+        sw,
+        gate_2d,
+        up_2d,
+        norm_weight,
+        rstd,
+        need_dg=need_dg,
+        need_du=need_du,
+        need_dw=need_dw,
+        dw_dtype=dw_dtype,
+    )
+    if cu_res is not None:
+        return cu_res
 
+    if not torch.compiler.is_compiling():
         if TRITON_AVAILABLE and use_triton and gate_2d.is_cuda and m > 0 and 0 < k <= 16384:
             gr_c = dx_raw_2d.contiguous()
             g_c = gate_2d.contiguous()
@@ -1395,11 +1398,15 @@ def fp8_quantize_per_tensor(
     fp8_dtype: torch.dtype = torch.float8_e4m3fn,
     eps: float = 1e-12,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Pure functional per-tensor FP8 quantization -> `(x_fp8 [M, K] row-major, scale_fp32 scalar)`.
+    """Exact dynamic per-tensor FP8 quantization -> `(x_fp8 [M, K] row-major, scale_fp32 scalar)`.
 
-    Uses FP32 registers (Inductor-fusable, 0 Dynamo breaks, CUDAGraph-safe) and supports both
-    `float8_e4m3fn` (max=448.0, activations) and `float8_e5m2` (max=57344.0, backward gradients).
+    On CUDA BF16, uses the 128-bit vectorized native CUDA C op (`lmm::fp8_quant_bf16`, compile- &
+    CUDAGraph-safe, 0 Dynamo breaks, hardware PTX `cvt.rn.satfinite` on sm_89+). Falls back to
+    exact FP32-register PyTorch on CPU / non-BF16.
     """
+    if x_2d.is_cuda and x_2d.dtype == torch.bfloat16:
+        q_row, _, scale = cuda_fp8_quant_bf16(x_2d, fp8_dtype, eps=eps, need_t=False)
+        return q_row, scale
     fp8_max = 57344.0 if fp8_dtype == torch.float8_e5m2 else 448.0
     x_f = x_2d.float()
     amax = x_f.abs().amax().clamp(min=eps)
@@ -1407,6 +1414,25 @@ def fp8_quantize_per_tensor(
     inv_scale = fp8_max / amax
     x_fp8 = (x_f * inv_scale).clamp(-fp8_max, fp8_max).to(fp8_dtype).contiguous()
     return x_fp8, scale
+
+
+def fp8_quantize_and_transpose(
+    x_2d: torch.Tensor,
+    fp8_dtype: torch.dtype = torch.float8_e5m2,
+    eps: float = 1e-12,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """1-Pass fused exact dynamic FP8 quant + transpose -> `(q_row [R, C], q_t [C, R], scale ())`.
+
+    Eliminates the separate GDDR7 transpose pass on `dy` in FP8 backward while remaining an opaque
+    CUDA C custom op (`lmm::fp8_quant_bf16`, immune to sm_89 Triton/ptxas dual-layout bugs).
+    """
+    if x_2d.is_cuda and x_2d.dtype == torch.bfloat16:
+        q_row, q_t, scale = cuda_fp8_quant_bf16(x_2d, fp8_dtype, eps=eps, need_t=True)
+        assert q_t is not None
+        return q_row, q_t, scale
+    q_row, scale = fp8_quantize_per_tensor(x_2d, fp8_dtype, eps=eps)
+    q_t = cuda_transpose_1byte_2d(q_row)
+    return q_row, q_t, scale
 
 
 def fp8_ternary_linear_fwd_with_cache(
@@ -1418,15 +1444,22 @@ def fp8_ternary_linear_fwd_with_cache(
     out_dtype: torch.dtype,
     *,
     cached_w_fp8: torch.Tensor | None = None,
+    prequant_x_fp8: torch.Tensor | None = None,
+    prequant_scale_x: torch.Tensor | None = None,
+    use_fast_accum: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Ada/Hopper/Blackwell FP8 (`torch._scaled_mm`) forward returning `(y_2d, x_fp8, scale_x)`.
 
-    Quantizes activations per-tensor ONCE to FP8 E4M3 (`scale_a = scale_x`) and multiplies by
-    exact ternary FP8 E4M3 weights (`scale_b = sw`). Reuses pre-cached `cached_w_fp8` when
-    provided (zero per-microbatch `int8 -> bf16 -> fp8` cast!). Strictly requires `cc >= (8, 9)`
-    and `(M, K, N)` mult-16.
+    Quantizes activations per-tensor ONCE to FP8 E4M3 (`scale_a = scale_x`, or reuses
+    `prequant_x_fp8`/`prequant_scale_x` from fused RMSNorm/SwiGLU or shared-input pre-quant)
+    and multiplies by exact ternary FP8 E4M3 weights (`scale_b = sw`). Reuses pre-cached
+    `cached_w_fp8` when provided (zero per-microbatch `int8 -> bf16 -> fp8` cast!).
+    `use_fast_accum` defaults to `False` (strict full-precision FP32 accumulation).
     """
-    x_fp8, scale_a = fp8_quantize_per_tensor(x_2d, torch.float8_e4m3fn, eps=max(eps, 1e-12))
+    if prequant_x_fp8 is not None and prequant_scale_x is not None:
+        x_fp8, scale_a = prequant_x_fp8, prequant_scale_x.to(torch.float32).reshape(())
+    else:
+        x_fp8, scale_a = fp8_quantize_per_tensor(x_2d, torch.float8_e4m3fn, eps=max(eps, 1e-12))
     if cached_w_fp8 is not None:
         w_fp8_t = cached_w_fp8.t()
     else:
@@ -1443,7 +1476,7 @@ def fp8_ternary_linear_fwd_with_cache(
         scale_b=scale_b,
         out_dtype=out_dtype,
         bias=bias.to(out_dtype) if use_fused_bias else None,
-        use_fast_accum=_supports_fp8_fast_accum_fwd(x_2d.device),
+        use_fast_accum=bool(use_fast_accum),
     )
     if bias is not None and not use_fused_bias:
         y_2d = y_2d + bias.to(out_dtype)
@@ -1492,19 +1525,20 @@ def fp8_ternary_linear_bwd_dw(
     x_fp8: torch.Tensor,
     scale_x: torch.Tensor,
     out_dtype: torch.dtype,
+    *,
+    dy_t_precomputed: torch.Tensor | None = None,
+    x_t_precomputed: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Ada/Hopper/Blackwell FP8 (`torch._scaled_mm`) backward `dW = dY^T @ X`.
 
-    Uses the opaque `lmm::transpose_1byte_2d` custom op (32x32 shared-memory CUDA C kernel
-    with eager `uint8` fallback) instead of inline `dy_fp8.t().contiguous()` so TorchInductor
-    cannot horizontally fuse the row-major `dy_fp8` store (feeding `dX`) with the transposed
-    `dy_t` store (feeding `dW`) into one dual-layout Triton kernel (preventing the sm_89
-    CUDA 12.x `ptxas` NaN miscompilation tracked in PyTorch #210854 / Triton #13052 while
-    preserving 0 Dynamo graph breaks and full `regional_cudagraphs` compatibility).
+    Accepts optional pre-transposed `dy_t_precomputed` (from 1-pass `fp8_quantize_and_transpose`)
+    and `x_t_precomputed`, falling back to the opaque vectorized `lmm::transpose_1byte_2d` custom
+    op (preventing sm_89 CUDA 12.x `ptxas` dual-layout Triton miscompilation — PyTorch #210854 /
+    Triton #13052 — while preserving 0 Dynamo graph breaks and CUDAGraphs compatibility).
     Uses `use_fast_accum=False` for full FP32 accumulation precision in backward.
     """
-    dy_t = cuda_transpose_1byte_2d(dy_fp8)
-    x_col = cuda_transpose_1byte_2d(x_fp8).t()
+    dy_t = dy_t_precomputed if dy_t_precomputed is not None else cuda_transpose_1byte_2d(dy_fp8)
+    x_col = (x_t_precomputed if x_t_precomputed is not None else cuda_transpose_1byte_2d(x_fp8)).t()
     return torch._scaled_mm(
         dy_t,
         x_col,

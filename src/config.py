@@ -103,6 +103,7 @@ class BitLinearConfig:
     cutlass_int8_backward_dx: bool = False
     fp8_backward: bool = False
     fp8_grad_dtype: str = "e5m2"
+    fp8_fast_accum: bool = False
 
 
 @dataclass(frozen=True)
@@ -528,6 +529,7 @@ def _parse_model(raw: dict[str, Any]) -> ModelConfig:
     cutlass_int8_backward_dx = bool(bl_raw.get("cutlass_int8_backward_dx", False))
     fp8_backward = bool(bl_raw.get("fp8_backward", False))
     fp8_grad_dtype = str(bl_raw.get("fp8_grad_dtype", "e5m2")).lower()
+    fp8_fast_accum = bool(bl_raw.get("fp8_fast_accum", False))
     if fp8_grad_dtype not in ALLOWED_FP8_GRAD_DTYPES:
         raise ConfigValidationError(
             f"Invalid model.bitlinear.fp8_grad_dtype='{fp8_grad_dtype}'. "
@@ -555,6 +557,15 @@ def _parse_model(raw: dict[str, Any]) -> ModelConfig:
             raise ConfigValidationError(
                 "Invalid config: model.bitlinear.fp8_backward=true requires model.bitlinear.fast_ternary_autograd=true."
             )
+    if fp8_fast_accum:
+        if not bl_enabled:
+            raise ConfigValidationError(
+                "Invalid config: model.bitlinear.fp8_fast_accum=true requires model.bitlinear.enabled=true."
+            )
+        if matmul_backend != "fp8":
+            raise ConfigValidationError(
+                "Invalid config: model.bitlinear.fp8_fast_accum=true requires model.bitlinear.matmul_backend='fp8'."
+            )
 
     bitlinear = BitLinearConfig(
         enabled=bl_enabled,
@@ -578,6 +589,7 @@ def _parse_model(raw: dict[str, Any]) -> ModelConfig:
         cutlass_int8_backward_dx=cutlass_int8_backward_dx,
         fp8_backward=fp8_backward,
         fp8_grad_dtype=fp8_grad_dtype,
+        fp8_fast_accum=fp8_fast_accum,
     )
 
     eg_raw = _require(m_raw, "engram", "model")
