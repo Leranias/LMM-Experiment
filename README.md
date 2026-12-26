@@ -49,6 +49,18 @@ The three verified Pure-GPU / sparse-Engram winners are integrated on `main` as 
 
 All three modes (and their full combination) support rotating checkpoints (`save_total_limit <= 2`), `--resume`, and cached `generate()`. The experimental `2-Bit-on-GPU + RAM-Master` offload engine (Exp 1 / 4.19B–5.26B probes) remains isolated on branch `exp/ultra-low-vram-8b`.
 
+### 6. Knowledge-Density & Token-Value Multiplier Lab (`exp/knowledge-density-lab`)
+An isolated multi-track research branch (`20` single-feature Round-1 ablations @ `1,000` steps + `3` Round-2 `2,500`-step cosine runs on RTX 3060, `40M` proxy, streaming FineWeb-Edu + `640` synthetic fact/paraphrase/counterfactual probes, strict iso-byte cap `<= 51.2634 MiB`, all `23` raw JSON logs committed):
+
+| Run (`2,500` steps, `eval_every=250`, Seed 42) | Val Loss (Δ) | Val PPL | Unique Tokens | `TVM_unique` | `TVM_total` | Fact NLL | Entity Binding (`bits/MB`) | Packed Size (Δ) | Static VRAM |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `baseline_40m` (`BF16+SR+INT8`, `m_sr`) | `6.5599` | `706.2` | `5.120M` | `1.000×` | `1.000×` | `1.1129` | `3.74` | `51.2634 MiB` (`0 B`) | `6.03 B/P` |
+| **`r2_super_vnext`** *(7-winner iso-byte stack)* | **`6.2832` (`-0.2767`)** | **`535.5` (`-24.2%`)** | `5.120M` | **`2.084×`** | **`2.084×`** | **`1.1095`** | **`4.77` (`+27.5%`)** | **`51.2631 MiB` (`-298 B`)** | **`5.67 B/P`** |
+| **`r2_super_rehearsal`** *(+ Contrast Active Recall)* | **`6.2902` (`-0.2697`)** | **`539.3` (`-23.6%`)** | **`4.180M` (`81.6%`)** | **`2.294×`** | `1.880×` | `1.1317` | **`3.87` (`+3.5%`)** | **`51.2631 MiB` (`-298 B`)** | **`5.67 B/P`** |
+
+* **Top Isolated Drivers (Round 1, `17/19` beat baseline on Val Loss):** `b2_normuon_int8_sr` (long-axis NorMuon + INT8 SR on `LowRankBitLinear`: `-0.2350` Val, `1.755×` TVM, `0%` dead ranks, `5.666 B/Param` < 8-bit AdamW), `c1_mtp_t2` (`-0.0771`, `0 B` inf), `e3b_fast_slow_consolidate` (`-0.0438`, `0 B` inf), `e4b_ngram_future_bag` (`-0.0324`), `e1b_span_denoise_aux` (`-0.0307`), `a2_engram_int4_ste` (`-0.0306`, `3.555×` physical Engram rows at `-320 B`), `e4a_entity_contrastive_nce` (`-0.0292`, `0` params), `c2_mla_value_res` (`-0.0187`, `+22 B`), and specialist `d2_recurrent_mhc` (`#1` Fact Top-1 `54.54%` / Exact Span `3.61%` at `-23.3 KB`).
+* **Active Round-3 Follow-Up:** Currently benchmarking a lean zero-restart Blackwell production core (`b2 + c1 + e4a + c2` with optimized Muon step) and the `b2_normuon_int8_sr + d2_recurrent_mhc` hypothesis on `exp/knowledge-density-lab` before porting verified winners to `main`.
+
 ---
 
 ## Honest Negative Results & Limitations
@@ -62,6 +74,7 @@ To keep expectations grounded, here is what **did not work** or remains unproven
 5. **Undertrained 1B Base Model & Missing Downstream Evals:** The 1B checkpoint has only seen `~1B` tokens (`~5%` Chinchilla) and lacks a fixed held-out validation set or standard benchmarks (HellaSwag/ARC/MMLU). World knowledge and math are currently weak.
 6. **Scale-Horizon Caveat for `int4`/`fp8`:** `6.03 B/Param` (`BF16+SR+INT8+mSR`) and `2.03–2.05 B/Param` (`FP8/Block-INT8+SR+INT4`) are verified over `2,000–2,500` steps (`4–5.1M` tokens) on the 40M proxy with full cosine decay, but have not yet been stress-tested over multi-billion-token runs at `1B–5B` scale.
 7. **Packed 2-Bit Training Mainloop & Grouped Low-Rank GEMMs at `BS=32`:** At `BS=32 × T=768` (`M = 24,576`), weights are only `0.2%–5.2%` of linear HBM traffic (`AI = 349–2,411 FLOP/B` vs. A100 INT8 ridge `306 FLOP/B`). Unpacking 2-bit ternary weights inside the Tensor Core mainloop added `+2.9%` to `+7.9%` compute-bound slowdown on Ampere (`sm_86`), and concatenating sibling Low-Rank weights slowed INT8 GEMMs (`0.41–0.44×`) since individual `M = 24,576` projections already saturate all 108 A100 SMs. Packed 2-bit therefore remains reserved for memory-bound decode inference (`scripts/export_packed.py`).
+8. **Knowledge-Density Lab Failures & Trade-Offs (`exp/knowledge-density-lab`):** Full unfiltered post-mortems and raw JSONs are published on the branch. Notable failures: raw-NLL surprise weighting (`c3_surprise_loss`, `+0.0225` Val regression / `0.905×` TVM due to starving lower-entropy structured facts), `d2_recurrent_mhc` under AdamW (`+0.0155` FineWeb-Edu Val regression despite `#1` Fact Recall), `d1_bottleneck_routing` (`alpha=0` bilinear saddle), cold-start `a3_engram_latent_key` (`1.5046` Fact NLL), Round-2 sub-additivity (`~46–50%` retention vs. naive product), a verbatim `fact_exact_span_acc` dip under `e1b` cloze views (`6.40%` vs. `7.32%` baseline despite `+27.5%` stronger counterfactual entity binding), and 40M / `5.12M`-token proxy scope.
 
 ---
 
@@ -100,6 +113,7 @@ python scripts/run_ultra_low_vram_probe.py --config configs/exp_8b_virtual_12gb.
 ## Detailed Reports
 * [`docs/BENCHMARK_SPEED_V2.md`](docs/BENCHMARK_SPEED_V2.md) — Full profiling breakdown, kernel benchmarks, and RunPod cost projections (`$11.77–$13.79 / 1B Loss-Tokens` on RTX 5090).
 * [`docs/RESEARCH_ULTRA_LOW_VRAM.md`](https://github.com/Leranias/LMM-Experiment/blob/exp/ultra-low-vram-8b/docs/RESEARCH_ULTRA_LOW_VRAM.md) — Experiments 1, 2, 3 and 4.19B/5.26B memory ceilings on RTX 3060 12 GB (on branch `exp/ultra-low-vram-8b`).
+* [`docs/RESEARCH_KNOWLEDGE_DENSITY.md`](https://github.com/Leranias/LMM-Experiment/blob/exp/knowledge-density-lab/docs/RESEARCH_KNOWLEDGE_DENSITY.md) — Full 20-run Round-1 + 2,500-step Round-2 Knowledge-Density & Token-Value Multiplier report, unfiltered failure post-mortems, `3×–10×` blueprint, and raw JSON logs in [`runs/knowledge_lab/`](https://github.com/Leranias/LMM-Experiment/tree/exp/knowledge-density-lab/runs/knowledge_lab) & [`runs/knowledge_lab_r2/`](https://github.com/Leranias/LMM-Experiment/tree/exp/knowledge-density-lab/runs/knowledge_lab_r2) (on branch `exp/knowledge-density-lab`).
 
 ---
 
