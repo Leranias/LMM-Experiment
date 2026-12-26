@@ -960,6 +960,7 @@ def run_single_experiment(
     steps: int,
     eval_every: int,
     output_dir: Path,
+    save_cache_ckpt: Path | None = None,
     verbose: bool = True,
 ) -> dict[str, Any]:
     """Run one strictly isolated experiment on CUDA (or CPU in tests) and save compact JSON."""
@@ -1325,6 +1326,33 @@ def run_single_experiment(
     out_file = output_dir / f"{spec.name}.json"
     out_file.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
+    # Optional temporary gitignored .cache/ weight snapshot for post-training inference benchmarks
+    if save_cache_ckpt is not None:
+        resolved_ckpt = save_cache_ckpt.resolve()
+        cache_root = (PROJECT_ROOT / ".cache").resolve()
+        try:
+            resolved_ckpt.relative_to(cache_root)
+        except ValueError as exc:
+            raise ValueError(
+                "HARD RULE (AGENTS.md): --save-cache-ckpt must live strictly inside .cache/."
+            ) from exc
+        resolved_ckpt.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "exp_name": spec.name,
+                "steps": steps,
+                "model_state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                "summary": {
+                    "val_loss": summary["val_loss"],
+                    "val_ppl": summary["val_ppl"],
+                    "fact_nll": summary["fact_nll"],
+                    "fact_top1_acc": summary["fact_top1_acc"],
+                    "packed_total_mb": summary["packed_total_mb"],
+                },
+            },
+            resolved_ckpt,
+        )
+
     # Clean up VRAM immediately before any subsequent sequential run
     del model, optimizer, scheduler
     gc.collect()
@@ -1403,6 +1431,12 @@ def main() -> int:
         default=DEFAULT_CACHE_PATH,
         help="Bounded gitignored token-cache file (~21 MB) ensuring bit-identical batches across runs.",
     )
+    parser.add_argument(
+        "--save-cache-ckpt",
+        type=str,
+        default=None,
+        help="Optional temporary .cache/*.pt snapshot for post-training inference benchmarks (single exp only).",
+    )
     args = parser.parse_args()
 
     registry = discover_experiments()
@@ -1474,6 +1508,9 @@ def main() -> int:
     )
 
     output_dir = PROJECT_ROOT / args.output_dir
+    save_ckpt_path = (PROJECT_ROOT / args.save_cache_ckpt) if args.save_cache_ckpt else None
+    if save_ckpt_path is not None and len(args.exp) != 1:
+        raise ValueError("--save-cache-ckpt requires running exactly one --exp at a time.")
     for exp_name in args.exp:
         run_single_experiment(
             registry[exp_name],
@@ -1486,6 +1523,7 @@ def main() -> int:
             steps=int(args.steps),
             eval_every=int(args.eval_every),
             output_dir=output_dir,
+            save_cache_ckpt=save_ckpt_path,
             verbose=True,
         )
 

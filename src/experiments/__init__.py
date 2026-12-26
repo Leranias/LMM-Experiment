@@ -37,6 +37,13 @@ TRACK_MODULES: tuple[str, ...] = (
     "src.experiments.token_multiplier_wild",
     "src.experiments.round2_combo",
     "src.experiments.round3_sprint",
+    "src.experiments.r4a_v3_hyperloop",
+    "src.experiments.r4b_engram_frontier",
+    "src.experiments.r4c_fp8_normuon",
+    "src.experiments.r4c_muon_consensus",
+    "src.experiments.r4d_fwd_bwd_shared",
+    "src.experiments.r4d_rank_simplify",
+    "src.experiments.r4e_inference_pareto",
 )
 
 _EMBED_TOP_PREFIXES = (
