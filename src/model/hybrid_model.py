@@ -1324,6 +1324,8 @@ class HybridMLATransformer(nn.Module):
                 engram_indices=engram_indices,
                 attn_mask=attn_mask,
                 run_block_fn=_run_hl_block,
+                ckpt_enabled=ckpt_enabled_global,
+                ckpt_layer_indices=self._ckpt_layer_indices,
             )
             c_kv_0: torch.Tensor | None = None
             layer_iter: Any = ()

@@ -1,0 +1,158 @@
+# v3 Flagship Pretraining Config: Full-Rank 1.58-Bit BitLinear + Hyperloop Adaptive MoD + Hadamard-INT4 Engram
+#
+# Built directly from verified Round-4 & Phase-0 Iso-Byte Gate winners (exp/knowledge-density-lab):
+#   - Phase 0 Discovery #14: Full-Rank 1.58-Bit BitLinear beats LowRankBitLinear at identical bytes
+#     (Val 6.2596 / 2.323x TVM #1 all-time, +37.1% faster, +43.2% wall-clock TVM, 0 mid_norm!)
+#   - Track 4A/4D: Hyperloop (2 Prelude + 8 Core x 3 Loops + 2 Coda = 28 virt / 18.0 eff MoD layers)
+#     with exact 2x2 Sinkhorn mHC, per-loop FiLM, and strictly causal Adaptive MoD (100% / 50% / 25%)
+#   - Track 4B: Hadamard-INT4-STE Engram (6 tables x 65521x65522 = 4.29B virtual slots/head) placed
+#     strictly on 100%-routed layers (Prelude[1], Core Loop-0 [3,5,7,9], Coda[11]) for exact Conv1d parity
+#   - Track 4D: Sparse MTP-2 (50% hard+strided tokens, -50% MTP FLOPs/HBM) + zero-sync Entity-NCE (0.025)
+#   - Optimizer: Fast compiled NorMuonInt8SR (BF16+SR masters + INT8+mSR states, ~5.2 B/param static)
+#   - Target Footprint (Track 4E Base-3 + INT8-g64 Embed + INT4 Engram): ~390 MiB packed (~1.17 GiB w/ 32k KV!)
+#
+# Hardware Profiles (identical effective batch = 32 seqs = 24,576 tokens/step -> seamless --resume across GPUs!):
+#   - Colab L4 (24 GB, sm_89 FP8, default below): BS=4 x GA=8, GradCkpt=true (ratio=0.50), save_every=250 (~15 min)
+#   - Colab A100-40GB: BS=16 x GA=2, GradCkpt=true (ratio=0.25), matmul_backend="auto", fp8_backward=false, save_every=500
+#   - Blackwell / H100 / H200 (80-141 GB): BS=32 x GA=1, GradCkpt=false, matmul_backend="fp8", fp8_backward=true, save_every=1000
+#
+# RULE: Never modify hyperparameters, precision, architecture, or backend silently.
+
+seed: 42
+
+precision:
+  master_dtype: bf16                        # BF16 Master Weights + exact bitwise IEEE-754 SR
+  autocast_dtype: bf16                      # Native Ada/Hopper/Blackwell BF16 autocast
+  use_autocast: true
+  stochastic_rounding: true                 # Unbiased IEEE-754 FP32->BF16 SR
+  optimizer_state_dtype: int8               # NorMuonInt8SR: 8-bit momentum + mSR -> ~5.2 B/param static
+  optimizer_state_block_size: 256
+  optimizer_state_stochastic_rounding: true
+
+model:
+  backend: "mla"                            # DeepSeek-Style Multi-Head Latent Attention
+  vocab_size: 151936                        # Qwen2.5 vocabulary
+  embed_dim: 768                            # Factorized tied embeddings (768 <-> 2048) -> ~118M Emb/Head
+  hidden_size: 2048                         # Mult-64 Tensor-Core aligned
+  num_layers: 12                            # Physical blocks: 2 Prelude + 8 Core + 2 Coda (28 virtual / 18.0 eff MoD)
+  num_heads: 16
+  num_kv_heads: 16
+  intermediate_size: 6144                   # Full-Rank 1.58-Bit SwiGLU FFN (mult-64 aligned)
+  max_seq_len: 1024
+  rms_norm_eps: 1.0e-6
+  rope_theta: 10000.0
+  tie_word_embeddings: true
+
+  mla:
+    num_heads: 16
+    kv_lora_rank: 512
+    q_lora_rank: 1024
+    qk_nope_head_dim: 96                    # 96 + 32 = 128 native FlashAttention-2 head dim
+    qk_rope_head_dim: 32                    # Unquantized shared k_rope preserves RoPE frequencies
+    v_head_dim: 128
+    value_residual: false
+    hyperloop:
+      enabled: true
+      prelude_layers: 2                     # Layers 0..1 (100% tokens)
+      core_layers: 8                        # Layers 2..9 repeated x3 loops (24 virtual core layers)
+      coda_layers: 2                        # Layers 10..11 (100% tokens)
+      num_loops: 3                          # Loop 0 (100%) -> Loop 1 (50%) -> Loop 2 (25%)
+      adaptive_mod: true                    # Strictly causal top-k sort + mult-16 FP8 rounding + EMA eval
+      mod_loop_caps: [0.50, 0.25]           # 18.0 effective layers (vs 28 full) -> -36% Core FLOPs & HBM
+      mod_router_aux_weight: 0.01
+      mhc_sinkhorn_iters: 4                 # Exact 2x2 Sinkhorn-Knopp doubly-stochastic stream mixing
+
+  bitlinear:
+    enabled: true
+    mode: "1.58bit"                         # Phase 0 Winner: Full-Rank 1.58-Bit BitLinear (1 GEMM, 0 mid_norm!)
+    skip_redundant_double_norm: true
+    selective_int8_mm: true
+    fast_ternary_autograd: true
+    cache_quantized_weights: true
+    matmul_backend: "fp8"                   # Native FP8 on L4 (sm_89) / H100 (sm_90) / Blackwell (sm_120)
+    fp8_backward: true
+    fp8_grad_dtype: "e5m2"
+    fp8_fast_accum: false
+    use_triton_kernels: true
+    eps: 1.0e-5
+
+  engram:
+    enabled: true
+    mode: "hadamard_int4_ste"               # Track 4B Winner: Coprime Hadamard-Product INT4-STE Engram
+    prime_u: 32749                          # 32749 x 32750 = 1.07B virtual slots per head (51.5B total, gcd==1)
+    prime_v: 32750
+    product_gain: 12.5
+    layer_indices: [1, 3, 5, 7, 9, 11]      # Strictly 100%-routed layers: Prelude[1], Core Loop-0, Coda[11]
+    table_size: 65536
+    ngram_orders: [2, 3]
+    num_heads: 4
+    head_dim: 64
+    conv_kernel_size: 4
+
+data:
+  dataset_name: "HuggingFaceFW/fineweb-edu"
+  dataset_config: "sample-100BT"
+  split: "train"
+  text_column: "text"
+  tokenizer_name: "Qwen/Qwen2.5-0.5B"
+  streaming: true                           # HARD RULE: Must always remain true
+  shuffle_buffer_size: 2000
+  context_len: 256
+  target_len: 512                           # 768 packed tokens/seq (767 supervised loss tokens)
+  train_on_context: true                    # Supervise pos 0..767 (heals pos 0..255 natively)
+  mask_doc_boundaries: true                 # Mask cross-doc transition right after EOS (-100)
+  reset_attention_at_eos: false
+  dataset_mix:
+    - dataset_name: "HuggingFaceFW/fineweb-edu"
+      dataset_config: "sample-100BT"
+      weight: 0.60
+    - dataset_name: "HuggingFaceTB/smollm-corpus"
+      dataset_config: "cosmopedia-v2"
+      weight: 0.40
+
+training:
+  device: "cuda"
+  optimizer: "normuon_int8_sr"
+  compile_muon_step: true
+  mtp_t2_weight: 0.25                       # Training-only MTP-2 head (also unlocks lossless --speculative-mtp!)
+  mtp_t2_keep_frac: 0.50                    # Track 4D Winner: Sparse MTP-2 (-50% MTP FLOPs/HBM, #1 Val!)
+  mtp_t2_stride: 4
+  entity_contrastive_weight: 0.025          # Zero-sync Entity-Contrastive InfoNCE
+  gradient_checkpointing: true              # Safe L4 24 GB default (set false on 80-96 GB Blackwell/H100)
+  gradient_checkpointing_ratio: 0.50
+  gradient_checkpointing_mode: "block"
+  use_liger_cross_entropy: false
+  use_chunked_cross_entropy: true
+  chunked_ce_chunk_size: "auto"
+  torch_compile: true
+  compile_mode: "regional"                  # Clean regional Inductor compile (zero CUDAGraph VRAM bloat on L4)
+  learning_rate: 4.0e-4
+  min_learning_rate: 2.0e-5
+  weight_decay: 0.05
+  betas: [0.9, 0.95]
+  grad_clip_norm: 1.0
+  max_steps: 400000                         # ~9.83B real tokens @ 24,576 tok/step (easily extendable/cooldown)
+  batch_size: 4                             # L4 24 GB safe default (eff BS=32 via GA=8; Blackwell uses 32x1)
+  grad_accum_steps: 8
+  warmup_steps: 1000
+  lr_schedule: "cosine"
+
+checkpoint:
+  dir: "checkpoints/v3_1b_fullrank_hyperloop"
+  save_every_steps: 250                     # L4-safe (~15 min/save); set 1000 on Blackwell (~13 min/save)
+  save_total_limit: 2                       # HARD RULE: max 2 checkpoints on disk
+  resume_from_checkpoint: true
+
+logging:
+  output_dir: "runs"
+  run_name: "v3_1b_fullrank_hyperloop"
+  log_every_steps: 50
+  write_csv: true
+  write_jsonl: true
+  timestamped_naming: true
+
+generation:
+  prompt: "Photosynthesis is the process by which plants"
+  max_new_tokens: 80
+  temperature: 0.7
+  top_k: 40

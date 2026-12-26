@@ -35,6 +35,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.utils.checkpoint as ckpt_utils
 
 from .bitlinear import RMSNorm
 from .mla import MLAKVCache, MultiHeadLatentAttention, _rotate_half
@@ -240,6 +241,8 @@ class HyperloopMLAStack(nn.Module):
         engram_indices: torch.Tensor | None,
         attn_mask: torch.Tensor | None,
         run_block_fn: Any,
+        ckpt_enabled: bool = False,
+        ckpt_layer_indices: set[int] | None = None,
     ) -> torch.Tensor:
         """Execute Prelude -> Core x K Loops (with mHC + Adaptive MoD) -> Coda."""
         p_end = self.prelude_layers
@@ -332,7 +335,23 @@ class HyperloopMLAStack(nn.Module):
                 # INVARIANT 2: Engram intentionally bypassed on thinned Loops >= 1 (100% Conv1d parity!)
                 h_proc = h_sel_in
                 for c_off in range(self.core_layers):
-                    h_proc = _run_block_no_engram_per_batch_rope(layers[p_end + c_off], h_proc, cos_b, sin_b)
+                    phys_idx = p_end + c_off
+                    use_mod_ckpt = ckpt_enabled and (
+                        ckpt_layer_indices is None or phys_idx in ckpt_layer_indices
+                    )
+                    if use_mod_ckpt:
+                        h_proc = ckpt_utils.checkpoint(  # type: ignore[assignment]
+                            _run_block_no_engram_per_batch_rope,
+                            layers[phys_idx],
+                            h_proc,
+                            cos_b,
+                            sin_b,
+                            use_reentrant=False,
+                        )
+                    else:
+                        h_proc = _run_block_no_engram_per_batch_rope(
+                            layers[phys_idx], h_proc, cos_b, sin_b
+                        )
 
                 delta = (h_proc - h_sel) * sel_weights
                 h_fast = h_fast.scatter_add(1, idx_exp, delta.to(h_fast.dtype))
