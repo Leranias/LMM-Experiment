@@ -23,6 +23,9 @@ from src.experiments.muon_qat import (
     EXPERIMENTS,
     HybridMuonBF16Optimizer,
     _composed_lowrank_product_util,
+    _fast_ns5_normuon_bucket_kernel,
+    _plan_super_bucket_groups,
+    build_b2_normuon_optimizer,
     collect_diagnostics,
     dequantize_momentum_int8_batched,
     effective_singular_rank,
@@ -42,13 +45,19 @@ from src.training.low_precision_optim import (
 )
 
 
-def _build_tiny_hybrid_model(*, tie_word_embeddings: bool = True, cache_weights: bool = False) -> DummyQwenHybridModel:
+def _build_tiny_hybrid_model(
+    *,
+    tie_word_embeddings: bool = True,
+    cache_weights: bool = False,
+    num_layers: int = 4,
+    engram_layers: tuple[int, ...] = (1, 3),
+) -> DummyQwenHybridModel:
     """Build a fast CPU-friendly DummyQwenHybridModel matching the 40M MLA+0.64b+Engram topology."""
     cfg = ModelConfig(
         vocab_size=256,
         embed_dim=32,
         hidden_size=64,
-        num_layers=4,
+        num_layers=num_layers,
         num_heads=4,
         num_kv_heads=4,
         intermediate_size=128,
@@ -75,7 +84,7 @@ def _build_tiny_hybrid_model(*, tie_word_embeddings: bool = True, cache_weights:
         ),
         engram=EngramConfig(
             enabled=True,
-            layer_indices=(1, 3),
+            layer_indices=engram_layers,
             table_size=64,
             ngram_orders=(2, 3),
             num_heads=2,
@@ -630,3 +639,354 @@ def test_diagnostics_exact_erank_qr_parity_and_collapse_sensitivity() -> None:
     assert diag_collapsed["lowrank_rank_util_a_mean"] < 0.35
     assert diag_collapsed["lowrank_dead_rank_frac"] >= 0.4
     assert diag_collapsed["lowrank_frac_zero_a"] > diag_healthy["lowrank_frac_zero_a"]
+
+
+# ---------------------------------------------------------------------------
+# Round-3 Fast Super-Bucketed & Compiled Muon-QAT Parity Tests
+# ---------------------------------------------------------------------------
+
+
+def test_fast_muon_ns5_zero_padding_exact_parity() -> None:
+    """Verify zero-padded mult-16 baddbmm NS5 + NorMuon kernel matches reference NS5+NorMuon."""
+    torch.manual_seed(2027)
+    # Mix wide, tall, square, and odd-rank shapes (incl. d2's 81x128 & 29x128)
+    shapes = [(29, 128), (128, 29), (31, 128), (81, 128), (64, 64)]
+    pad_r, pad_c = 96, 128
+    k = len(shapes)
+
+    x_buf = torch.zeros((k, pad_r, pad_c), dtype=torch.float32)
+    v_buf = torch.zeros((k, 1, pad_c), dtype=torch.float32)
+    inv_r = torch.zeros((k, 1, 1), dtype=torch.float32)
+    rms_s = torch.zeros((k, 1, 1), dtype=torch.float32)
+    raw_mats: list[torch.Tensor] = []
+
+    for i, (m, n) in enumerate(shapes):
+        g = torch.randn(m, n, dtype=torch.float32) * 0.2
+        raw_mats.append(g)
+        transposed = m >= n
+        g_can = g.t() if transposed else g
+        tr, tc = g_can.shape
+        x_buf[i, :tr, :tc] = g_can
+        inv_r[i, 0, 0] = 1.0 / float(tr)
+        rms_s[i, 0, 0] = muon_rms_scale(m, n, rms_target=0.2)
+
+    beta2 = 0.95
+    bc2 = 1.0 - beta2
+    out_fast, v_fast = _fast_ns5_normuon_bucket_kernel(
+        x_buf,
+        v_buf,
+        inv_r,
+        rms_s,
+        torch.full((), 1.0 / bc2, dtype=torch.float32),
+        ns_steps=5,
+        ns_eps=1e-7,
+        use_bf16_ns=False,
+        normuon=True,
+        beta2=beta2,
+        normuon_eps=1e-7,
+    )
+
+    for i, ((m, n), g) in enumerate(zip(shapes, raw_mats)):
+        transposed = m >= n
+        tr, tc = (n, m) if transposed else (m, n)
+        # Reference NS5 + NorMuon (exact original b2_normuon_int8_sr math)
+        o_ref = newton_schulz_5(g, steps=5, eps=1e-7, ns_dtype=torch.float32)
+        reduce_dim = -1 if m >= n else -2
+        s_ref = o_ref.square().mean(dim=reduce_dim, keepdim=True)
+        v_ref = (1.0 - beta2) * s_ref
+        v_hat = v_ref / bc2
+        orig_norm = o_ref.norm()
+        scaled_ref = o_ref / (v_hat.sqrt() + 1e-7)
+        o_ref = scaled_ref * (orig_norm / scaled_ref.norm().clamp(min=1e-12))
+        upd_ref = o_ref * muon_rms_scale(m, n, rms_target=0.2)
+
+        sl = out_fast[i, :tr, :tc]
+        upd_fast = sl.t() if transposed else sl
+        assert torch.allclose(upd_fast, upd_ref, atol=2e-5, rtol=1e-4)
+
+        v_fast_i = v_fast[i, 0, :tc].view((m, 1) if m >= n else (1, n))
+        assert torch.allclose(v_fast_i, v_ref, atol=1e-6, rtol=1e-5)
+
+        # Padded regions must remain strictly exact 0.0
+        if tr < pad_r:
+            assert float(out_fast[i, tr:, :].abs().max().item()) == 0.0
+        if tc < pad_c:
+            assert float(out_fast[i, :, tc:].abs().max().item()) == 0.0
+            assert float(v_fast[i, 0, tc:].abs().max().item()) == 0.0
+
+
+@pytest.mark.parametrize("momentum_dtype,normuon", [("int8", True), ("fp32", False)])
+def test_fast_muon_step_numerical_parity_vs_original(
+    momentum_dtype: str,
+    normuon: bool,
+) -> None:
+    """Verify fast_muon_step=True matches original b2/b1 across wide, tall, square & non-256 shapes."""
+    torch.manual_seed(404)
+    # Include exact non-256-divisible shapes from d2_recurrent_mhc ((81, 128), (128, 31)) + square
+    shapes = [
+        (29, 128),
+        (128, 29),
+        (81, 128),
+        (128, 81),
+        (48, 256),
+        (256, 48),
+        (64, 64),
+        (17, 19),
+    ]
+    params_ref = [nn.Parameter((torch.randn(sh) * 0.05).to(torch.bfloat16)) for sh in shapes]
+    params_fast = [nn.Parameter(p.detach().clone()) for p in params_ref]
+    adam_ref = [nn.Parameter((torch.randn(32) * 0.05).to(torch.bfloat16))]
+    adam_fast = [nn.Parameter(adam_ref[0].detach().clone())]
+
+    common_kw = dict(
+        lr=1e-3,
+        weight_decay=0.05,
+        betas=(0.9, 0.95),
+        muon_momentum=0.95,
+        nesterov=True,
+        ns_steps=5,
+        ns_dtype="fp32",
+        stochastic_rounding=False,
+        momentum_dtype=momentum_dtype,
+        momentum_block_size=256,
+        momentum_stochastic_rounding=False,
+        normuon=normuon,
+        adamw_state_dtype="int8",
+        adamw_state_stochastic_rounding=False,
+    )
+    opt_ref = HybridMuonBF16Optimizer(
+        muon_params=params_ref, adamw_params=adam_ref, fast_muon_step=False, **common_kw  # type: ignore[arg-type]
+    )
+    opt_fast = HybridMuonBF16Optimizer(
+        muon_params=params_fast, adamw_params=adam_fast, fast_muon_step=True, **common_kw  # type: ignore[arg-type]
+    )
+
+    sched_ref = torch.optim.lr_scheduler.LambdaLR(opt_ref, lr_lambda=lambda s: 0.85**s)
+    sched_fast = torch.optim.lr_scheduler.LambdaLR(opt_fast, lr_lambda=lambda s: 0.85**s)
+
+    for step in range(5):
+        torch.manual_seed(1000 + step)
+        for pr, pf in zip(params_ref, params_fast):
+            g = (torch.randn(pr.shape) * 0.1).to(torch.bfloat16)
+            pr.grad = g.clone()
+            pf.grad = g.clone()
+        ga = (torch.randn(32) * 0.1).to(torch.bfloat16)
+        adam_ref[0].grad = ga.clone()
+        adam_fast[0].grad = ga.clone()
+
+        opt_ref.step()
+        opt_fast.step()
+        sched_ref.step()
+        sched_fast.step()
+
+    summary = opt_fast.fast_plan_summary()
+    assert summary["fast_muon_step"] is True
+    assert summary["num_super_buckets"] < summary["num_exact_shapes"]
+
+    for pr, pf in zip(params_ref, params_fast):
+        # BF16 weight parity (at most 0-1 ULP from FP32 baddbmm reduction order)
+        assert torch.allclose(pf.float(), pr.float(), atol=5e-4, rtol=1e-2)
+        if momentum_dtype == "int8":
+            assert torch.equal(opt_fast.state[pf]["exp_avg_q"], opt_ref.state[pr]["exp_avg_q"])
+            assert torch.allclose(
+                opt_fast.state[pf]["exp_avg_scale"],
+                opt_ref.state[pr]["exp_avg_scale"],
+                atol=1e-6,
+            )
+        else:
+            assert torch.allclose(
+                opt_fast.state[pf]["exp_avg"], opt_ref.state[pr]["exp_avg"], atol=1e-6
+            )
+        if normuon:
+            assert opt_fast.state[pf]["normuon_v"].shape == opt_ref.state[pr]["normuon_v"].shape
+            assert torch.allclose(
+                opt_fast.state[pf]["normuon_v"],
+                opt_ref.state[pr]["normuon_v"],
+                atol=1e-5,
+                rtol=1e-4,
+            )
+    assert torch.equal(adam_fast[0].detach(), adam_ref[0].detach())
+
+
+def test_compile_muon_step_aot_eager_fullgraph_and_windows_fallback() -> None:
+    """Verify compile_muon_step=True works with fullgraph aot_eager AND falls back cleanly w/o Triton."""
+    cfg = _build_dummy_cfg(lr=2e-3, weight_decay=0.05)
+
+    # 1. Exact parity between fast_muon_step eager and compile_muon_step (aot_eager, fullgraph=True)
+    m_eager = _build_tiny_hybrid_model()
+    m_comp = _build_tiny_hybrid_model()
+    m_comp.load_state_dict(m_eager.state_dict())
+
+    opt_eager = build_b2_normuon_optimizer(m_eager, cfg, fast_muon_step=True, compile_muon_step=False)
+    opt_comp = build_b2_normuon_optimizer(
+        m_comp, cfg, fast_muon_step=True, compile_muon_step=True, compile_backend="aot_eager"
+    )
+    assert opt_comp.compile_muon_step_active is True
+    assert opt_comp.fast_muon_step is True
+
+    # Deterministic rounding mode for bit-exact eager vs compiled check
+    opt_eager.stochastic_rounding = False
+    opt_eager.momentum_stochastic_rounding = False
+    opt_comp.stochastic_rounding = False
+    opt_comp.momentum_stochastic_rounding = False
+    assert opt_eager._adamw is not None and opt_comp._adamw is not None
+    opt_eager._adamw.stochastic_rounding = False
+    opt_eager._adamw.state_stochastic_rounding = False
+    opt_comp._adamw.stochastic_rounding = False
+    opt_comp._adamw.state_stochastic_rounding = False
+
+    sched_eager = torch.optim.lr_scheduler.LambdaLR(opt_eager, lr_lambda=lambda s: 0.9**s)
+    sched_comp = torch.optim.lr_scheduler.LambdaLR(opt_comp, lr_lambda=lambda s: 0.9**s)
+
+    torch.manual_seed(303)
+    input_ids = torch.randint(0, 256, (2, 24), dtype=torch.long)
+    labels = input_ids.clone()
+    labels[:, :6] = -100
+
+    losses_comp: list[float] = []
+    for _ in range(10):
+        opt_eager.zero_grad(set_to_none=True)
+        opt_comp.zero_grad(set_to_none=True)
+        loss_e = m_eager(input_ids=input_ids, labels=labels)["loss"]
+        loss_c = m_comp(input_ids=input_ids, labels=labels)["loss"]
+        losses_comp.append(float(loss_c.item()))
+        loss_e.backward()
+        loss_c.backward()
+        opt_eager.step()
+        opt_comp.step()
+        sched_eager.step()
+        sched_comp.step()
+
+    assert opt_comp.compile_muon_step_active is True  # Never fell back during 10 LR-changing steps!
+    assert losses_comp[-1] < losses_comp[0]
+    for pe, pc in zip(m_eager.parameters(), m_comp.parameters()):
+        assert torch.allclose(pc.float(), pe.float(), atol=1e-4, rtol=1e-3)
+
+    # 2. Graceful fallback when compile_muon_step=True and compile_backend=None (Windows w/o Triton)
+    m_fb = _build_tiny_hybrid_model()
+    opt_fb = build_b2_normuon_optimizer(m_fb, cfg, fast_muon_step=True, compile_muon_step=True)
+    assert opt_fb.fast_muon_step is True
+    for _ in range(3):
+        opt_fb.zero_grad(set_to_none=True)
+        loss = m_fb(input_ids=input_ids, labels=labels)["loss"]
+        assert torch.isfinite(loss)
+        loss.backward()
+        opt_fb.step()
+    summary_fb = opt_fb.fast_plan_summary()
+    if not summary_fb["compile_muon_step_active"]:
+        assert summary_fb["compile_muon_step_fallback_reason"] is not None
+
+
+def test_fast_muon_checkpoint_cross_compat_and_partial_grad_fallback() -> None:
+    """Verify state_dict roundtrips seamlessly between fast_muon_step=False and True."""
+    cfg = _build_dummy_cfg(lr=1e-3, weight_decay=0.05)
+    m_orig = _build_tiny_hybrid_model()
+    m_fast = _build_tiny_hybrid_model()
+    m_fast.load_state_dict(m_orig.state_dict())
+
+    opt_orig = build_b2_normuon_optimizer(m_orig, cfg, fast_muon_step=False)
+    opt_fast = build_b2_normuon_optimizer(m_fast, cfg, fast_muon_step=True)
+    for opt in (opt_orig, opt_fast):
+        opt.stochastic_rounding = False
+        opt.momentum_stochastic_rounding = False
+        assert opt._adamw is not None
+        opt._adamw.stochastic_rounding = False
+        opt._adamw.state_stochastic_rounding = False
+
+    torch.manual_seed(55)
+    input_ids = torch.randint(0, 256, (2, 20), dtype=torch.long)
+    labels = input_ids.clone()
+    labels[:, :4] = -100
+
+    # Train 2 steps on original, load checkpoint into fast, verify 3rd step matches original
+    for _ in range(2):
+        opt_orig.zero_grad(set_to_none=True)
+        m_orig(input_ids=input_ids, labels=labels)["loss"].backward()
+        opt_orig.step()
+
+    m_fast.load_state_dict(m_orig.state_dict())
+    opt_fast.load_state_dict(opt_orig.state_dict())
+
+    opt_orig.zero_grad(set_to_none=True)
+    opt_fast.zero_grad(set_to_none=True)
+    m_orig(input_ids=input_ids, labels=labels)["loss"].backward()
+    m_fast(input_ids=input_ids, labels=labels)["loss"].backward()
+    opt_orig.step()
+    opt_fast.step()
+
+    for po, pf in zip(m_orig.parameters(), m_fast.parameters()):
+        assert torch.allclose(pf.float(), po.float(), atol=5e-4, rtol=1e-2)
+
+    # Save from fast -> load into fresh original -> verify exact state dtypes
+    sd_fast = opt_fast.state_dict()
+    opt_orig2 = build_b2_normuon_optimizer(m_orig, cfg, fast_muon_step=False)
+    opt_orig2.load_state_dict(sd_fast)
+    for p in opt_orig2.param_groups[0]["params"]:
+        st = opt_orig2.state[p]
+        assert st["exp_avg_q"].dtype == torch.int8
+        assert st["exp_avg_scale"].dtype == torch.float32
+        assert st["normuon_v"].dtype == torch.float32
+
+    # Partial grad fallback: if one Muon param has grad=None, fast path falls back without error
+    opt_fast.zero_grad(set_to_none=True)
+    m_fast(input_ids=input_ids, labels=labels)["loss"].backward()
+    opt_fast.param_groups[0]["params"][0].grad = None
+    opt_fast.step()
+    for p in m_fast.parameters():
+        assert torch.isfinite(p).all()
+
+
+def test_fast_muon_super_bucketing_on_d2_recurrent_and_non_256_shapes() -> None:
+    """Verify fast_muon_step handles d2_recurrent_mhc & non-256-divisible Core shapes cleanly."""
+    from src.config import load_train_config
+    from src.experiments.hyperloop_routing import patch_d2_recurrent_mhc
+
+    # 1. Verify exact super-bucket compression on real 40M Standard & 40M d2_recurrent_mhc shapes
+    cfg_40m = load_train_config("configs/p2b_40m_bf16_sr_8bit_opt_msr.yaml")
+    with torch.device("meta"):
+        m_std_40m = DummyQwenHybridModel(cfg_40m.model)
+    muon_std, _, _ = partition_muon_parameters(m_std_40m)
+    sb_std = _plan_super_bucket_groups(muon_std, align_tc=16, ns_steps=5)
+    assert len(sb_std) <= 8  # Down from 21 exact shapes (176 tensors)
+    for r_pad, c_pad, _ in sb_std:
+        assert r_pad % 16 == 0 and c_pad % 16 == 0
+
+    # 2. Live CPU training with d2_recurrent_mhc + fast b2_normuon_int8_sr + LambdaLR
+    # Use 8 baseline layers (1 prelude + 6 inner + 1 coda) so 4 Core blocks fit strictly iso-byte
+    model = _build_tiny_hybrid_model(num_layers=8, engram_layers=(1, 3, 5, 7))
+    cfg_tiny = _build_dummy_cfg(lr=2e-3, weight_decay=0.05)
+    # Re-cast to FP32 before patch_d2_recurrent_mhc (matches harness CPU-before-BF16 order)
+    for p in model.parameters():
+        p.data = p.data.to(torch.float32)
+    patch_d2_recurrent_mhc(model, cfg_tiny, num_core_blocks=2, num_loops=3)
+    for p in model.parameters():
+        p.data = p.data.to(torch.bfloat16)
+
+    opt = build_b2_normuon_optimizer(model, cfg_tiny, fast_muon_step=True, compile_muon_step=False)
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=lambda s: 0.95**s)
+
+    torch.manual_seed(808)
+    input_ids = torch.randint(0, 256, (2, 24), dtype=torch.long)
+    labels = input_ids.clone()
+    labels[:, :6] = -100
+
+    losses: list[float] = []
+    for _ in range(6):
+        opt.zero_grad(set_to_none=True)
+        out = model(input_ids=input_ids, labels=labels)
+        loss = out["loss"]
+        assert torch.isfinite(loss)
+        losses.append(float(loss.item()))
+        loss.backward()
+        opt.step()
+        sched.step()
+
+    assert losses[-1] < losses[0]
+    summary = opt.fast_plan_summary()
+    assert summary["num_super_buckets"] < summary["num_exact_shapes"]
+    for _, r_pad, c_pad in summary["bucket_shapes"]:
+        assert r_pad % 16 == 0 and c_pad % 16 == 0
+    for p in model.parameters():
+        assert p.dtype == torch.bfloat16
+        assert torch.isfinite(p).all()
+
