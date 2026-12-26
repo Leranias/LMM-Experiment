@@ -1955,11 +1955,12 @@ class BitLinear(nn.Module):
         with torch.no_grad():
             self._ensure_cache_buffers(target_dtype)
             assert self._cached_w_scaled is not None and self._cached_sw is not None
-            fused_quant_ternary_cached_inplace(
+            fp8_written = fused_quant_ternary_cached_inplace(
                 self.weight,
                 self._cached_w_scaled,
                 self._cached_sw,
                 out_w_i8=self._cached_w_i8,
+                out_w_fp8=self._cached_w_fp8,
                 eps=self.eps,
                 is_binary=(self.mode == "1bit"),
                 use_triton=self.use_triton_kernels,
@@ -1968,10 +1969,11 @@ class BitLinear(nn.Module):
             if self._cached_w_i8_t is not None and self._cached_w_i8 is not None:
                 if not cuda_transpose_i8_2d_inplace(self._cached_w_i8, self._cached_w_i8_t):
                     self._cached_w_i8_t.copy_(self._cached_w_i8.t())
-            if self._cached_w_fp8 is not None and self._cached_w_i8 is not None:
-                self._cached_w_fp8.copy_(
-                    self._cached_w_i8.to(torch.bfloat16).to(torch.float8_e4m3fn)
-                )
+            if self._cached_w_fp8 is not None:
+                if not fp8_written and self._cached_w_i8 is not None:
+                    self._cached_w_fp8.copy_(
+                        self._cached_w_i8.to(torch.bfloat16).to(torch.float8_e4m3fn)
+                    )
                 if self._cached_w_fp8_t is not None:
                     if not cuda_transpose_i8_2d_inplace(self._cached_w_fp8, self._cached_w_fp8_t):
                         self._cached_w_fp8_t.copy_(self._cached_w_fp8.t())

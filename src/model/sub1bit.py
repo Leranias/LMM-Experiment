@@ -380,11 +380,12 @@ class LowRankBitLinear(nn.Module):
             cur_w_scaled, cur_sw, cur_w_i8, cur_w_i8_t, cur_w_fp8, cur_w_fp8_t = (
                 self._ensure_buffers_one(weight, need_i8, target_dtype, is_a)
             )
-            fused_quant_ternary_cached_inplace(
+            fp8_written = fused_quant_ternary_cached_inplace(
                 weight,
                 cur_w_scaled,
                 cur_sw,
                 out_w_i8=cur_w_i8,
+                out_w_fp8=cur_w_fp8,
                 eps=self.eps,
                 is_binary=False,
                 use_triton=self.use_triton_kernels,
@@ -393,8 +394,9 @@ class LowRankBitLinear(nn.Module):
             if cur_w_i8_t is not None and cur_w_i8 is not None:
                 if not cuda_transpose_i8_2d_inplace(cur_w_i8, cur_w_i8_t):
                     cur_w_i8_t.copy_(cur_w_i8.t())
-            if cur_w_fp8 is not None and cur_w_i8 is not None:
-                cur_w_fp8.copy_(cur_w_i8.to(torch.bfloat16).to(torch.float8_e4m3fn))
+            if cur_w_fp8 is not None:
+                if not fp8_written and cur_w_i8 is not None:
+                    cur_w_fp8.copy_(cur_w_i8.to(torch.bfloat16).to(torch.float8_e4m3fn))
                 if cur_w_fp8_t is not None:
                     if not cuda_transpose_i8_2d_inplace(cur_w_fp8, cur_w_fp8_t):
                         cur_w_fp8_t.copy_(cur_w_fp8.t())

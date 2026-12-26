@@ -1782,6 +1782,10 @@ __device__ __forceinline__ float swiglu_silu_f32(float g) {
     return g / (1.0f + expf(-g));
 }
 
+__device__ __forceinline__ float swiglu_silu_fast_f32(float g) {
+    return g * __frcp_rn(1.0f + __expf(-g));
+}
+
 __global__ void fused_swiglu_fwd_bf16_vec_k(
     const __nv_bfloat16* __restrict__ gate,
     const __nv_bfloat16* __restrict__ up,
@@ -2579,11 +2583,11 @@ EXPORT_API int launch_rmsnorm_bwd_scaled_bf16(
             gv, sw, xv, wv, rs, dxv, pdw, M, K_vec, need_dx, need_dw
         );
     } else if (K_vec <= 512) {
-        fused_rmsnorm_bwd_scaled_bf16_k<256, 2><<<grid, 256, 0, st>>>(
+        fused_rmsnorm_bwd_scaled_bf16_k<512, 1><<<grid, 512, 0, st>>>(
             gv, sw, xv, wv, rs, dxv, pdw, M, K_vec, need_dx, need_dw
         );
     } else {
-        fused_rmsnorm_bwd_scaled_bf16_k<512, 2><<<grid, 512, 0, st>>>(
+        fused_rmsnorm_bwd_scaled_bf16_k<1024, 1><<<grid, 1024, 0, st>>>(
             gv, sw, xv, wv, rs, dxv, pdw, M, K_vec, need_dx, need_dw
         );
     }
@@ -2610,14 +2614,14 @@ __device__ __forceinline__ float uint4_swiglu_sq(uint4 gv, uint4 uv, float* h_ou
     float2 g1 = unpack_bf16x2(gv.y), u1 = unpack_bf16x2(uv.y);
     float2 g2 = unpack_bf16x2(gv.z), u2 = unpack_bf16x2(uv.z);
     float2 g3 = unpack_bf16x2(gv.w), u3 = unpack_bf16x2(uv.w);
-    h_out[0] = swiglu_silu_f32(g0.x) * u0.x;
-    h_out[1] = swiglu_silu_f32(g0.y) * u0.y;
-    h_out[2] = swiglu_silu_f32(g1.x) * u1.x;
-    h_out[3] = swiglu_silu_f32(g1.y) * u1.y;
-    h_out[4] = swiglu_silu_f32(g2.x) * u2.x;
-    h_out[5] = swiglu_silu_f32(g2.y) * u2.y;
-    h_out[6] = swiglu_silu_f32(g3.x) * u3.x;
-    h_out[7] = swiglu_silu_f32(g3.y) * u3.y;
+    h_out[0] = swiglu_silu_fast_f32(g0.x) * u0.x;
+    h_out[1] = swiglu_silu_fast_f32(g0.y) * u0.y;
+    h_out[2] = swiglu_silu_fast_f32(g1.x) * u1.x;
+    h_out[3] = swiglu_silu_fast_f32(g1.y) * u1.y;
+    h_out[4] = swiglu_silu_fast_f32(g2.x) * u2.x;
+    h_out[5] = swiglu_silu_fast_f32(g2.y) * u2.y;
+    h_out[6] = swiglu_silu_fast_f32(g3.x) * u3.x;
+    h_out[7] = swiglu_silu_fast_f32(g3.y) * u3.y;
     return h_out[0] * h_out[0] + h_out[1] * h_out[1] + h_out[2] * h_out[2] + h_out[3] * h_out[3]
          + h_out[4] * h_out[4] + h_out[5] * h_out[5] + h_out[6] * h_out[6] + h_out[7] * h_out[7];
 }
@@ -2766,7 +2770,7 @@ __device__ __forceinline__ void swiglu_rmsnorm_bwd_elem(
     float r, float r_sw, float scale_h,
     float& dg_out, float& du_out, float& dw_acc, int need_dw
 ) {
-    float sig = 1.0f / (1.0f + expf(-gate));
+    float sig = __frcp_rn(1.0f + __expf(-gate));
     float silu_g = gate * sig;
     float h = silu_g * up;
     if (need_dw) {
@@ -2778,7 +2782,7 @@ __device__ __forceinline__ void swiglu_rmsnorm_bwd_elem(
 }
 
 template <int THREADS, int MAX_VECS>
-__global__ void fused_swiglu_rmsnorm_bwd_scaled_bf16_k(
+__global__ void __launch_bounds__(THREADS, 1) fused_swiglu_rmsnorm_bwd_scaled_bf16_k(
     const uint4* __restrict__ dx_raw_v,
     const float* __restrict__ sw_ptr,
     const uint4* __restrict__ gate_v,
@@ -2831,22 +2835,30 @@ __global__ void fused_swiglu_rmsnorm_bwd_scaled_bf16_k(
                 gtv[i] = gate_row[j];
                 upv[i] = up_row[j];
                 if (need_dh) {
-                    float2 d0 = unpack_bf16x2(grv[i].x), w0 = unpack_bf16x2(w_reg[i].x);
-                    float2 g0 = unpack_bf16x2(gtv[i].x), u0 = unpack_bf16x2(upv[i].x);
-                    float2 d1 = unpack_bf16x2(grv[i].y), w1 = unpack_bf16x2(w_reg[i].y);
-                    float2 g1 = unpack_bf16x2(gtv[i].y), u1 = unpack_bf16x2(upv[i].y);
-                    float2 d2 = unpack_bf16x2(grv[i].z), w2 = unpack_bf16x2(w_reg[i].z);
-                    float2 g2 = unpack_bf16x2(gtv[i].z), u2 = unpack_bf16x2(upv[i].z);
-                    float2 d3 = unpack_bf16x2(grv[i].w), w3 = unpack_bf16x2(w_reg[i].w);
-                    float2 g3 = unpack_bf16x2(gtv[i].w), u3 = unpack_bf16x2(upv[i].w);
-                    local_dot += d0.x * w0.x * (swiglu_silu_f32(g0.x) * u0.x)
-                               + d0.y * w0.y * (swiglu_silu_f32(g0.y) * u0.y)
-                               + d1.x * w1.x * (swiglu_silu_f32(g1.x) * u1.x)
-                               + d1.y * w1.y * (swiglu_silu_f32(g1.y) * u1.y)
-                               + d2.x * w2.x * (swiglu_silu_f32(g2.x) * u2.x)
-                               + d2.y * w2.y * (swiglu_silu_f32(g2.y) * u2.y)
-                               + d3.x * w3.x * (swiglu_silu_f32(g3.x) * u3.x)
-                               + d3.y * w3.y * (swiglu_silu_f32(g3.y) * u3.y);
+                    {
+                        float2 d = unpack_bf16x2(grv[i].x), w = unpack_bf16x2(w_reg[i].x);
+                        float2 g = unpack_bf16x2(gtv[i].x), u = unpack_bf16x2(upv[i].x);
+                        local_dot += d.x * w.x * (swiglu_silu_fast_f32(g.x) * u.x)
+                                   + d.y * w.y * (swiglu_silu_fast_f32(g.y) * u.y);
+                    }
+                    {
+                        float2 d = unpack_bf16x2(grv[i].y), w = unpack_bf16x2(w_reg[i].y);
+                        float2 g = unpack_bf16x2(gtv[i].y), u = unpack_bf16x2(upv[i].y);
+                        local_dot += d.x * w.x * (swiglu_silu_fast_f32(g.x) * u.x)
+                                   + d.y * w.y * (swiglu_silu_fast_f32(g.y) * u.y);
+                    }
+                    {
+                        float2 d = unpack_bf16x2(grv[i].z), w = unpack_bf16x2(w_reg[i].z);
+                        float2 g = unpack_bf16x2(gtv[i].z), u = unpack_bf16x2(upv[i].z);
+                        local_dot += d.x * w.x * (swiglu_silu_fast_f32(g.x) * u.x)
+                                   + d.y * w.y * (swiglu_silu_fast_f32(g.y) * u.y);
+                    }
+                    {
+                        float2 d = unpack_bf16x2(grv[i].w), w = unpack_bf16x2(w_reg[i].w);
+                        float2 g = unpack_bf16x2(gtv[i].w), u = unpack_bf16x2(upv[i].w);
+                        local_dot += d.x * w.x * (swiglu_silu_fast_f32(g.x) * u.x)
+                                   + d.y * w.y * (swiglu_silu_fast_f32(g.y) * u.y);
+                    }
                 }
             }
         }
@@ -2864,42 +2876,45 @@ __global__ void fused_swiglu_rmsnorm_bwd_scaled_bf16_k(
         for (int i = 0; i < MAX_VECS; ++i) {
             int j = tid + i * THREADS;
             if (j < K_vec) {
-                float2 d0 = unpack_bf16x2(grv[i].x), w0 = unpack_bf16x2(w_reg[i].x);
-                float2 g0 = unpack_bf16x2(gtv[i].x), u0 = unpack_bf16x2(upv[i].x);
-                float2 d1 = unpack_bf16x2(grv[i].y), w1 = unpack_bf16x2(w_reg[i].y);
-                float2 g1 = unpack_bf16x2(gtv[i].y), u1 = unpack_bf16x2(upv[i].y);
-                float2 d2 = unpack_bf16x2(grv[i].z), w2 = unpack_bf16x2(w_reg[i].z);
-                float2 g2 = unpack_bf16x2(gtv[i].z), u2 = unpack_bf16x2(upv[i].z);
-                float2 d3 = unpack_bf16x2(grv[i].w), w3 = unpack_bf16x2(w_reg[i].w);
-                float2 g3 = unpack_bf16x2(gtv[i].w), u3 = unpack_bf16x2(upv[i].w);
-
-                float dg0x, du0x, dg0y, du0y, dg1x, du1x, dg1y, du1y;
-                float dg2x, du2x, dg2y, du2y, dg3x, du3x, dg3y, du3y;
-                swiglu_rmsnorm_bwd_elem(d0.x, w0.x, g0.x, u0.x, r, r_sw, scale_h, dg0x, du0x, dw_acc[i][0], need_dw);
-                swiglu_rmsnorm_bwd_elem(d0.y, w0.y, g0.y, u0.y, r, r_sw, scale_h, dg0y, du0y, dw_acc[i][1], need_dw);
-                swiglu_rmsnorm_bwd_elem(d1.x, w1.x, g1.x, u1.x, r, r_sw, scale_h, dg1x, du1x, dw_acc[i][2], need_dw);
-                swiglu_rmsnorm_bwd_elem(d1.y, w1.y, g1.y, u1.y, r, r_sw, scale_h, dg1y, du1y, dw_acc[i][3], need_dw);
-                swiglu_rmsnorm_bwd_elem(d2.x, w2.x, g2.x, u2.x, r, r_sw, scale_h, dg2x, du2x, dw_acc[i][4], need_dw);
-                swiglu_rmsnorm_bwd_elem(d2.y, w2.y, g2.y, u2.y, r, r_sw, scale_h, dg2y, du2y, dw_acc[i][5], need_dw);
-                swiglu_rmsnorm_bwd_elem(d3.x, w3.x, g3.x, u3.x, r, r_sw, scale_h, dg3x, du3x, dw_acc[i][6], need_dw);
-                swiglu_rmsnorm_bwd_elem(d3.y, w3.y, g3.y, u3.y, r, r_sw, scale_h, dg3y, du3y, dw_acc[i][7], need_dw);
-
-                if (need_dg) {
-                    uint4 og;
-                    og.x = pack_bf16x2(dg0x, dg0y);
-                    og.y = pack_bf16x2(dg1x, dg1y);
-                    og.z = pack_bf16x2(dg2x, dg2y);
-                    og.w = pack_bf16x2(dg3x, dg3y);
-                    dg_row[j] = og;
+                uint4 og, ou;
+                {
+                    float2 d = unpack_bf16x2(grv[i].x), w = unpack_bf16x2(w_reg[i].x);
+                    float2 g = unpack_bf16x2(gtv[i].x), u = unpack_bf16x2(upv[i].x);
+                    float dgx, dux, dgy, duy;
+                    swiglu_rmsnorm_bwd_elem(d.x, w.x, g.x, u.x, r, r_sw, scale_h, dgx, dux, dw_acc[i][0], need_dw);
+                    swiglu_rmsnorm_bwd_elem(d.y, w.y, g.y, u.y, r, r_sw, scale_h, dgy, duy, dw_acc[i][1], need_dw);
+                    og.x = pack_bf16x2(dgx, dgy);
+                    ou.x = pack_bf16x2(dux, duy);
                 }
-                if (need_du) {
-                    uint4 ou;
-                    ou.x = pack_bf16x2(du0x, du0y);
-                    ou.y = pack_bf16x2(du1x, du1y);
-                    ou.z = pack_bf16x2(du2x, du2y);
-                    ou.w = pack_bf16x2(du3x, du3y);
-                    du_row[j] = ou;
+                {
+                    float2 d = unpack_bf16x2(grv[i].y), w = unpack_bf16x2(w_reg[i].y);
+                    float2 g = unpack_bf16x2(gtv[i].y), u = unpack_bf16x2(upv[i].y);
+                    float dgx, dux, dgy, duy;
+                    swiglu_rmsnorm_bwd_elem(d.x, w.x, g.x, u.x, r, r_sw, scale_h, dgx, dux, dw_acc[i][2], need_dw);
+                    swiglu_rmsnorm_bwd_elem(d.y, w.y, g.y, u.y, r, r_sw, scale_h, dgy, duy, dw_acc[i][3], need_dw);
+                    og.y = pack_bf16x2(dgx, dgy);
+                    ou.y = pack_bf16x2(dux, duy);
                 }
+                {
+                    float2 d = unpack_bf16x2(grv[i].z), w = unpack_bf16x2(w_reg[i].z);
+                    float2 g = unpack_bf16x2(gtv[i].z), u = unpack_bf16x2(upv[i].z);
+                    float dgx, dux, dgy, duy;
+                    swiglu_rmsnorm_bwd_elem(d.x, w.x, g.x, u.x, r, r_sw, scale_h, dgx, dux, dw_acc[i][4], need_dw);
+                    swiglu_rmsnorm_bwd_elem(d.y, w.y, g.y, u.y, r, r_sw, scale_h, dgy, duy, dw_acc[i][5], need_dw);
+                    og.z = pack_bf16x2(dgx, dgy);
+                    ou.z = pack_bf16x2(dux, duy);
+                }
+                {
+                    float2 d = unpack_bf16x2(grv[i].w), w = unpack_bf16x2(w_reg[i].w);
+                    float2 g = unpack_bf16x2(gtv[i].w), u = unpack_bf16x2(upv[i].w);
+                    float dgx, dux, dgy, duy;
+                    swiglu_rmsnorm_bwd_elem(d.x, w.x, g.x, u.x, r, r_sw, scale_h, dgx, dux, dw_acc[i][6], need_dw);
+                    swiglu_rmsnorm_bwd_elem(d.y, w.y, g.y, u.y, r, r_sw, scale_h, dgy, duy, dw_acc[i][7], need_dw);
+                    og.w = pack_bf16x2(dgx, dgy);
+                    ou.w = pack_bf16x2(dux, duy);
+                }
+                if (need_dg) dg_row[j] = og;
+                if (need_du) du_row[j] = ou;
             }
         }
     }
@@ -2989,11 +3004,11 @@ EXPORT_API int launch_swiglu_rmsnorm_bwd_scaled_bf16(
             grv, sw, gtv, upv, wv, rs, dgv, duv, pdw, M, K_vec, need_dg, need_du, need_dw
         );
     } else if (K_vec <= 512) {
-        fused_swiglu_rmsnorm_bwd_scaled_bf16_k<256, 2><<<grid, 256, 0, st>>>(
+        fused_swiglu_rmsnorm_bwd_scaled_bf16_k<512, 1><<<grid, 512, 0, st>>>(
             grv, sw, gtv, upv, wv, rs, dgv, duv, pdw, M, K_vec, need_dg, need_du, need_dw
         );
     } else {
-        fused_swiglu_rmsnorm_bwd_scaled_bf16_k<512, 2><<<grid, 512, 0, st>>>(
+        fused_swiglu_rmsnorm_bwd_scaled_bf16_k<1024, 1><<<grid, 1024, 0, st>>>(
             grv, sw, gtv, upv, wv, rs, dgv, duv, pdw, M, K_vec, need_dg, need_du, need_dw
         );
     }
@@ -3012,13 +3027,14 @@ EXPORT_API int launch_swiglu_rmsnorm_bwd_scaled_bf16(
 }
 
 // ---------------------------------------------------------------------------
-// 7. 1-Pass Ternary/Binary Quantization -> Scaled BF16 (+ optional INT8) in-place
-//    Eliminates redundant w_i8 -> bf16 casts & * sw multiplies in Fwd & Bwd!
+// 7. 1-Pass Ternary/Binary Quantization -> Scaled BF16 (+ optional INT8 & FP8 E4M3) in-place
+//    Eliminates redundant w_i8 -> bf16 -> fp8 copies & * sw multiplies in Fwd & Bwd!
 // ---------------------------------------------------------------------------
 __global__ void fused_quant_ternary_scaled_bf16_k(
     const __nv_bfloat16* __restrict__ w,
     int8_t* __restrict__ out_i8,
     __nv_bfloat16* __restrict__ out_w_scaled,
+    uint8_t* __restrict__ out_fp8,
     const float* __restrict__ scale_ptr,
     int64_t n_elems,
     int is_binary
@@ -3028,6 +3044,10 @@ __global__ void fused_quant_ternary_scaled_bf16_k(
     const __nv_bfloat16 pos_s = __float2bfloat16(s);
     const __nv_bfloat16 neg_s = __float2bfloat16(-s);
     const __nv_bfloat16 zero_s = __float2bfloat16(0.0f);
+    // Exact IEEE FP8 E4M3FN encodings: +1.0 = 0x38, 0.0 = 0x00, -1.0 = 0xB8
+    const uint8_t fp8_pos = 0x38u;
+    const uint8_t fp8_neg = 0xB8u;
+    const uint8_t fp8_zero = 0x00u;
 
     int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
@@ -3038,12 +3058,18 @@ __global__ void fused_quant_ternary_scaled_bf16_k(
             if (out_i8 != nullptr) {
                 out_i8[idx] = pos ? static_cast<int8_t>(1) : static_cast<int8_t>(-1);
             }
+            if (out_fp8 != nullptr) {
+                out_fp8[idx] = pos ? fp8_pos : fp8_neg;
+            }
             out_w_scaled[idx] = pos ? pos_s : neg_s;
         } else {
             float q = fminf(fmaxf(rintf(v * inv_s), -1.0f), 1.0f);
             int qi = static_cast<int>(q);
             if (out_i8 != nullptr) {
                 out_i8[idx] = static_cast<int8_t>(qi);
+            }
+            if (out_fp8 != nullptr) {
+                out_fp8[idx] = (qi > 0) ? fp8_pos : ((qi < 0) ? fp8_neg : fp8_zero);
             }
             out_w_scaled[idx] = (qi > 0) ? pos_s : ((qi < 0) ? neg_s : zero_s);
         }
@@ -3373,6 +3399,7 @@ EXPORT_API int launch_quant_ternary_scaled_bf16(
     const void* w_ptr,
     void* out_i8_ptr,
     void* out_w_scaled_ptr,
+    void* out_fp8_ptr,
     const void* scale_ptr,
     int64_t n_elems,
     int is_binary,
@@ -3387,6 +3414,7 @@ EXPORT_API int launch_quant_ternary_scaled_bf16(
         reinterpret_cast<const __nv_bfloat16*>(w_ptr),
         reinterpret_cast<int8_t*>(out_i8_ptr),
         reinterpret_cast<__nv_bfloat16*>(out_w_scaled_ptr),
+        reinterpret_cast<uint8_t*>(out_fp8_ptr),
         reinterpret_cast<const float*>(scale_ptr),
         n_elems, is_binary
     );
@@ -4312,29 +4340,26 @@ EXPORT_API int launch_transpose_i8_2d(
 
 // ---------------------------------------------------------------------------
 // 15. Fused Vectorized FP8 Dynamic Per-Tensor Quantization, Dual-Output
-//     Quant+Transpose, RMSNorm+FP8, and SwiGLU+RMSNorm+FP8 Kernels (Blackwell/Ada/Hopper)
-//     100% exact dynamic per-tensor scaling (zero delayed-scaling state!).
+//     Quant+Transpose, Persistent RMSNorm+FP8, and Persistent SwiGLU+RMSNorm+FP8
+//     100% exact dynamic per-tensor scaling (zero delayed-scaling state,
+//     zero cudaMemsetAsync, zero atomicMax contention, compile-time IS_E5M2!).
 // ---------------------------------------------------------------------------
-__device__ __forceinline__ uint16_t pack_f32x2_to_fp8x2(float a, float b, bool is_e5m2) {
+template <bool IS_E5M2>
+__device__ __forceinline__ uint16_t pack_f32x2_to_fp8x2_t(float a, float b) {
     return static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(
         make_float2(a, b),
         __NV_SATFINITE,
-        is_e5m2 ? __NV_E5M2 : __NV_E4M3
+        IS_E5M2 ? __NV_E5M2 : __NV_E4M3
     ));
 }
 
-__device__ __forceinline__ uint8_t pack_f32_to_fp8(float a, bool is_e5m2) {
+template <bool IS_E5M2>
+__device__ __forceinline__ uint8_t pack_f32_to_fp8_t(float a) {
     return static_cast<uint8_t>(__nv_cvt_float_to_fp8(
         a,
         __NV_SATFINITE,
-        is_e5m2 ? __NV_E5M2 : __NV_E4M3
+        IS_E5M2 ? __NV_E5M2 : __NV_E4M3
     ));
-}
-
-__device__ __forceinline__ void atomic_max_nonneg_f32(float* addr, float val) {
-    if (val > 0.0f) {
-        atomicMax(reinterpret_cast<int*>(addr), __float_as_int(val));
-    }
 }
 
 __device__ __forceinline__ uint4 pack_f32x8_to_uint4_bf16(const float* v) {
@@ -4346,10 +4371,38 @@ __device__ __forceinline__ uint4 pack_f32x8_to_uint4_bf16(const float* v) {
     return out;
 }
 
-// Grid-stride 128-bit vectorized BF16 absmax -> single atomicMax per block
+// Fast block-level reduction of a tiny [num_partial] partial-amax array in L1/L2 (~50 ns).
+// Eliminates BOTH cudaMemsetAsync AND 24,576-block global atomicMax contention!
+__device__ __forceinline__ float reduce_partial_amax(
+    const float* __restrict__ partial_amax,
+    int num_partial,
+    float* smem
+) {
+    const int tid = static_cast<int>(threadIdx.x + threadIdx.y * blockDim.x);
+    const int nthreads = static_cast<int>(blockDim.x * blockDim.y);
+    float v = 0.0f;
+    for (int i = tid; i < num_partial; i += nthreads) {
+        v = fmaxf(v, partial_amax[i]);
+    }
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarps = (nthreads + 31) >> 5;
+    v = warp_max(v);
+    if (lane == 0) smem[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        float wv = (lane < nwarps) ? smem[lane] : 0.0f;
+        wv = warp_max(wv);
+        if (lane == 0) smem[0] = wv;
+    }
+    __syncthreads();
+    return smem[0];
+}
+
+// Grid-stride 128-bit vectorized BF16 absmax -> uncontended per-block partial_amax[blockIdx.x]
 __global__ void absmax_bf16_vec8_k(
     const __nv_bfloat16* __restrict__ src,
-    float* __restrict__ amax_out,
+    float* __restrict__ partial_amax,
     int64_t n_elems,
     bool vec8_ok
 ) {
@@ -4376,23 +4429,25 @@ __global__ void absmax_bf16_vec8_k(
 
     float bmax = block_max(local_max, sm);
     if (threadIdx.x == 0) {
-        atomic_max_nonneg_f32(amax_out, bmax);
+        partial_amax[blockIdx.x] = bmax;
     }
 }
 
-// 128-bit vectorized BF16 -> FP8 single-output row-major kernel (also writes scale_out)
+// 128-bit vectorized BF16 -> FP8 single-output row-major kernel (compile-time IS_E5M2)
+template <bool IS_E5M2>
 __global__ void bf16_to_fp8_vec8_k(
     const __nv_bfloat16* __restrict__ src,
-    const float* __restrict__ amax_ptr,
+    const float* __restrict__ partial_amax,
+    int num_partial,
     uint8_t* __restrict__ out_row,
     float* __restrict__ scale_out,
     int64_t n_elems,
     float eps,
-    bool is_e5m2,
     bool vec8_ok
 ) {
-    const float fp8_max = is_e5m2 ? 57344.0f : 448.0f;
-    const float amax = fmaxf(amax_ptr[0], eps);
+    __shared__ float sm[32];
+    const float fp8_max = IS_E5M2 ? 57344.0f : 448.0f;
+    const float amax = fmaxf(reduce_partial_amax(partial_amax, num_partial, sm), eps);
     const float scale = amax / fp8_max;
     const float inv_scale = fp8_max / amax;
 
@@ -4412,40 +4467,40 @@ __global__ void bf16_to_fp8_vec8_k(
             float2 f1 = unpack_bf16x2(xv.y);
             float2 f2 = unpack_bf16x2(xv.z);
             float2 f3 = unpack_bf16x2(xv.w);
-            uint32_t q0 = static_cast<uint32_t>(pack_f32x2_to_fp8x2(f0.x * inv_scale, f0.y * inv_scale, is_e5m2))
-                        | (static_cast<uint32_t>(pack_f32x2_to_fp8x2(f1.x * inv_scale, f1.y * inv_scale, is_e5m2)) << 16);
-            uint32_t q1 = static_cast<uint32_t>(pack_f32x2_to_fp8x2(f2.x * inv_scale, f2.y * inv_scale, is_e5m2))
-                        | (static_cast<uint32_t>(pack_f32x2_to_fp8x2(f3.x * inv_scale, f3.y * inv_scale, is_e5m2)) << 16);
+            uint32_t q0 = static_cast<uint32_t>(pack_f32x2_to_fp8x2_t<IS_E5M2>(f0.x * inv_scale, f0.y * inv_scale))
+                        | (static_cast<uint32_t>(pack_f32x2_to_fp8x2_t<IS_E5M2>(f1.x * inv_scale, f1.y * inv_scale)) << 16);
+            uint32_t q1 = static_cast<uint32_t>(pack_f32x2_to_fp8x2_t<IS_E5M2>(f2.x * inv_scale, f2.y * inv_scale))
+                        | (static_cast<uint32_t>(pack_f32x2_to_fp8x2_t<IS_E5M2>(f3.x * inv_scale, f3.y * inv_scale)) << 16);
             out_v[i] = make_uint2(q0, q1);
         }
         const int64_t tail_base = n_vec << 3;
         for (int64_t i = tail_base + tid; i < n_elems; i += stride) {
-            out_row[i] = pack_f32_to_fp8(__bfloat162float(src[i]) * inv_scale, is_e5m2);
+            out_row[i] = pack_f32_to_fp8_t<IS_E5M2>(__bfloat162float(src[i]) * inv_scale);
         }
     } else {
         for (int64_t i = tid; i < n_elems; i += stride) {
-            out_row[i] = pack_f32_to_fp8(__bfloat162float(src[i]) * inv_scale, is_e5m2);
+            out_row[i] = pack_f32_to_fp8_t<IS_E5M2>(__bfloat162float(src[i]) * inv_scale);
         }
     }
 }
 
 // 1-Pass Fused 64x64 Vectorized BF16 -> (out_row [R, C] + out_t [C, R]) FP8 Dual-Output Kernel!
-// Eliminates the separate transpose pass on `dy` in FP8 backward (and shared inputs in forward)
-// while staying 100% immune to the sm_89 Triton/ptxas dual-layout bug.
+template <bool IS_E5M2>
 __global__ void bf16_to_fp8_dual_vec4_k(
     const uint2* __restrict__ src_u2,
-    const float* __restrict__ amax_ptr,
+    const float* __restrict__ partial_amax,
+    int num_partial,
     uint32_t* __restrict__ out_row_u32,
     uint32_t* __restrict__ out_t_u32,
     float* __restrict__ scale_out,
     int R,
     int C,
-    float eps,
-    bool is_e5m2
+    float eps
 ) {
+    __shared__ float sm_amax[32];
     __shared__ uint8_t tile[64][65];
-    const float fp8_max = is_e5m2 ? 57344.0f : 448.0f;
-    const float amax = fmaxf(amax_ptr[0], eps);
+    const float fp8_max = IS_E5M2 ? 57344.0f : 448.0f;
+    const float amax = fmaxf(reduce_partial_amax(partial_amax, num_partial, sm_amax), eps);
     const float scale = amax / fp8_max;
     const float inv_scale = fp8_max / amax;
 
@@ -4468,8 +4523,8 @@ __global__ void bf16_to_fp8_dual_vec4_k(
                 uint2 xv = src_u2[static_cast<int64_t>(row) * c_vec + col4];
                 float2 f0 = unpack_bf16x2(xv.x);
                 float2 f1 = unpack_bf16x2(xv.y);
-                uint32_t q = static_cast<uint32_t>(pack_f32x2_to_fp8x2(f0.x * inv_scale, f0.y * inv_scale, is_e5m2))
-                           | (static_cast<uint32_t>(pack_f32x2_to_fp8x2(f1.x * inv_scale, f1.y * inv_scale, is_e5m2)) << 16);
+                uint32_t q = static_cast<uint32_t>(pack_f32x2_to_fp8x2_t<IS_E5M2>(f0.x * inv_scale, f0.y * inv_scale))
+                           | (static_cast<uint32_t>(pack_f32x2_to_fp8x2_t<IS_E5M2>(f1.x * inv_scale, f1.y * inv_scale)) << 16);
                 out_row_u32[static_cast<int64_t>(row) * c_vec + col4] = q;
                 int tc = tx << 2;
                 tile[ty + j][tc + 0] = static_cast<uint8_t>(q & 0xFFu);
@@ -4502,20 +4557,22 @@ __global__ void bf16_to_fp8_dual_vec4_k(
 }
 
 // Scalar 32x32 dual-output fallback for non-mult-4 shapes
+template <bool IS_E5M2>
 __global__ void bf16_to_fp8_dual_scalar_k(
     const __nv_bfloat16* __restrict__ src,
-    const float* __restrict__ amax_ptr,
+    const float* __restrict__ partial_amax,
+    int num_partial,
     uint8_t* __restrict__ out_row,
     uint8_t* __restrict__ out_t,
     float* __restrict__ scale_out,
     int R,
     int C,
-    float eps,
-    bool is_e5m2
+    float eps
 ) {
+    __shared__ float sm_amax[32];
     __shared__ uint8_t tile[32][33];
-    const float fp8_max = is_e5m2 ? 57344.0f : 448.0f;
-    const float amax = fmaxf(amax_ptr[0], eps);
+    const float fp8_max = IS_E5M2 ? 57344.0f : 448.0f;
+    const float amax = fmaxf(reduce_partial_amax(partial_amax, num_partial, sm_amax), eps);
     const float scale = amax / fp8_max;
     const float inv_scale = fp8_max / amax;
 
@@ -4529,7 +4586,7 @@ __global__ void bf16_to_fp8_dual_scalar_k(
     for (int j = 0; j < 32; j += 8) {
         if (x < C && (y + j) < R) {
             int64_t idx = static_cast<int64_t>(y + j) * C + x;
-            uint8_t q = pack_f32_to_fp8(__bfloat162float(src[idx]) * inv_scale, is_e5m2);
+            uint8_t q = pack_f32_to_fp8_t<IS_E5M2>(__bfloat162float(src[idx]) * inv_scale);
             out_row[idx] = q;
             tile[threadIdx.y + j][threadIdx.x] = q;
         }
@@ -4547,7 +4604,8 @@ __global__ void bf16_to_fp8_dual_scalar_k(
 
 static inline int _launch_bf16_to_fp8_pass(
     const void* src_ptr,
-    const float* amax_ptr,
+    const float* partial_amax_ptr,
+    int num_partial,
     void* out_row_ptr,
     void* out_t_ptr,
     void* scale_out_ptr,
@@ -4555,6 +4613,7 @@ static inline int _launch_bf16_to_fp8_pass(
     int C,
     float eps,
     bool is_e5m2,
+    int sm_count,
     cudaStream_t st
 ) {
     if (out_t_ptr != nullptr) {
@@ -4567,31 +4626,59 @@ static inline int _launch_bf16_to_fp8_pass(
         ) {
             dim3 block(16, 16);
             dim3 grid((C + 63) / 64, (R + 63) / 64);
-            bf16_to_fp8_dual_vec4_k<<<grid, block, 0, st>>>(
-                reinterpret_cast<const uint2*>(src_ptr),
-                amax_ptr,
-                reinterpret_cast<uint32_t*>(out_row_ptr),
-                reinterpret_cast<uint32_t*>(out_t_ptr),
-                reinterpret_cast<float*>(scale_out_ptr),
-                R,
-                C,
-                eps,
-                is_e5m2
-            );
+            if (is_e5m2) {
+                bf16_to_fp8_dual_vec4_k<true><<<grid, block, 0, st>>>(
+                    reinterpret_cast<const uint2*>(src_ptr),
+                    partial_amax_ptr,
+                    num_partial,
+                    reinterpret_cast<uint32_t*>(out_row_ptr),
+                    reinterpret_cast<uint32_t*>(out_t_ptr),
+                    reinterpret_cast<float*>(scale_out_ptr),
+                    R,
+                    C,
+                    eps
+                );
+            } else {
+                bf16_to_fp8_dual_vec4_k<false><<<grid, block, 0, st>>>(
+                    reinterpret_cast<const uint2*>(src_ptr),
+                    partial_amax_ptr,
+                    num_partial,
+                    reinterpret_cast<uint32_t*>(out_row_ptr),
+                    reinterpret_cast<uint32_t*>(out_t_ptr),
+                    reinterpret_cast<float*>(scale_out_ptr),
+                    R,
+                    C,
+                    eps
+                );
+            }
         } else {
             dim3 block(32, 8);
             dim3 grid((C + 31) / 32, (R + 31) / 32);
-            bf16_to_fp8_dual_scalar_k<<<grid, block, 0, st>>>(
-                reinterpret_cast<const __nv_bfloat16*>(src_ptr),
-                amax_ptr,
-                reinterpret_cast<uint8_t*>(out_row_ptr),
-                reinterpret_cast<uint8_t*>(out_t_ptr),
-                reinterpret_cast<float*>(scale_out_ptr),
-                R,
-                C,
-                eps,
-                is_e5m2
-            );
+            if (is_e5m2) {
+                bf16_to_fp8_dual_scalar_k<true><<<grid, block, 0, st>>>(
+                    reinterpret_cast<const __nv_bfloat16*>(src_ptr),
+                    partial_amax_ptr,
+                    num_partial,
+                    reinterpret_cast<uint8_t*>(out_row_ptr),
+                    reinterpret_cast<uint8_t*>(out_t_ptr),
+                    reinterpret_cast<float*>(scale_out_ptr),
+                    R,
+                    C,
+                    eps
+                );
+            } else {
+                bf16_to_fp8_dual_scalar_k<false><<<grid, block, 0, st>>>(
+                    reinterpret_cast<const __nv_bfloat16*>(src_ptr),
+                    partial_amax_ptr,
+                    num_partial,
+                    reinterpret_cast<uint8_t*>(out_row_ptr),
+                    reinterpret_cast<uint8_t*>(out_t_ptr),
+                    reinterpret_cast<float*>(scale_out_ptr),
+                    R,
+                    C,
+                    eps
+                );
+            }
         }
         return static_cast<int>(cudaGetLastError());
     }
@@ -4601,19 +4688,34 @@ static inline int _launch_bf16_to_fp8_pass(
                       && ((reinterpret_cast<uintptr_t>(out_row_ptr) & 7u) == 0u);
     const int threads = 256;
     const int64_t work = vec8_ok ? ((n_elems + 7) >> 3) : n_elems;
-    int blocks = static_cast<int>((work + threads - 1) / threads);
+    int max_blocks = (sm_count > 0) ? (sm_count * 8) : 2048;
+    if (max_blocks < 256) max_blocks = 256;
+    int64_t blocks = (work + threads - 1) / threads;
     if (blocks < 1) blocks = 1;
-    if (blocks > 2048) blocks = 2048;
-    bf16_to_fp8_vec8_k<<<static_cast<unsigned int>(blocks), threads, 0, st>>>(
-        reinterpret_cast<const __nv_bfloat16*>(src_ptr),
-        amax_ptr,
-        reinterpret_cast<uint8_t*>(out_row_ptr),
-        reinterpret_cast<float*>(scale_out_ptr),
-        n_elems,
-        eps,
-        is_e5m2,
-        vec8_ok
-    );
+    if (blocks > max_blocks) blocks = max_blocks;
+    if (is_e5m2) {
+        bf16_to_fp8_vec8_k<true><<<static_cast<unsigned int>(blocks), threads, 0, st>>>(
+            reinterpret_cast<const __nv_bfloat16*>(src_ptr),
+            partial_amax_ptr,
+            num_partial,
+            reinterpret_cast<uint8_t*>(out_row_ptr),
+            reinterpret_cast<float*>(scale_out_ptr),
+            n_elems,
+            eps,
+            vec8_ok
+        );
+    } else {
+        bf16_to_fp8_vec8_k<false><<<static_cast<unsigned int>(blocks), threads, 0, st>>>(
+            reinterpret_cast<const __nv_bfloat16*>(src_ptr),
+            partial_amax_ptr,
+            num_partial,
+            reinterpret_cast<uint8_t*>(out_row_ptr),
+            reinterpret_cast<float*>(scale_out_ptr),
+            n_elems,
+            eps,
+            vec8_ok
+        );
+    }
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -4622,37 +4724,41 @@ EXPORT_API int launch_fp8_quant_bf16(
     void* out_row_ptr,
     void* out_t_ptr,
     void* scale_out_ptr,
-    void* amax_scratch_ptr,
+    void* partial_amax_ptr,
+    int max_partial,
     int R,
     int C,
     float eps,
     int is_e5m2,
+    int sm_count,
     void* stream_ptr
 ) {
     if (R <= 0 || C <= 0) return 0;
+    if (max_partial < 1) return -1;
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
-    cudaError_t err = cudaMemsetAsync(amax_scratch_ptr, 0, sizeof(float), st);
-    if (err != cudaSuccess) return static_cast<int>(err);
 
     const int64_t n_elems = static_cast<int64_t>(R) * static_cast<int64_t>(C);
     const bool vec8_ok = ((reinterpret_cast<uintptr_t>(src_ptr) & 15u) == 0u);
     const int threads = 256;
     const int64_t work = vec8_ok ? ((n_elems + 7) >> 3) : n_elems;
-    int blocks = static_cast<int>((work + threads - 1) / threads);
+    int64_t blocks = (work + threads - 1) / threads;
     if (blocks < 1) blocks = 1;
-    if (blocks > 1024) blocks = 1024;
-    absmax_bf16_vec8_k<<<static_cast<unsigned int>(blocks), threads, 0, st>>>(
+    if (blocks > max_partial) blocks = max_partial;
+    const int num_partial = static_cast<int>(blocks);
+
+    absmax_bf16_vec8_k<<<static_cast<unsigned int>(num_partial), threads, 0, st>>>(
         reinterpret_cast<const __nv_bfloat16*>(src_ptr),
-        reinterpret_cast<float*>(amax_scratch_ptr),
+        reinterpret_cast<float*>(partial_amax_ptr),
         n_elems,
         vec8_ok
     );
-    err = cudaGetLastError();
+    cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return static_cast<int>(err);
 
     return _launch_bf16_to_fp8_pass(
         src_ptr,
-        reinterpret_cast<const float*>(amax_scratch_ptr),
+        reinterpret_cast<const float*>(partial_amax_ptr),
+        num_partial,
         out_row_ptr,
         out_t_ptr,
         scale_out_ptr,
@@ -4660,20 +4766,21 @@ EXPORT_API int launch_fp8_quant_bf16(
         C,
         eps,
         is_e5m2 != 0,
+        sm_count,
         st
     );
 }
 
 // ---------------------------------------------------------------------------
-// 16. 1-Pass RMSNorm + RSTD + Global-Amax -> FP8 (100% exact dynamic scaling!)
-//     Computes exact tensor-wide amax inside the RMSNorm registers (0 extra amax pass!).
+// 16. Persistent-Grid 1-Pass RMSNorm + RSTD + Partial-Amax -> FP8
+//     Caches norm_weight in registers across rows; ZERO cudaMemsetAsync; ZERO atomicMax!
 // ---------------------------------------------------------------------------
 __global__ void rmsnorm_rstd_amax_bf16_hw_k(
     const uint4* __restrict__ x_v,
     const uint4* __restrict__ w_v,
     uint4* __restrict__ xn_v,
     float* __restrict__ rstd_out,
-    float* __restrict__ amax_out,
+    float* __restrict__ partial_amax,
     int M,
     int K_vec,
     float norm_eps
@@ -4681,9 +4788,11 @@ __global__ void rmsnorm_rstd_amax_bf16_hw_k(
     __shared__ float sm[32];
     const int hw_id = threadIdx.x >> 4;
     const int lane = threadIdx.x & 15;
-    const int row = blockIdx.x * 8 + hw_id;
+    uint4 w_reg = (lane < K_vec) ? w_v[lane] : make_uint4(0, 0, 0, 0);
     float local_max = 0.0f;
-    if (row < M) {
+    const int row_stride = static_cast<int>(gridDim.x) * 8;
+
+    for (int row = static_cast<int>(blockIdx.x) * 8 + hw_id; row < M; row += row_stride) {
         const uint4* x_row = x_v + static_cast<int64_t>(row) * K_vec;
         uint4* xn_row = xn_v + static_cast<int64_t>(row) * K_vec;
         uint4 xv = make_uint4(0, 0, 0, 0);
@@ -4699,13 +4808,13 @@ __global__ void rmsnorm_rstd_amax_bf16_hw_k(
         }
         if (lane < K_vec) {
             float xn[8];
-            local_max = uint4_rmsnorm_apply(xv, w_v[lane], rstd, xn);
+            local_max = fmaxf(local_max, uint4_rmsnorm_apply(xv, w_reg, rstd, xn));
             xn_row[lane] = pack_f32x8_to_uint4_bf16(xn);
         }
     }
     float bmax = block_max(local_max, sm);
     if (threadIdx.x == 0) {
-        atomic_max_nonneg_f32(amax_out, bmax);
+        partial_amax[blockIdx.x] = bmax;
     }
 }
 
@@ -4715,7 +4824,7 @@ __global__ void rmsnorm_rstd_amax_bf16_warp_k(
     const uint4* __restrict__ w_v,
     uint4* __restrict__ xn_v,
     float* __restrict__ rstd_out,
-    float* __restrict__ amax_out,
+    float* __restrict__ partial_amax,
     int M,
     int K_vec,
     float norm_eps
@@ -4723,9 +4832,16 @@ __global__ void rmsnorm_rstd_amax_bf16_warp_k(
     __shared__ float sm[32];
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int row = blockIdx.x * 4 + warp_id;
+    uint4 w_reg[MAX_VECS];
+    #pragma unroll
+    for (int i = 0; i < MAX_VECS; ++i) {
+        int j = lane + i * 32;
+        if (j < K_vec) w_reg[i] = w_v[j];
+    }
     float local_max = 0.0f;
-    if (row < M) {
+    const int row_stride = static_cast<int>(gridDim.x) * 4;
+
+    for (int row = static_cast<int>(blockIdx.x) * 4 + warp_id; row < M; row += row_stride) {
         const uint4* x_row = x_v + static_cast<int64_t>(row) * K_vec;
         uint4* xn_row = xn_v + static_cast<int64_t>(row) * K_vec;
         uint4 xv[MAX_VECS];
@@ -4748,14 +4864,14 @@ __global__ void rmsnorm_rstd_amax_bf16_warp_k(
             int j = lane + i * 32;
             if (j < K_vec) {
                 float xn[8];
-                local_max = fmaxf(local_max, uint4_rmsnorm_apply(xv[i], w_v[j], rstd, xn));
+                local_max = fmaxf(local_max, uint4_rmsnorm_apply(xv[i], w_reg[i], rstd, xn));
                 xn_row[j] = pack_f32x8_to_uint4_bf16(xn);
             }
         }
     }
     float bmax = block_max(local_max, sm);
     if (threadIdx.x == 0) {
-        atomic_max_nonneg_f32(amax_out, bmax);
+        partial_amax[blockIdx.x] = bmax;
     }
 }
 
@@ -4765,44 +4881,53 @@ __global__ void rmsnorm_rstd_amax_bf16_blk_k(
     const uint4* __restrict__ w_v,
     uint4* __restrict__ xn_v,
     float* __restrict__ rstd_out,
-    float* __restrict__ amax_out,
+    float* __restrict__ partial_amax,
+    int M,
     int K_vec,
     float norm_eps
 ) {
     __shared__ float sm[32];
-    const int row = blockIdx.x;
     const int tid = threadIdx.x;
-    const uint4* x_row = x_v + static_cast<int64_t>(row) * K_vec;
-    uint4* xn_row = xn_v + static_cast<int64_t>(row) * K_vec;
-
-    uint4 xv[MAX_VECS];
-    float local_sq = 0.0f;
+    uint4 w_reg[MAX_VECS];
     #pragma unroll
     for (int i = 0; i < MAX_VECS; ++i) {
         int j = tid + i * THREADS;
-        if (j < K_vec) {
-            xv[i] = x_row[j];
-            local_sq += uint4_bf16_sum_sq(xv[i]);
-        }
-    }
-    float total_sq = block_sum(local_sq, sm);
-    float rstd = rsqrtf(total_sq / static_cast<float>(K_vec << 3) + norm_eps);
-    if (tid == 0) {
-        rstd_out[row] = rstd;
+        if (j < K_vec) w_reg[i] = w_v[j];
     }
     float local_max = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < MAX_VECS; ++i) {
-        int j = tid + i * THREADS;
-        if (j < K_vec) {
-            float xn[8];
-            local_max = fmaxf(local_max, uint4_rmsnorm_apply(xv[i], w_v[j], rstd, xn));
-            xn_row[j] = pack_f32x8_to_uint4_bf16(xn);
+    const float inv_K = 1.0f / static_cast<float>(K_vec << 3);
+
+    for (int row = static_cast<int>(blockIdx.x); row < M; row += static_cast<int>(gridDim.x)) {
+        const uint4* x_row = x_v + static_cast<int64_t>(row) * K_vec;
+        uint4* xn_row = xn_v + static_cast<int64_t>(row) * K_vec;
+        uint4 xv[MAX_VECS];
+        float local_sq = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < MAX_VECS; ++i) {
+            int j = tid + i * THREADS;
+            if (j < K_vec) {
+                xv[i] = x_row[j];
+                local_sq += uint4_bf16_sum_sq(xv[i]);
+            }
+        }
+        float total_sq = block_sum(local_sq, sm);
+        float rstd = rsqrtf(total_sq * inv_K + norm_eps);
+        if (tid == 0) {
+            rstd_out[row] = rstd;
+        }
+        #pragma unroll
+        for (int i = 0; i < MAX_VECS; ++i) {
+            int j = tid + i * THREADS;
+            if (j < K_vec) {
+                float xn[8];
+                local_max = fmaxf(local_max, uint4_rmsnorm_apply(xv[i], w_reg[i], rstd, xn));
+                xn_row[j] = pack_f32x8_to_uint4_bf16(xn);
+            }
         }
     }
     float bmax = block_max(local_max, sm);
     if (tid == 0) {
-        atomic_max_nonneg_f32(amax_out, bmax);
+        partial_amax[blockIdx.x] = bmax;
     }
 }
 
@@ -4813,56 +4938,82 @@ EXPORT_API int launch_rmsnorm_fp8_rstd_bf16(
     void* out_fp8_ptr,
     void* scale_out_ptr,
     void* rstd_ptr,
-    void* amax_scratch_ptr,
+    void* partial_amax_ptr,
+    int max_partial,
     int M,
     int K,
     float norm_eps,
     float quant_eps,
+    int sm_count,
     void* stream_ptr
 ) {
     if (M <= 0 || K <= 0) return 0;
-    if ((K & 7) != 0 || K > 8192) return -1;
+    if ((K & 7) != 0 || K > 8192 || max_partial < 1) return -1;
     const bool aligned = ((reinterpret_cast<uintptr_t>(x_ptr) & 15u) == 0u)
         && ((reinterpret_cast<uintptr_t>(w_ptr) & 15u) == 0u)
         && ((reinterpret_cast<uintptr_t>(xn_tmp_ptr) & 15u) == 0u);
     if (!aligned) return -1;
 
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
-    cudaError_t err = cudaMemsetAsync(amax_scratch_ptr, 0, sizeof(float), st);
-    if (err != cudaSuccess) return static_cast<int>(err);
-
     const int K_vec = K >> 3;
     const uint4* xv = reinterpret_cast<const uint4*>(x_ptr);
     const uint4* wv = reinterpret_cast<const uint4*>(w_ptr);
     uint4* xnv = reinterpret_cast<uint4*>(xn_tmp_ptr);
     float* rs = reinterpret_cast<float*>(rstd_ptr);
-    float* am = reinterpret_cast<float*>(amax_scratch_ptr);
+    float* pm = reinterpret_cast<float*>(partial_amax_ptr);
+    int num_partial = 1;
 
     if (K_vec <= 16) {
-        unsigned int blocks = static_cast<unsigned int>((M + 7) >> 3);
-        rmsnorm_rstd_amax_bf16_hw_k<<<blocks, 128, 0, st>>>(xv, wv, xnv, rs, am, M, K_vec, norm_eps);
+        int units = (M + 7) >> 3;
+        num_partial = (units < max_partial) ? units : max_partial;
+        if (num_partial < 1) num_partial = 1;
+        rmsnorm_rstd_amax_bf16_hw_k<<<static_cast<unsigned int>(num_partial), 128, 0, st>>>(
+            xv, wv, xnv, rs, pm, M, K_vec, norm_eps
+        );
     } else if (K_vec <= 32) {
-        unsigned int blocks = static_cast<unsigned int>((M + 3) >> 2);
-        rmsnorm_rstd_amax_bf16_warp_k<1><<<blocks, 128, 0, st>>>(xv, wv, xnv, rs, am, M, K_vec, norm_eps);
+        int units = (M + 3) >> 2;
+        num_partial = (units < max_partial) ? units : max_partial;
+        if (num_partial < 1) num_partial = 1;
+        rmsnorm_rstd_amax_bf16_warp_k<1><<<static_cast<unsigned int>(num_partial), 128, 0, st>>>(
+            xv, wv, xnv, rs, pm, M, K_vec, norm_eps
+        );
     } else if (K_vec <= 64) {
-        unsigned int blocks = static_cast<unsigned int>((M + 3) >> 2);
-        rmsnorm_rstd_amax_bf16_warp_k<2><<<blocks, 128, 0, st>>>(xv, wv, xnv, rs, am, M, K_vec, norm_eps);
+        int units = (M + 3) >> 2;
+        num_partial = (units < max_partial) ? units : max_partial;
+        if (num_partial < 1) num_partial = 1;
+        rmsnorm_rstd_amax_bf16_warp_k<2><<<static_cast<unsigned int>(num_partial), 128, 0, st>>>(
+            xv, wv, xnv, rs, pm, M, K_vec, norm_eps
+        );
     } else if (K_vec <= 96) {
-        unsigned int blocks = static_cast<unsigned int>((M + 3) >> 2);
-        rmsnorm_rstd_amax_bf16_warp_k<3><<<blocks, 128, 0, st>>>(xv, wv, xnv, rs, am, M, K_vec, norm_eps);
+        int units = (M + 3) >> 2;
+        num_partial = (units < max_partial) ? units : max_partial;
+        if (num_partial < 1) num_partial = 1;
+        rmsnorm_rstd_amax_bf16_warp_k<3><<<static_cast<unsigned int>(num_partial), 128, 0, st>>>(
+            xv, wv, xnv, rs, pm, M, K_vec, norm_eps
+        );
     } else if (K_vec <= 256) {
-        rmsnorm_rstd_amax_bf16_blk_k<128, 2><<<static_cast<unsigned int>(M), 128, 0, st>>>(xv, wv, xnv, rs, am, K_vec, norm_eps);
+        num_partial = (M < max_partial) ? M : max_partial;
+        rmsnorm_rstd_amax_bf16_blk_k<128, 2><<<static_cast<unsigned int>(num_partial), 128, 0, st>>>(
+            xv, wv, xnv, rs, pm, M, K_vec, norm_eps
+        );
     } else if (K_vec <= 512) {
-        rmsnorm_rstd_amax_bf16_blk_k<256, 2><<<static_cast<unsigned int>(M), 256, 0, st>>>(xv, wv, xnv, rs, am, K_vec, norm_eps);
+        num_partial = (M < max_partial) ? M : max_partial;
+        rmsnorm_rstd_amax_bf16_blk_k<256, 2><<<static_cast<unsigned int>(num_partial), 256, 0, st>>>(
+            xv, wv, xnv, rs, pm, M, K_vec, norm_eps
+        );
     } else {
-        rmsnorm_rstd_amax_bf16_blk_k<512, 2><<<static_cast<unsigned int>(M), 512, 0, st>>>(xv, wv, xnv, rs, am, K_vec, norm_eps);
+        num_partial = (M < max_partial) ? M : max_partial;
+        rmsnorm_rstd_amax_bf16_blk_k<512, 2><<<static_cast<unsigned int>(num_partial), 512, 0, st>>>(
+            xv, wv, xnv, rs, pm, M, K_vec, norm_eps
+        );
     }
-    err = cudaGetLastError();
+    cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return static_cast<int>(err);
 
     return _launch_bf16_to_fp8_pass(
         xn_tmp_ptr,
-        am,
+        pm,
+        num_partial,
         out_fp8_ptr,
         nullptr,
         scale_out_ptr,
@@ -4870,13 +5021,14 @@ EXPORT_API int launch_rmsnorm_fp8_rstd_bf16(
         K,
         quant_eps,
         false,
+        sm_count,
         st
     );
 }
 
 // ---------------------------------------------------------------------------
-// 17. 1-Pass SwiGLU + RMSNorm + RSTD + Global-Amax -> FP8 (zero intermediate `h`!)
-//     Reads (gate, up) ONCE, never writes or saves `h = silu(gate) * up`.
+// 17. Persistent-Grid 1-Pass SwiGLU + RMSNorm + RSTD + Partial-Amax -> FP8
+//     Caches norm_weight in registers; ZERO cudaMemsetAsync; ZERO atomicMax; ZERO `h` saved!
 // ---------------------------------------------------------------------------
 template <int THREADS, int MAX_VECS>
 __global__ void swiglu_rmsnorm_rstd_amax_bf16_k(
@@ -4885,44 +5037,53 @@ __global__ void swiglu_rmsnorm_rstd_amax_bf16_k(
     const uint4* __restrict__ w_v,
     uint4* __restrict__ hn_v,
     float* __restrict__ rstd_out,
-    float* __restrict__ amax_out,
+    float* __restrict__ partial_amax,
+    int M,
     int K_vec,
     float norm_eps
 ) {
     __shared__ float sm[32];
-    const int row = blockIdx.x;
     const int tid = threadIdx.x;
-    const uint4* g_row = gate_v + static_cast<int64_t>(row) * K_vec;
-    const uint4* u_row = up_v + static_cast<int64_t>(row) * K_vec;
-    uint4* hn_row = hn_v + static_cast<int64_t>(row) * K_vec;
-
-    float h[MAX_VECS][8];
-    float local_sq = 0.0f;
+    uint4 w_reg[MAX_VECS];
     #pragma unroll
     for (int i = 0; i < MAX_VECS; ++i) {
         int j = tid + i * THREADS;
-        if (j < K_vec) {
-            local_sq += uint4_swiglu_sq(g_row[j], u_row[j], h[i]);
-        }
+        if (j < K_vec) w_reg[i] = w_v[j];
     }
-    float total_sq = (THREADS == 32) ? warp_sum_all(local_sq) : block_sum(local_sq, sm);
-    float rstd = rsqrtf(total_sq / static_cast<float>(K_vec << 3) + norm_eps);
-    if (tid == 0) {
-        rstd_out[row] = rstd;
-    }
-
+    const float inv_K = 1.0f / static_cast<float>(K_vec << 3);
     float local_max = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < MAX_VECS; ++i) {
-        int j = tid + i * THREADS;
-        if (j < K_vec) {
-            local_max = fmaxf(local_max, apply_rstd_w_inplace(h[i], w_v[j], rstd));
-            hn_row[j] = pack_f32x8_to_uint4_bf16(h[i]);
+
+    for (int row = static_cast<int>(blockIdx.x); row < M; row += static_cast<int>(gridDim.x)) {
+        const uint4* g_row = gate_v + static_cast<int64_t>(row) * K_vec;
+        const uint4* u_row = up_v + static_cast<int64_t>(row) * K_vec;
+        uint4* hn_row = hn_v + static_cast<int64_t>(row) * K_vec;
+
+        float h[MAX_VECS][8];
+        float local_sq = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < MAX_VECS; ++i) {
+            int j = tid + i * THREADS;
+            if (j < K_vec) {
+                local_sq += uint4_swiglu_sq(g_row[j], u_row[j], h[i]);
+            }
+        }
+        float total_sq = (THREADS == 32) ? warp_sum_all(local_sq) : block_sum(local_sq, sm);
+        float rstd = rsqrtf(total_sq * inv_K + norm_eps);
+        if (tid == 0) {
+            rstd_out[row] = rstd;
+        }
+        #pragma unroll
+        for (int i = 0; i < MAX_VECS; ++i) {
+            int j = tid + i * THREADS;
+            if (j < K_vec) {
+                local_max = fmaxf(local_max, apply_rstd_w_inplace(h[i], w_reg[i], rstd));
+                hn_row[j] = pack_f32x8_to_uint4_bf16(h[i]);
+            }
         }
     }
     float bmax = (THREADS == 32) ? warp_max_all(local_max) : block_max(local_max, sm);
     if (tid == 0) {
-        atomic_max_nonneg_f32(amax_out, bmax);
+        partial_amax[blockIdx.x] = bmax;
     }
 }
 
@@ -4934,15 +5095,17 @@ EXPORT_API int launch_swiglu_rmsnorm_fp8_rstd_bf16(
     void* out_fp8_ptr,
     void* scale_out_ptr,
     void* rstd_ptr,
-    void* amax_scratch_ptr,
+    void* partial_amax_ptr,
+    int max_partial,
     int M,
     int K,
     float norm_eps,
     float quant_eps,
+    int sm_count,
     void* stream_ptr
 ) {
     if (M <= 0 || K <= 0) return 0;
-    if ((K & 7) != 0 || K > 8192) return -1;
+    if ((K & 7) != 0 || K > 8192 || max_partial < 1) return -1;
     const bool aligned = ((reinterpret_cast<uintptr_t>(gate_ptr) & 15u) == 0u)
         && ((reinterpret_cast<uintptr_t>(up_ptr) & 15u) == 0u)
         && ((reinterpret_cast<uintptr_t>(w_ptr) & 15u) == 0u)
@@ -4950,37 +5113,36 @@ EXPORT_API int launch_swiglu_rmsnorm_fp8_rstd_bf16(
     if (!aligned) return -1;
 
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
-    cudaError_t err = cudaMemsetAsync(amax_scratch_ptr, 0, sizeof(float), st);
-    if (err != cudaSuccess) return static_cast<int>(err);
-
     const int K_vec = K >> 3;
     const uint4* gv = reinterpret_cast<const uint4*>(gate_ptr);
     const uint4* uv = reinterpret_cast<const uint4*>(up_ptr);
     const uint4* wv = reinterpret_cast<const uint4*>(w_ptr);
     uint4* hnv = reinterpret_cast<uint4*>(hn_tmp_ptr);
     float* rs = reinterpret_cast<float*>(rstd_ptr);
-    float* am = reinterpret_cast<float*>(amax_scratch_ptr);
-    unsigned int grid = static_cast<unsigned int>(M);
+    float* pm = reinterpret_cast<float*>(partial_amax_ptr);
+    const int num_partial = (M < max_partial) ? M : max_partial;
+    const unsigned int grid = static_cast<unsigned int>(num_partial);
 
     if (K_vec <= 32) {
-        swiglu_rmsnorm_rstd_amax_bf16_k<32, 1><<<grid, 32, 0, st>>>(gv, uv, wv, hnv, rs, am, K_vec, norm_eps);
+        swiglu_rmsnorm_rstd_amax_bf16_k<32, 1><<<grid, 32, 0, st>>>(gv, uv, wv, hnv, rs, pm, M, K_vec, norm_eps);
     } else if (K_vec <= 64) {
-        swiglu_rmsnorm_rstd_amax_bf16_k<64, 1><<<grid, 64, 0, st>>>(gv, uv, wv, hnv, rs, am, K_vec, norm_eps);
+        swiglu_rmsnorm_rstd_amax_bf16_k<64, 1><<<grid, 64, 0, st>>>(gv, uv, wv, hnv, rs, pm, M, K_vec, norm_eps);
     } else if (K_vec <= 128) {
-        swiglu_rmsnorm_rstd_amax_bf16_k<128, 1><<<grid, 128, 0, st>>>(gv, uv, wv, hnv, rs, am, K_vec, norm_eps);
+        swiglu_rmsnorm_rstd_amax_bf16_k<128, 1><<<grid, 128, 0, st>>>(gv, uv, wv, hnv, rs, pm, M, K_vec, norm_eps);
     } else if (K_vec <= 256) {
-        swiglu_rmsnorm_rstd_amax_bf16_k<256, 1><<<grid, 256, 0, st>>>(gv, uv, wv, hnv, rs, am, K_vec, norm_eps);
+        swiglu_rmsnorm_rstd_amax_bf16_k<256, 1><<<grid, 256, 0, st>>>(gv, uv, wv, hnv, rs, pm, M, K_vec, norm_eps);
     } else if (K_vec <= 512) {
-        swiglu_rmsnorm_rstd_amax_bf16_k<256, 2><<<grid, 256, 0, st>>>(gv, uv, wv, hnv, rs, am, K_vec, norm_eps);
+        swiglu_rmsnorm_rstd_amax_bf16_k<256, 2><<<grid, 256, 0, st>>>(gv, uv, wv, hnv, rs, pm, M, K_vec, norm_eps);
     } else {
-        swiglu_rmsnorm_rstd_amax_bf16_k<512, 2><<<grid, 512, 0, st>>>(gv, uv, wv, hnv, rs, am, K_vec, norm_eps);
+        swiglu_rmsnorm_rstd_amax_bf16_k<512, 2><<<grid, 512, 0, st>>>(gv, uv, wv, hnv, rs, pm, M, K_vec, norm_eps);
     }
-    err = cudaGetLastError();
+    cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return static_cast<int>(err);
 
     return _launch_bf16_to_fp8_pass(
         hn_tmp_ptr,
-        am,
+        pm,
+        num_partial,
         out_fp8_ptr,
         nullptr,
         scale_out_ptr,
@@ -4988,6 +5150,7 @@ EXPORT_API int launch_swiglu_rmsnorm_fp8_rstd_bf16(
         K,
         quant_eps,
         false,
+        sm_count,
         st
     );
 }

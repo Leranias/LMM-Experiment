@@ -2201,6 +2201,28 @@ def test_fp8_blackwell_packets_1_to_4_exact_dynamic_fusions_and_fast_accum(
     real_fp8_hw = tk_mod.supports_fp8_matmul(device)
 
     # 3. Packet 2: Exact dynamic CUDA C FP8 kernels (single, dual, all-zero, RMSNorm+FP8, SwiGLU+RMSNorm+FP8)
+    # Plus SM-aligned persistent wave helpers (Blackwell 188 SMs, A100 108 SMs, L4 58 SMs, 3060 28 SMs)
+    # and 1-pass ternary/binary weight quant directly into w_fp8.
+    for sm in (28, 58, 108, 188):
+        for k_dim in (256, 512, 2048, 6656):
+            g = ck_mod._persistent_bwd_groups(24576, k_dim, sm)
+            assert g % sm == 0 and g >= sm, f"Non-SM-aligned bwd groups {g} for sm={sm}, k={k_dim}"
+        for hr in (False, True):
+            p = ck_mod._persistent_amax_blocks(sm, high_reg=hr)
+            assert p % sm == 0 and p <= 1024, f"Invalid amax blocks {p} for sm={sm}"
+
+    w_qtest = torch.randn(256, 512, device=device, dtype=torch.bfloat16)
+    sw_qtest = w_qtest.abs().mean(dtype=torch.float32).clamp(min=1e-5)
+    wi8_q = torch.empty_like(w_qtest, dtype=torch.int8)
+    ws_q = torch.empty_like(w_qtest)
+    wfp8_q = torch.empty_like(w_qtest, dtype=torch.float8_e4m3fn)
+    for is_bin in (False, True):
+        if ck_mod.cuda_quant_ternary_scaled_bf16_inplace(
+            w_qtest, sw_qtest, ws_q, out_w_i8=wi8_q, out_w_fp8=wfp8_q, is_binary=is_bin
+        ):
+            ref_wfp8 = wi8_q.to(torch.bfloat16).to(torch.float8_e4m3fn)
+            assert torch.equal(wfp8_q.view(torch.uint8), ref_wfp8.view(torch.uint8))
+
     torch.manual_seed(77)
     for dt, fp8_max in ((torch.float8_e4m3fn, 448.0), (torch.float8_e5m2, 57344.0)):
         for r, c in ((512, 2048), (128, 576), (37, 131)):

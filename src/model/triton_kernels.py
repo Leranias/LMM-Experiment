@@ -789,16 +789,18 @@ def fused_quant_ternary_cached_inplace(
     out_sw: torch.Tensor,
     *,
     out_w_i8: torch.Tensor | None = None,
+    out_w_fp8: torch.Tensor | None = None,
     eps: float = 1e-5,
     is_binary: bool = False,
     use_triton: bool = True,
     sw_already_populated: bool = False,
-) -> None:
-    """1-pass in-place ternary/binary quantization writing `out_w_scaled` (and optional `out_w_i8`) & `out_sw`.
+) -> bool:
+    """1-pass in-place ternary/binary quantization writing `out_w_scaled` (+ optional `out_w_i8` & `out_w_fp8`) & `out_sw`.
 
     Writes strictly into pre-allocated buffers (preserving `data_ptr` for CUDA Graphs & torch.compile).
     When `sw_already_populated=True`, `out_sw` already holds the clamped FP32 absmean scale
     (e.g. from batched `torch._foreach_norm`), skipping per-layer scale reduction & copy.
+    Returns True if `out_w_fp8` was populated directly in-pass (False if caller should populate it).
     """
     if not sw_already_populated:
         if weight.is_cuda:
@@ -808,7 +810,7 @@ def fused_quant_ternary_cached_inplace(
             sw = weight.abs().mean(dtype=torch.float32).clamp_(min=eps)
             out_sw.copy_(sw)
 
-    # Fast Path 1: 1-pass native CUDA C kernel on BF16 (Windows & Linux CUDA)
+    # Fast Path 1: 1-pass native CUDA C kernel on BF16 (writes w_scaled + w_i8 + w_fp8 in 1 pass!)
     if (
         weight.is_cuda
         and weight.dtype == torch.bfloat16
@@ -818,10 +820,11 @@ def fused_quant_ternary_cached_inplace(
             out_sw,
             out_w_scaled,
             out_w_i8=out_w_i8,
+            out_w_fp8=out_w_fp8,
             is_binary=is_binary,
         )
     ):
-        return
+        return out_w_fp8 is not None
 
     # Fast Path 2: 1-pass Triton kernel on Linux CUDA (any floating dtype)
     if TRITON_AVAILABLE and use_triton and weight.is_cuda and not torch.compiler.is_compiling():
@@ -840,7 +843,7 @@ def fused_quant_ternary_cached_inplace(
             WRITE_I8=(out_w_i8 is not None),
             BLOCK=block,
         )
-        return
+        return False
 
     # Graceful pure-PyTorch fallback (CPU / FP32 / FP16)
     if is_binary:
@@ -854,6 +857,7 @@ def fused_quant_ternary_cached_inplace(
     if out_w_i8 is not None:
         out_w_i8.copy_(w_i8)
     out_w_scaled.copy_(w_i8.to(out_w_scaled.dtype) * out_sw.to(out_w_scaled.dtype))
+    return False
 
 
 def fused_quant_act_int8_and_dequant(

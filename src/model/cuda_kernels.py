@@ -281,13 +281,14 @@ def _load_or_build_lib() -> ctypes.CDLL | None:
         lib.launch_dequant_fp8_e4m3_to_bf16.restype = ctypes.c_int
 
         lib.launch_quant_ternary_scaled_bf16.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_int64,
-            ctypes.c_int,
-            ctypes.c_void_p,
+            ctypes.c_void_p,   # w
+            ctypes.c_void_p,   # out_i8 (or NULL)
+            ctypes.c_void_p,   # out_w_scaled
+            ctypes.c_void_p,   # out_fp8 (or NULL)
+            ctypes.c_void_p,   # scale_ptr
+            ctypes.c_int64,    # n_elems
+            ctypes.c_int,      # is_binary
+            ctypes.c_void_p,   # stream
         ]
         lib.launch_quant_ternary_scaled_bf16.restype = ctypes.c_int
 
@@ -541,11 +542,13 @@ def _load_or_build_lib() -> ctypes.CDLL | None:
             ctypes.c_void_p,   # out_row [R, C] FP8
             ctypes.c_void_p,   # out_t [C, R] FP8 (or NULL)
             ctypes.c_void_p,   # scale_out () FP32
-            ctypes.c_void_p,   # amax_scratch () FP32
+            ctypes.c_void_p,   # partial_amax [max_partial] FP32
+            ctypes.c_int,      # max_partial
             ctypes.c_int,      # R
             ctypes.c_int,      # C
             ctypes.c_float,    # eps
             ctypes.c_int,      # is_e5m2
+            ctypes.c_int,      # sm_count
             ctypes.c_void_p,   # stream
         ]
         lib.launch_fp8_quant_bf16.restype = ctypes.c_int
@@ -557,11 +560,13 @@ def _load_or_build_lib() -> ctypes.CDLL | None:
             ctypes.c_void_p,   # out_fp8 [M, K] E4M3
             ctypes.c_void_p,   # scale_out () FP32
             ctypes.c_void_p,   # rstd [M, 1] FP32
-            ctypes.c_void_p,   # amax_scratch () FP32
+            ctypes.c_void_p,   # partial_amax [max_partial] FP32
+            ctypes.c_int,      # max_partial
             ctypes.c_int,      # M
             ctypes.c_int,      # K
             ctypes.c_float,    # norm_eps
             ctypes.c_float,    # quant_eps
+            ctypes.c_int,      # sm_count
             ctypes.c_void_p,   # stream
         ]
         lib.launch_rmsnorm_fp8_rstd_bf16.restype = ctypes.c_int
@@ -574,11 +579,13 @@ def _load_or_build_lib() -> ctypes.CDLL | None:
             ctypes.c_void_p,   # out_fp8 [M, K] E4M3
             ctypes.c_void_p,   # scale_out () FP32
             ctypes.c_void_p,   # rstd [M, 1] FP32
-            ctypes.c_void_p,   # amax_scratch () FP32
+            ctypes.c_void_p,   # partial_amax [max_partial] FP32
+            ctypes.c_int,      # max_partial
             ctypes.c_int,      # M
             ctypes.c_int,      # K
             ctypes.c_float,    # norm_eps
             ctypes.c_float,    # quant_eps
+            ctypes.c_int,      # sm_count
             ctypes.c_void_p,   # stream
         ]
         lib.launch_swiglu_rmsnorm_fp8_rstd_bf16.restype = ctypes.c_int
@@ -1309,15 +1316,20 @@ def cuda_quant_ternary_scaled_bf16_inplace(
     out_w_scaled: torch.Tensor,
     *,
     out_w_i8: torch.Tensor | None = None,
+    out_w_fp8: torch.Tensor | None = None,
     is_binary: bool = False,
 ) -> bool:
-    """1-pass native CUDA ternary/binary quant writing scaled BF16 (and optional int8) in-place."""
+    """1-pass native CUDA ternary/binary quant writing scaled BF16 (+ optional int8 & fp8) in-place."""
     if (
         not w.is_cuda
         or w.dtype != torch.bfloat16
         or out_w_scaled.dtype != torch.bfloat16
         or not out_w_scaled.is_contiguous()
         or (out_w_i8 is not None and (out_w_i8.dtype != torch.int8 or not out_w_i8.is_contiguous()))
+        or (
+            out_w_fp8 is not None
+            and (out_w_fp8.dtype != torch.float8_e4m3fn or not out_w_fp8.is_contiguous())
+        )
         or torch.compiler.is_compiling()
     ):
         return False
@@ -1331,6 +1343,7 @@ def cuda_quant_ternary_scaled_bf16_inplace(
         w_c.data_ptr(),
         out_w_i8.data_ptr() if out_w_i8 is not None else 0,
         out_w_scaled.data_ptr(),
+        out_w_fp8.data_ptr() if out_w_fp8 is not None else 0,
         sw_c.data_ptr(),
         int(w_c.numel()),
         1 if is_binary else 0,
@@ -1850,6 +1863,32 @@ def cuda_rmsnorm_quant_int8_rstd_bf16(
     return y_i8, sx, rstd
 
 
+def _persistent_bwd_groups(m: int, k: int, sm_count: int) -> int:
+    """Choose SM-aligned persistent CTA count so every GPU (28..188+ SMs) runs exact full waves."""
+    if k <= 512:
+        mult = 4 if sm_count >= 96 else 8
+    elif k <= 2048:
+        mult = 2 if sm_count >= 96 else 4
+    elif k <= 4096:
+        mult = 2
+    else:
+        # K > 4096 launches 1024 threads/block (MAX_VECS=1): 1 block/SM = 1024 threads/SM (1.00 exact wave!)
+        mult = 1
+    target = max(sm_count * mult, sm_count)
+    if target > 1024:
+        target = (1024 // max(sm_count, 1)) * max(sm_count, 1)
+    return min(m, max(target, sm_count, 1))
+
+
+def _persistent_amax_blocks(sm_count: int, *, high_reg: bool = False) -> int:
+    """Choose SM-aligned partial-amax block count (<= 1024 floats = <= 4 KB, 100% L1/L2 hit)."""
+    mult = 2 if high_reg else 4
+    target = sm_count * mult
+    if target > 1024:
+        target = (1024 // max(sm_count, 1)) * max(sm_count, 1)
+    return max(target, sm_count, 1)
+
+
 def _run_rmsnorm_bwd_scaled_bf16_impl(
     dx_raw_2d: torch.Tensor,
     sw: torch.Tensor | None,
@@ -1890,12 +1929,7 @@ def _run_rmsnorm_bwd_scaled_bf16_impl(
         and (w_c.data_ptr() & 15) == 0
     ):
         sm_count = _get_sm_count(x_c.device)
-        if k <= 512:
-            target_groups = min(m, max(sm_count * 8, 64), 512)
-        elif k <= 2048:
-            target_groups = min(m, max(sm_count * 4, 64), 256)
-        else:
-            target_groups = min(m, max(sm_count * 2, 56), 224)
+        target_groups = _persistent_bwd_groups(m, k, sm_count)
 
         dx_out = torch.empty_like(x_c) if need_dx else empty_dx
         partial_dw = (
@@ -2076,12 +2110,7 @@ def _run_swiglu_rmsnorm_bwd_scaled_bf16_impl(
         and (w_c.data_ptr() & 15) == 0
     ):
         sm_count = _get_sm_count(g_c.device)
-        if k <= 512:
-            target_groups = min(m, max(sm_count * 8, 64), 512)
-        elif k <= 2048:
-            target_groups = min(m, max(sm_count * 4, 64), 256)
-        else:
-            target_groups = min(m, max(sm_count * 2, 56), 224)
+        target_groups = _persistent_bwd_groups(m, k, sm_count)
 
         dg_out = torch.empty_like(g_c) if need_dg else empty_bf
         du_out = torch.empty_like(u_c) if need_du else empty_bf
@@ -2342,21 +2371,25 @@ def _run_fp8_quant_bf16_impl(
     if src_c.is_cuda:
         lib = _load_or_build_lib()
         if lib is not None:
+            sm_count = _get_sm_count(src_c.device)
+            max_partial = _persistent_amax_blocks(sm_count, high_reg=False)
             out_row = torch.empty((r, c), device=src_c.device, dtype=fp8_dtype)
             out_t = torch.empty((c, r), device=src_c.device, dtype=fp8_dtype) if need_t else empty_t
             scale_out = torch.empty((), device=src_c.device, dtype=torch.float32)
-            amax_scratch = torch.empty((), device=src_c.device, dtype=torch.float32)
+            partial_amax = torch.empty((max_partial,), device=src_c.device, dtype=torch.float32)
             stream = torch.cuda.current_stream(src_c.device).cuda_stream
             err = lib.launch_fp8_quant_bf16(
                 src_c.data_ptr(),
                 out_row.data_ptr(),
                 out_t.data_ptr() if need_t else 0,
                 scale_out.data_ptr(),
-                amax_scratch.data_ptr(),
+                partial_amax.data_ptr(),
+                int(max_partial),
                 r,
                 c,
                 float(eps),
                 1 if is_e5m2 else 0,
+                int(sm_count),
                 stream,
             )
             if err != 0:
@@ -2397,11 +2430,13 @@ def _run_rmsnorm_fp8_rstd_bf16_impl(
     if x_c.is_cuda and m > 0 and k > 0 and (k & 7) == 0 and k <= 8192:
         lib = _load_or_build_lib()
         if lib is not None and (x_c.data_ptr() & 15) == 0 and (w_c.data_ptr() & 15) == 0:
+            sm_count = _get_sm_count(x_c.device)
+            max_partial = _persistent_amax_blocks(sm_count, high_reg=(k > 2048))
             xn_tmp = torch.empty((m, k), device=x_c.device, dtype=torch.bfloat16)
             out_fp8 = torch.empty((m, k), device=x_c.device, dtype=torch.float8_e4m3fn)
             scale_out = torch.empty((), device=x_c.device, dtype=torch.float32)
             rstd = torch.empty((m, 1), device=x_c.device, dtype=torch.float32)
-            amax_scratch = torch.empty((), device=x_c.device, dtype=torch.float32)
+            partial_amax = torch.empty((max_partial,), device=x_c.device, dtype=torch.float32)
             stream = torch.cuda.current_stream(x_c.device).cuda_stream
             err = lib.launch_rmsnorm_fp8_rstd_bf16(
                 x_c.data_ptr(),
@@ -2410,11 +2445,13 @@ def _run_rmsnorm_fp8_rstd_bf16_impl(
                 out_fp8.data_ptr(),
                 scale_out.data_ptr(),
                 rstd.data_ptr(),
-                amax_scratch.data_ptr(),
+                partial_amax.data_ptr(),
+                int(max_partial),
                 m,
                 k,
                 float(norm_eps),
                 float(quant_eps),
+                int(sm_count),
                 stream,
             )
             if err != 0:
@@ -2463,11 +2500,13 @@ def _run_swiglu_rmsnorm_fp8_rstd_bf16_impl(
             and (u_c.data_ptr() & 15) == 0
             and (w_c.data_ptr() & 15) == 0
         ):
+            sm_count = _get_sm_count(g_c.device)
+            max_partial = _persistent_amax_blocks(sm_count, high_reg=True)
             hn_tmp = torch.empty((m, k), device=g_c.device, dtype=torch.bfloat16)
             out_fp8 = torch.empty((m, k), device=g_c.device, dtype=torch.float8_e4m3fn)
             scale_out = torch.empty((), device=g_c.device, dtype=torch.float32)
             rstd = torch.empty((m, 1), device=g_c.device, dtype=torch.float32)
-            amax_scratch = torch.empty((), device=g_c.device, dtype=torch.float32)
+            partial_amax = torch.empty((max_partial,), device=g_c.device, dtype=torch.float32)
             stream = torch.cuda.current_stream(g_c.device).cuda_stream
             err = lib.launch_swiglu_rmsnorm_fp8_rstd_bf16(
                 g_c.data_ptr(),
@@ -2477,11 +2516,13 @@ def _run_swiglu_rmsnorm_fp8_rstd_bf16_impl(
                 out_fp8.data_ptr(),
                 scale_out.data_ptr(),
                 rstd.data_ptr(),
-                amax_scratch.data_ptr(),
+                partial_amax.data_ptr(),
+                int(max_partial),
                 m,
                 k,
                 float(norm_eps),
                 float(quant_eps),
+                int(sm_count),
                 stream,
             )
             if err != 0:
