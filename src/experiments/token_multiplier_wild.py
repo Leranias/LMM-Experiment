@@ -80,22 +80,23 @@ def _shannon_effective_rank(x_2d: torch.Tensor) -> float:
     """Compute Shannon entropy effective rank exp(H(sigma)) of centered features."""
     if x_2d.ndim != 2 or x_2d.shape[0] < 2 or x_2d.shape[1] < 2:
         return 1.0
-    centered = x_2d.float()
-    centered = centered - centered.mean(dim=0, keepdim=True)
-    # Use Gram matrix eigenvalues when N > D for speed & determinism
-    n_rows, n_cols = centered.shape
-    if n_rows >= n_cols:
-        gram = centered.t() @ centered
-    else:
-        gram = centered @ centered.t()
-    eigvals = torch.linalg.eigvalsh(gram).clamp(min=0.0)
-    svals = torch.sqrt(eigvals)
-    total = float(svals.sum().item())
-    if total <= 1e-12 or not math.isfinite(total):
-        return 1.0
-    probs = (svals / total).clamp(min=1e-12)
-    entropy = float(-(probs * torch.log(probs)).sum().item())
-    return float(math.exp(entropy))
+    with torch.amp.autocast(device_type=x_2d.device.type, enabled=False):
+        centered = x_2d.float()
+        centered = centered - centered.mean(dim=0, keepdim=True)
+        # Use Gram matrix eigenvalues when N > D for speed & determinism
+        n_rows, n_cols = centered.shape
+        if n_rows >= n_cols:
+            gram = centered.t() @ centered
+        else:
+            gram = centered @ centered.t()
+        eigvals = torch.linalg.eigvalsh(gram.float()).clamp(min=0.0)
+        svals = torch.sqrt(eigvals)
+        total = float(svals.sum().item())
+        if total <= 1e-12 or not math.isfinite(total):
+            return 1.0
+        probs = (svals / total).clamp(min=1e-12)
+        entropy = float(-(probs * torch.log(probs)).sum().item())
+        return float(math.exp(entropy))
 
 
 def _mark_training_only(module: nn.Module) -> None:
